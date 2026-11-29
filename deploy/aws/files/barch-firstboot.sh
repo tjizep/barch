@@ -26,12 +26,13 @@ RUN_AS=${RUN_AS:-barch}
 REDIS_CLI=${REDIS_CLI:-redis-cli}
 ADMIN_USER=${ADMIN_USER:-admin}
 # Debezium logs in as this user. +connection is for the PING Debezium sends
-# before each batch. +function is for XADD: a stored function's command needs
-# it. Together they also allow ECHO, CLIENT, HELLO, PUBLISH, the route
-# commands, and running and changing functions. They don't allow ACL, CONFIG,
-# SAVE or FLUSHALL.
+# before each batch. +stats is for the INFO it sends with each batch for its
+# memory check, which runs even with the check turned off. +function is for
+# XADD: a stored function's command needs it. Together they also allow ECHO,
+# CLIENT, HELLO, PUBLISH, STATS, OPS, the route commands, and running and
+# changing functions. They don't allow ACL, CONFIG, SAVE or FLUSHALL.
 CDC_USER=${CDC_USER:-cdc}
-CDC_RIGHTS=${CDC_RIGHTS:-+read +write +keys +connection +function}
+CDC_RIGHTS=${CDC_RIGHTS:-+read +write +keys +connection +function +stats}
 CDC_PASS_FILE=${CDC_PASS_FILE:-/etc/barch/cdc-password}
 CDC_OWNER=${CDC_OWNER:-barch-cdc}
 # The package with CDCAPPLY, a git repository, and the queue that feeds it. The queue's dir is set to $DATA_DIR/queues below.
@@ -214,6 +215,12 @@ grep -qx ok <<<"$probe" && grep -q '^CLOSEST VECTORS' <<<"$probe" || {
 probe=$(printf 'AUTH %s %s\nPING\nEXISTS barch-firstboot-probe\nFLUSHALL\n' "$CDC_USER" "$cdc_password" | cli)
 [ "$probe" = "$(printf 'OK\nPONG\n0\nnot authorized')" ] || {
     printf "barch-firstboot: cdc user check failed: %q\n" "$probe" >&2
+    exit 1
+}
+# Debezium stops on the first batch if this is refused.
+probe=$(printf 'AUTH %s %s\nINFO memory\n' "$CDC_USER" "$cdc_password" | cli)
+grep -q '^used_memory:' <<<"$probe" || {
+    printf "barch-firstboot: cdc user can't run INFO: %q\n" "$probe" >&2
     exit 1
 }
 

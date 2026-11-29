@@ -4158,6 +4158,14 @@
 
 987. [Done] Replace lock_busy_unwind exceptions with lock_wait::pending [28-11-2026] Nr 935 1b4ac87
 
+988. [Done] Rewrite deploy/aws/LISTING.md in plainer English [29-11-2026] Nr 936 1b4ac87
+
+989. [Done] Clean up internal agent phrasing in deploy/aws/ [29-11-2026] Nr 937 1b4ac87
+
+990. [Done] Streamline deploy/aws/LISTING.md for readability [29-11-2026] Nr 938 1b4ac87
+
+991. [Done] Add v0.5.8b non-clustering features to deploy/aws/LISTING.md [29-11-2026] Nr 939 1b4ac87
+
 988. [Done] Test launch of the amd64 AMI on two m7a.large [28-11-2026] Nr 936 1b4ac87
 
 989. [Done] First boot no longer SIGKILLs its own barchd [28-11-2026] Nr 937 1b4ac87
@@ -4167,3 +4175,15 @@
 991. [Done] Test launch of the arm64 AMI on two t4g.small [28-11-2026] Nr 939 1b4ac87
 
 992. [Done] amd64 AMI rebuilt with the setpriv first boot [28-11-2026] Nr 940 1b4ac87
+
+993. [Done] CDC tested against RDS Postgres; cdc needs +stats [28-11-2026] Nr 941 92d6b43
+994. [Done] Both AMIs rebuilt with the CDC fixes [28-11-2026] Nr 942 92d6b43
+995. [Done] Test launch of the DONE 942 AMIs [29-11-2026] Nr 943 92d6b43
+996. [Done] Marketplace AMI ingestion role created [29-11-2026] Nr 944 92d6b43
+997. [Done] Marketplace listing text drafted [29-11-2026] Nr 945 92d6b43
+998. [Done] Listing rewritten around differentiators and restart [29-11-2026] Nr 946 92d6b43
+999. [Done] Listing uses the 20M keys/s restart figure [29-11-2026] Nr 947 92d6b43
+1000. [Done] Listing quotes the 10M-key restart run [29-11-2026] Nr 948 92d6b43
+1001. [Done] Listing quotes the 373-shard throughput run [29-11-2026] Nr 949 92d6b43
+1002. [Done] Listing leads with the ordered-keys throughput run [29-11-2026] Nr 950 92d6b43
+1003. [Done] Listing quotes the ordered run in high power mode [29-11-2026] Nr 951 92d6b43

@@ -38,14 +38,17 @@ install -m 644 "$STAGE/debezium-queue.luau" /opt/barch/share/debezium-queue.luau
 # git/repositories/debezium at it. It is a git repository because the sync runs
 # git; the buyer changes the mapping by committing here, or points the setting
 # at a repository of their own. It belongs to barch: git refuses to read a
-# repository another user owns.
+# repository another user owns. The identity is in the repository's own config,
+# so the buyer's `sudo -u barch git commit` in CDC.md works too. barch has none
+# of its own.
 sink=/opt/barch/debezium-sink
 rm -rf "$sink"
 cp -r "$STAGE/debezium-sink" "$sink"
 git -C "$sink" init -q -b main
+git -C "$sink" config user.name barch
+git -C "$sink" config user.email barch@localhost
 git -C "$sink" add -A
-git -C "$sink" -c user.name=barch-ami -c user.email=barch-ami@localhost \
-    commit -q -m "debezium-sink as shipped in the AMI"
+git -C "$sink" commit -q -m "debezium-sink as shipped in the AMI"
 chown -R barch:barch "$sink"
 install -m 644 "$STAGE/cdc.conf" /etc/barch/cdc.conf
 install -m 644 "$STAGE/debezium.properties" /etc/barch/debezium.properties

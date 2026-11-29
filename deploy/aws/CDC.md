@@ -169,7 +169,7 @@ DROP PUBLICATION barch_cdc;
 - Debezium logs `not authorized`: the `cdc` user's password in
   `/etc/barch/cdc-password` no longer matches, or it lost a right. Set it again
   as admin, then `SAVE`:
-  `ACL SETUSER cdc on >PASSWORD +read +write +keys +connection +function`.
+  `ACL SETUSER cdc on >PASSWORD +read +write +keys +connection +function +stats`.
 - Debezium can't connect to Postgres: check the security group, `sslmode`, and
   the user's replication rights.
 
@@ -177,10 +177,10 @@ DROP PUBLICATION barch_cdc;
 
 XADD is a stored function's command (barchex STREAMS), and barch needs
 `+function` to run one.
-Debezium's Redis client can send PING and CLIENT, which need `+connection`. So
-`cdc` can
-also run ECHO, CLIENT, HELLO, PUBLISH and the route commands, and run and
-change stored functions. It can't run ACL, CONFIG, SAVE or FLUSHALL. barchd
+Debezium's Redis client can send PING and CLIENT, which need `+connection`. It
+sends INFO with each batch, which needs `+stats`. So `cdc` can also run ECHO,
+CLIENT, HELLO, PUBLISH, STATS, OPS and the route commands, and run and change
+stored functions. It can't run ACL, CONFIG, SAVE or FLUSHALL. barchd
 listens on every address, so only the password keeps others out. Keep it on
 this instance, and keep port 14000 closed in the security group to all but
 your clients.

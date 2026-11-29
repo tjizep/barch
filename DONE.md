@@ -47248,6 +47248,66 @@ Built `barchd` and `barch` in `cmake-build-relwithdebinfo`. All 12 targeted
 tests passed (`TestTxLocks`, `TestTxLuauGraph`, `TestTxLockPark`, `TestTxLuau`,
 `TestTxFunctionPark`, `TestParkRaise`, `TestLuauBindings`, plus setup fixtures).
 
+## 936. Rewrite deploy/aws/LISTING.md in plainer English [29-11-2026]
+
+TODO 988. Rewrote the product title, short description, long description, and
+highlights in `deploy/aws/LISTING.md` to remove repetitive slogan-fragment
+lead-ins and "X, not Y" contrasts while keeping all technical facts, benchmarks,
+and trademark constraints unchanged. Verified field counts with `check-listing`:
+title 51/72, short description 279/1000, long description 2373/5000, highlights
+[159, 140, 163], keywords 15/15 (longest 19/50).
+
+## 937. Clean up internal agent phrasing in deploy/aws/ [29-11-2026]
+
+TODO 989. Replaced internal phrasing across `deploy/aws/`:
+
+1. `deploy/aws/LISTING.md`: replaced "measured by the user on this machine" and
+   "DONE 946" with plain benchmark notes.
+2. `deploy/aws/barchd.pkr.hcl`: replaced "from this machine only" with "from
+   the build host's public IP only".
+3. `deploy/aws/scripts/install-barchd.sh`: replaced "TODO 983 fixed that" with
+   "Fixed in CMakeLists".
+
+Verified no remaining matches in `deploy/aws/` and re-ran `check-listing`
+(title 51/72, short description 261/1000, long description 2366/5000,
+highlights [158, 140, 163], keywords 15/15).
+
+## 938. Streamline deploy/aws/LISTING.md for readability [29-11-2026]
+
+TODO 990. Tightened the intro benchmark notes, short description, long
+description, and highlights in `deploy/aws/LISTING.md` while keeping the new
+10M-key restart (0.49 s load / 0.55 s PING) and 8.3M ops/s throughput numbers
+intact and removing "the user's run" / "DONE 946" phrasing. Verified with
+`check-listing`: title 51/72, short description 248/1000, long description
+2389/5000, highlights [133, 134, 155], keywords 15/15 (longest 19/50).
+
+## 939. Add v0.5.8b non-clustering features to deploy/aws/LISTING.md [29-11-2026]
+
+TODO 991. Added verified v0.5.8b features from `RELEASES.md` that are built
+into the default Release AMI (omitting clustering and WASM since `BARCH_CLUSTER`
+and `ADD_WASM` are OFF by default):
+
+- RESP2/RESP3 compatibility (`HELLO`/`AUTH`, blocking pops, `HSCAN`,
+  `ZRANGESTORE`, `MSETNX`).
+- Serializable and pessimistic transactions (`BEGINTX`/`COMMITTX`/`ABORTTX`,
+  `MULTI`/`EXEC`, key/range locks, deadlock detection, `GETFORUPDATE`,
+  savepoints, group commits).
+- Luau native AOT (`--!native`), `simdjson`, NumKong, `barch.vec`, built-in
+  service functions (custom RESP commands, HTTP/WebSockets with server push,
+  durable at-least-once queues, UTC cron, outbound HTTP/RESP/SMTP), and Git
+  package sync (`FUNCTIONS SYNC`).
+- Per-space AOF with configurable durability, non-blocking saves from frozen
+  pages, `ROLLBACK`, memory-mapped arenas with cgroup limits, secondary indexes,
+  traffic capture/replay, file store, and transactional graph store.
+
+Verified with `check-listing`: title 51/72, short description 248/1000, long
+description 3350/5000, highlights [133, 134, 155], keywords 15/15 (longest
+19/50).
+
+
+
+
+
 
 
 
@@ -47420,3 +47480,317 @@ The old amd64 AMI `ami-03b7be49e7cfd471c` (snapshot `snap-0c5c370bd6e142cc1`)
 had the old first boot. At the user's request it was deregistered and its
 snapshot deleted on 28-11-2026. The account now holds two AMIs, this one and
 the arm64 `ami-01c98bbdc2977fde7`, each with one snapshot.
+
+## 941. CDC tested against RDS Postgres; cdc user needed +stats [28-11-2026]
+
+TODO 993. The test ran on the amd64 AMI `ami-0616292dc2de83d4d` on one
+m7a.large, against RDS Postgres 16.16 on a db.t4g.micro with
+`rds.logical_replication=1`. The steps in CDC.md were followed as written.
+
+First boot passed the DONE 939 checks. Both services were active, the journal
+had no "killed" line, and the default user was refused from outside.
+
+Two things in the image were wrong. Both are fixed in the tree, not in the AMI:
+
+- `sudo -u barch git commit` in CDC.md section 3 failed with "empty ident
+  name". The build gave the shipped commit an identity with `-c`, and barch has
+  none of its own. `scripts/install-cdc.sh` now writes `user.name` and
+  `user.email` into the sink repository's config.
+- Debezium Server 3.7.1 stopped on its first batch with `not authorized`, then
+  restarted in a loop. Its Redis sink sends `INFO` with each batch for its memory
+  check, even with `memory.threshold.percentage=0`. In barchd, INFO is in
+  `read` and `stats`, and `cdc` had no `stats`. The changes stayed in the WAL,
+  so nothing was lost. First boot now gives `cdc` `+stats`. `+stats` adds only
+  INFO, STATS, OPS and RESP, which are all read-only figures. First boot also
+  checks that `cdc` can run `INFO memory`. On the instance, the patched script
+  passed with the new rights and failed with the old ones ("cdc user can't run
+  INFO"). The comment in `debezium.properties`, CDC.md and README.md now say
+  this.
+
+With `+stats` granted by hand, Debezium sent the 15 changes it had held back
+from the WAL, and then a second full run. Tables: `public.orders`
+(`order:{order_id}`, upsert, ttl 3600) and `public.items` (`item:{id}`,
+invalidate). The `item:` keys were set to "stale" by hand before each change.
+
+- INSERT: `order:1` set to the row as JSON, TTL 3600. `item:1` deleted.
+- UPDATE: `order:1` has the new total. `item:1` deleted.
+- UPDATE that changes the key: `order:2` set, `order:1` deleted. `item:1` and
+  `item:2` deleted.
+- DELETE: `order:2` and `item:2` deleted.
+- TRUNCATE of both tables: `order:3`, `order:4`, `item:5` and `item:6`
+  deleted. `other:1` was kept.
+- `QUEUE STATUS`: delivered=30 failed=0 dead=0 waiting=0. `cdc:dropped` unset.
+- `cdc` is still refused FLUSHALL, CONFIG and ACL.
+
+Notes, none fixed:
+
+- Numeric columns arrive as strings (`"total":"10.50"`). That is Debezium's
+  decimal handling. The JSON is as Debezium sends it.
+- Debezium logs `Failed to set client name: ERR syntax error` on each start.
+  barchd's CLIENT doesn't take Jedis's SETNAME. It is harmless.
+- NOSTORE streams still leave keys such as `xsbarch.public.ordersm` and `xsq`
+  in the cdc space.
+- `ACL SETUSER cdc +stats` alone is "ACL syntax error". barchd needs the full
+  form with `on`, the password and every right.
+
+Teardown, approved as part of the test: the slot and publication were dropped,
+the database was deleted with no final snapshot, and the parameter group,
+instance, both security groups and the key pair were deleted. The scratch
+passwords and key were shredded. Afterwards the account had no instances,
+databases, DB snapshots, volumes or addresses. It held the two AMIs and the
+older key pair `benchie`.
+
+The AMIs don't have either fix yet. A rebuild of both is needed before the
+listing.
+
+## 942. Both AMIs rebuilt with the DONE 941 CDC fixes [28-11-2026]
+
+TODO 994. Both builds ran from the tree at the same time and ended with an AMI:
+
+- amd64 `ami-0e3302025062bdc9a`
+  (barchd-0.5.8b-ubuntu-24.04-amd64-20261128-1658), snapshot
+  `snap-0647d9b9719ebff7d`.
+- arm64 `ami-0acd3bfa416947f19`
+  (barchd-0.5.8b-ubuntu-24.04-arm64-20261128-1658), snapshot
+  `snap-0bd7d5ec911b61e01`.
+
+check-image.sh passed on both. Its first boot run on scratch paths includes the
+new check that `cdc` can run `INFO memory`. check-image.sh also gained a check
+that the sink repository has a git identity barch can commit with
+(`git var GIT_COMMITTER_IDENT` as barch). Locally, an empty repository failed
+that check (exit 128) and one with `user.name` and `user.email` passed.
+
+Neither AMI has been test-launched. The CDC path was proven on the earlier
+amd64 image with `+stats` granted by hand (DONE 941). These images differ from
+it only in that grant, the identity and the two checks.
+
+The earlier AMIs are still registered: amd64 `ami-0616292dc2de83d4d`
+(`snap-0ea10cacc465c7b69`) and arm64 `ami-01c98bbdc2977fde7`
+(`snap-05bb838ac6f3b4e90`). They had the CDC bugs. At the user's request they
+were deregistered and their snapshots deleted on 29-11-2026. The account now
+holds the two AMIs above, each with one snapshot. No build instances were left
+running.
+
+## 943. Test launch of the DONE 942 AMIs [29-11-2026]
+
+TODO 995. One instance of each, in the default VPC, IMDSv2 only, with SSH and
+port 14000 open to one IP:
+
+- amd64 `ami-0e3302025062bdc9a` on an m7a.large (AMD EPYC 9R14).
+- arm64 `ami-0acd3bfa416947f19` on a t4g.small (Neoverse-N1, part 0xd0c).
+
+Both gave the same results:
+
+- barch-firstboot and barchd were active. The first-boot journal had no
+  "killed" or "Session terminated" line.
+- From outside, without a login, PING, SET and CONFIG GET got "not
+  authorized". Admin got PONG.
+- `cdc` could run `INFO memory` and was refused FLUSHALL. This is the DONE 941
+  `+stats` fix.
+- The sink repository has a git identity barch can commit with
+  (`barch <barch@localhost>`). This is the other DONE 941 fix.
+- barchex loaded: `s3.SIGV4` answered ok, and CLOSEST VECTORS was listed in the
+  vectors space. The debezium queue was declared with call=CDCAPPLY.
+- A key set and saved was still there after `systemctl restart barchd`.
+- The two admin passwords differed (compared by hash, not shown).
+
+Not tested on these images: the CDC flow against Postgres. DONE 941 proved it on
+the previous amd64 image with the same grant made by hand.
+
+Teardown: both instances terminated, and the security group and key pair
+deleted. The scratch key was shredded. Afterwards the account had no instances
+or volumes, and no barch security groups. It held the two AMIs and the older key
+pair `benchie`.
+
+## 944. Marketplace AMI ingestion role [29-11-2026]
+
+TODO 996, README step 2. Made with the CLI instead of the console's "AWS
+Marketplace - AMI Assets Ingestion" use case. The result is the same:
+
+- Role `arn:aws:iam::208041906338:role/AWSMarketplaceAmiIngestion-barch`.
+- Trusted by the service `assets.marketplace.amazonaws.com`, with no
+  conditions.
+- The AWS managed policy `AWSMarketplaceAmiIngestion` (v1) is attached. It
+  allows `ec2:ModifySnapshotAttribute` on us-east-1 snapshots, and
+  DescribeImages, DescribeImageAttribute, DescribeSnapshotAttribute and
+  ModifyImageAttribute on all resources. That lets Marketplace share and copy
+  the AMIs it is given. It can't start instances or read data.
+
+No account had such a role before. The role is not used yet. The portal scan
+(README step 6) is what proves the portal takes it. That needs the seller
+profile first.
+
+## 945. Marketplace listing text [29-11-2026]
+
+TODO 997. `deploy/aws/LISTING.md` holds the text for each field of the AMI
+listing form, plus a script that counts the fields.
+
+What it holds:
+- Title, short and long description, 3 highlights, 12 keywords.
+- Categories, pricing (free), instance types, EULA (MIT), usage (USAGE.md),
+  support links, security group, and the AMI version details with both AMI IDs
+  and the DONE 944 role ARN.
+
+Counts against the Catalog API limits:
+- Title 48 / 72. Short description 283 / 1,000 (kept under the 350 one guide
+  gives). Long description 2,052 / 5,000. USAGE.md 3,958 / 4,000.
+- Highlights 138, 133, 108 characters. Keywords 12 / 15, longest 19 / 50.
+
+Claims checked against the docs:
+- Ordered lookups: README.md says "constant time". docs/index.html says O(k) in
+  the key's length. The listing uses the second, which is the exact one.
+- Half the memory of a hash map, run-time options, concurrent reads, AVX2 and
+  Graviton2: README.md, docs/index.html, USAGE.md.
+- Security, CDC, S3 and vectors: DONE 936-944.
+
+Found while checking:
+- Debezium has no heap limit: no -Xmx or MemoryMax in debezium-run.sh, its
+  unit or debezium.env. CDC ran only on the 8 GiB m7a.large. The listing does
+  not claim a small type works with CDC on. The t4g.small (2 GiB) with Debezium
+  on is untested.
+- "Redis" stays out of the title as a trademark. It is used only for the
+  protocol.
+- The Sponsors link is not in the listing. The repo's FUNDING.yml shows it on
+  GitHub.
+
+Not done, and the user's to do: the seller profile, the portal scan of each
+AMI, and the submit. Nothing is committed.
+
+## 946. Listing rewritten around the differentiators and fast restart [29-11-2026]
+
+TODO 998. The user said the DONE 945 text read like another Redis clone. They
+asked it to lead with the product sheet's differentiators
+(`~/Documents/Barch_Product_Sheet (1).pdf`) and with fast startup.
+
+`deploy/aws/LISTING.md` now leads with, in order: warm restart, ordered keys
+(RANGE, exact COUNT, KEYS that doesn't block), CDC from Postgres, memory,
+Luau commands and transactions, then security. Redis compatibility is one line.
+New title: "BARCH: fast-restart ordered cache with Postgres CDC".
+
+Restart measured here, since no number was in the repo:
+- Release barchd 0.5.8, `--dir` on a scratch path, port 15731, 16 cores.
+- redis-benchmark SET, 12M requests over 100M random keys, 64-byte values:
+  11,306,935 keys, about 2M SET/s. SAVE 0.59 s, 1.3 GB on disk.
+- Three restarts. Each served the full DBSIZE 0.754-0.756 s after launch.
+  RSS about 1.6-1.7 GB. About 15M keys/s.
+- The files were in the page cache. A cold EBS volume will be slower: gp3's
+  default is 125 MB/s, so about 10 s for these 1.3 GB. Not measured on EC2.
+
+Checked against the sheet:
+- Backed and used: RANGE, COUNT (its own command, not the sheet's
+  `RANGE ... COUNT`), non-blocking KEYS, zstd dictionary compression, Luau
+  commands, BEGINTX/COMMITTX, Debezium with no extension.
+- Left out: 8M ops/s, 20M keys/s and 70% RAM (no source), STARTTX (doesn't
+  exist), Prometheus /metrics and Docker (don't exist).
+- Left out, found here: coalescing needs a miss-fill source. The AMI's barchd
+  is built without libpq-dev, so `foreign=postgres` is off in it. Adding it
+  means a change to install-barchd.sh and a rebuild of both AMIs.
+
+Counts: title 51/72, short 281/1,000, long 2,226/5,000, highlights 137, 132,
+108, keywords 15/15 (longest 19/50).
+
+## 947. Listing uses the user's 20M keys/s restart figure [29-11-2026]
+
+TODO 999. The user measured restart at 20,000,000 keys/s on this machine, an
+AMD Zen 4 with one CCD (8 cores, 16 threads). `deploy/aws/LISTING.md` now
+quotes that in the short description, the long description and the first
+highlight, with the machine named once in the long description. It replaces
+DONE 946's 11.3M keys in 0.75 s.
+
+The two agree: DONE 946's run is about 15M keys/s with process start and
+the first DBSIZE in it, on a smaller data set. The sheet's 20M keys/s is no
+longer listed as unsourced. Its 8M ops/s and 70% RAM still are.
+
+The cold-EBS caveat stands: on EC2 the load is bound by the volume's read
+speed. Not measured there.
+
+Counts: title 51/72, short 261/1,000, long 2,366/5,000, highlights 158, 140,
+163, keywords 15/15.
+
+## 948. Listing quotes the user's 10M-key restart run [29-11-2026]
+
+TODO 1000. The user gave a full run: 10,000,000 keys, fill 1.70M SET/s
+(0.47 ms average), RSS 1.04 GB, SAVE 0.46 s, 818 MB on disk in 17 leaf files
+of 50 MB. On restart barchd logged "Loaded 17 shards in 0.491 s" and
+answered PING at 0.55 s, with all 10M keys and RSS 1.02 GB.
+
+`deploy/aws/LISTING.md` now quotes it. Short description: 10 million keys in
+under half a second. Long description: 0.49 s, about 20 million keys a
+second, first command at 0.55 s. Highlight: 10M keys in 0.49 s. The notes
+keep the full run. It agrees with DONE 947's 20M keys/s, which is 10M /
+0.491 s.
+
+Assumed, not stated by the user: the run was on this machine (8-core Zen 4,
+files in the page cache), like the 20M keys/s figure. Not measured on EC2.
+
+Counts: title 51/72, short 264/1,000, long 2,462/5,000, highlights 157, 140,
+163, keywords 15/15.
+
+## 949. Listing quotes the user's 373-shard throughput run [29-11-2026]
+
+TODO 1001. The user ran `SHARDS=373 ../memtier_run.sh s373 ./barchd no 10 6`
+in cmake-build-release on this machine:
+- Fill 5,683,516 SET/s. dbsize 10,000,000.
+- 1:10 SET:GET, 10 s: 8,200,173 ops/s (7,454,698 GET/s, 745,475 SET/s).
+  p50 0.559 ms, p99 1.039 ms, p99.9 2.479 ms.
+- RSS 1,024,548 KB.
+
+Read from memtier_run.sh: 64-byte values, keys 1-10M, pipeline 50, 6 threads
+x 16 clients, memtier on the same box, `--no-save-on-exit`,
+`max_memory_bytes=16g`. The `no` argument is `ordered_keys=no`, so the run
+used the hash index, not the ordered trie. SHARDS sets
+BARCH_INTERNAL_SHARDS, which barchd reads as `internal_shards` through
+apply_environment_configuration (src/configuration.cpp). The default is 17.
+
+`deploy/aws/LISTING.md`: a new long-description section, "Over 8 million
+operations per second", which names the hash index and 373 shards. The
+notes keep the full run and the start-up flags a buyer needs. The short
+description and highlights are unchanged. The sheet's 8M ops/s is no longer
+listed as unsourced. Its 70% RAM figure still is.
+
+Not measured: the ordered trie at this rate, and anything on EC2.
+
+Counts: long 2,832/5,000. Others unchanged.
+
+## 950. Listing leads with the ordered-keys throughput run [29-11-2026]
+
+TODO 1002. The user ran `SHARDS=373 ../memtier_run.sh s373 ./barchd yes 10 6`:
+- Fill 3,000,780 SET/s. dbsize 10,000,000.
+- 1:10 SET:GET, 10 s: 8,023,641 ops/s (7,294,215 GET/s, 729,426 SET/s).
+  p50 0.575 ms, p99 1.143 ms, p99.9 2.479 ms.
+- RSS 1,309,384 KB.
+
+The user called it the hybrid structure. Checked: `hybrid_keys` defaults to
+on (src/configuration.h), and a shard's hybrid_active() is ordered_keys and
+hybrid_keys together (src/abstract_shard.h). So ordered_keys=yes runs the
+ordered trie plus a hash index, and that is the default. Only
+internal_shards=373 differs from a stock barchd.
+
+Against DONE 949's hash-only run: 2% fewer ops/s, p99 1.14 ms against
+1.04 ms, 28% more memory (1.31 GB against 1.02 GB), and fill at about half
+the rate (3.0M against 5.7M SET/s).
+
+`deploy/aws/LISTING.md`: the throughput section now quotes this run (8.0M
+ops/s, keys in order, the default) and gives the hash-only 8.2M in 1.0 GB in
+one sentence. The notes keep both runs. Long description 2,900/5,000.
+
+Not measured: anything on EC2.
+
+## 951. Listing quotes the ordered run in high power mode [29-11-2026]
+
+TODO 1003. The user reran DONE 950's command
+(`SHARDS=373 ../memtier_run.sh s373 ./barchd yes 10 6`) with the Zen 4 in
+high power mode:
+- Fill 3,090,199 SET/s. dbsize 10,000,000.
+- 1:10 SET:GET, 10 s: 8,327,722 ops/s (7,570,652 GET/s, 757,070 SET/s).
+  p50 0.551 ms, p99 1.031 ms, p99.9 2.431 ms.
+- RSS 1,311,032 KB.
+
+Against DONE 950: 3.8% more ops/s, p99 1.03 ms against 1.14 ms, the same
+memory. It now beats DONE 949's hash-only 8.2M, but that run's power mode is
+not known, so the listing doesn't compare the two on speed.
+
+`deploy/aws/LISTING.md`: the throughput section quotes 8.3M ops/s, 7.6M
+reads/s, p50 0.55 ms, p99 1.03 ms, and names the high power mode. The
+hash-only sentence now gives only its memory, 1.0 GB. The notes keep all
+three runs. Long description 2,918/5,000.

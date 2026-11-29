@@ -27,7 +27,7 @@ buyer's guide. Its text fits the listing's 4,000-character usage field.
   `/root/barch-credentials` (mode 600). Until that is done barchd only listens on
   127.0.0.1. If it fails, barchd does not start.
 - First boot also makes the `cdc` user, with
-  `+read +write +keys +connection +function`, and writes its password to
+  `+read +write +keys +connection +function +stats`, and writes its password to
   `/etc/barch/cdc-password` (mode 600, owned by `barch-cdc`). It loads the
   `debezium-sink` package (CDCAPPLY) through barchd's git sync into the key
   space `cdc`, declares the queue `debezium`, and runs
@@ -186,8 +186,8 @@ Debezium's HTTP sink. `CDC.md` says how to switch.
   1,000,000, so after about an hour the change goes to the dead letter queue
   and the changes behind it apply. Fixing that needs a backoff in barch's
   queue service (`src/queue_service.cpp`), not in this folder.
-- `+function` and `+connection` give `cdc` more than XADD: ECHO, CLIENT, HELLO,
-  PUBLISH, the route commands, and running and changing stored functions. ACL,
+- `+function`, `+connection` and `+stats` give `cdc` more than XADD: ECHO,
+  CLIENT, HELLO, PUBLISH, INFO, STATS, OPS, the route commands, and running and changing stored functions. ACL,
   CONFIG, SAVE and FLUSHALL stay refused. barch has no right for one function.
 - barchex S3 takes static keys from `configuration` only. barch has no
   per-space ACL, so any user with `+read`, `cdc` included, can read

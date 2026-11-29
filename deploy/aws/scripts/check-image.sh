@@ -36,6 +36,8 @@ sink=/opt/barch/debezium-sink
 [ "$(stat -c %U "$sink")" = barch ] || fail "$sink is not owned by barch"
 [ "$(runuser -u barch -- git -C "$sink" rev-parse --abbrev-ref HEAD)" = main ] || fail "$sink is not on main"
 [ -z "$(runuser -u barch -- git -C "$sink" status --porcelain)" ] || fail "$sink has uncommitted changes"
+# CDC.md has the buyer commit here as barch, which has no identity of its own.
+runuser -u barch -- git -C "$sink" var GIT_COMMITTER_IDENT >/dev/null 2>&1 || fail "$sink has no git identity"
 [ -f /opt/barch/share/debezium-queue.luau ] || fail "no queue declaration"
 [ -x /opt/barch/libexec/debezium-run.sh ] || fail "no debezium-run.sh"
 bx=/opt/barch/barchex

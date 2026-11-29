@@ -104,7 +104,7 @@ source "amazon-ebs" "barchd" {
   ami_description = "barch ${var.barch_version} (barchd) on Ubuntu 24.04 LTS"
 
   ssh_username = "ubuntu"
-  # Packer's temporary security group allows SSH from this machine only.
+  # Packer's temporary security group allows SSH from the build host's public IP only.
   temporary_security_group_source_public_ip = true
 
   # Marketplace: HVM, EBS, not encrypted, IMDSv2 only.

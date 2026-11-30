@@ -4172,8 +4172,8 @@ end</pre>
 <div class="notice note"><b>Queue files are durable, but delivery is still at least once.</b> A crash after the handler finishes and before the live record is removed can deliver the same message again. Use an idempotency key, such as the sequence number, when processing side effects.</div>
 
 <h3><code>QUEUE STATUS</code></h3>
-<pre class="solo">declared=queues/work name=work space=jobs call=TAKE user=worker enabled=on durability=each max_attempts=5 waiting=0 delivered=12 failed=1 dead=0 unsynced=0 running=yes</pre>
-<p>Status includes the declaration, delivery settings, live waiting count, in-memory delivery counters, dead-letter count, how many bytes have been written to the queue file and not yet synced, and the current running state. With <code>durability = timer</code> the queue is synced on the maintenance tick, so <code>unsynced</code> goes back to 0 within a tick of the last write. A declaration or runtime failure appears as <code>error=...</code> or <code>last_error=...</code>. With no declarations, the reply is <code>no queues are configured</code>.</p>
+<pre class="solo">declared=queues/work name=work space=jobs call=TAKE user=worker enabled=on durability=each max_attempts=5 waiting=0 delivered=12 failed=1 dead=0 unsynced=0 running=yes reads=4</pre>
+<p>Status includes the declaration, delivery settings, live waiting count, in-memory delivery counters, dead-letter count, how many bytes have been written to the queue file and not yet synced, the current running state, and <code>reads</code>. That last one counts how often the consumer has compiled the declarations since the server started. It is the same on every line. It grows with rescans and polls, not with pushes. With <code>durability = timer</code> the queue is synced on the maintenance tick, so <code>unsynced</code> goes back to 0 within a tick of the last write. A declaration or runtime failure appears as <code>error=...</code> or <code>last_error=...</code>. With no declarations, the reply is <code>no queues are configured</code>.</p>
 </div>
 </div>
 

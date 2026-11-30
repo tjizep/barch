@@ -239,6 +239,11 @@ namespace barch {
          * EIO would, so the broken path can be tested without a failing disk.
          */
         static inline std::atomic<uint32_t> failing_syncs_for_test{0};
+        /**
+         * Tests only: writes made to any queue file. Under each_add every one
+         * waits on the device, so this is what an add costs - TODO 1007.
+         */
+        static inline std::atomic<uint64_t> writes_for_test{0};
 
     private:
         mutable std::string broken_reason{};
@@ -278,6 +283,10 @@ namespace barch {
         void ring_read(uint64_t position, uint8_t* into, uint32_t count) const;
         void ring_write(uint64_t position, const uint8_t* from, uint32_t count) const;
         void ring_erase(uint64_t position, uint64_t length) const;
+        /** an element's length and bytes, in one write where that can be done */
+        void write_element(uint64_t position, const uint8_t* data, uint32_t count) const;
+        /** the largest element write_element() copies to write in one go */
+        static constexpr uint32_t one_write_limit = 64 * 1024;
 
         [[nodiscard]] uint64_t wrap_position(uint64_t position) const;
         [[nodiscard]] element read_element(uint64_t position) const;

@@ -4187,3 +4187,8 @@
 1001. [Done] Listing quotes the 373-shard throughput run [29-11-2026] Nr 949 92d6b43
 1002. [Done] Listing leads with the ordered-keys throughput run [29-11-2026] Nr 950 92d6b43
 1003. [Done] Listing quotes the ordered run in high power mode [29-11-2026] Nr 951 92d6b43
+1004. [Done] The default space keeps a change log with node_aof [29-11-2026] Nr 952 9679778
+1005. [Done] The queue consumer no longer stalls under a fast publisher [29-11-2026] Nr 953 9679778
+1006. [Done] AWS CDC stress rerun with DONE 952 and DONE 953 [29-11-2026] Nr 954 9679778
+
+1007. [Done] A queue_file add makes two synchronous writes, not three [29-11-2026] Nr 955 9679778

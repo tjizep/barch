@@ -213,6 +213,16 @@ namespace barch {
          */
         std::string aof_dir{"off"};
         /**
+         * Whether the default space, `node`, keeps a change log in `aof_dir` -
+         * TODO 1004. `node` takes no per space settings, so `node.aof` can't
+         * ask for one. Writes made without USE then lived only until the next
+         * save, and the CDC sink writes all its keys there.
+         *
+         * A server setting, not a key in the configuration space, so it is not
+         * lost in the crash it is there for.
+         */
+        bool node_aof{false};
+        /**
          * Where queue files go - TODO 366. The file is `<dir>/<name>.queue`,
          * and the dead letter queue beside it is `<dir>/<name>.queue.dead`.
          *
@@ -386,6 +396,8 @@ namespace barch {
     bool parse_durability(const std::string& text, aof_sync_setting& into);
     /** where change logs go, empty when there are none */
     std::string get_aof_dir();
+    /** whether the default space keeps a change log - TODO 1004 */
+    bool get_node_aof();
     /** where queue files go, empty when queues have nowhere to live - TODO 366 */
     std::string get_queue_dir();
     /** which HTTP headers a recording keeps, comma separated; empty for none */

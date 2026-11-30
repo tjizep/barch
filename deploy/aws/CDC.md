@@ -53,6 +53,11 @@ A change that isn't JSON is dropped and counted in the key `cdc:dropped`.
 - XADD answers only after the change is on the queue. The queue writes each
   change to disk (`durability = "each"`) in `/var/lib/barch/queues`. If barchd
   is down, Debezium sends the batch again.
+- A key survives a crash once `CDCAPPLY` has written it. The queue drops a
+  change after `CDCAPPLY` returns, so the key must be on disk by then. The
+  global space keeps a change log for that: `node_aof=on` with
+  `aof_durability=each` in `/etc/barch/barchd.env`. Turn it off and a crash
+  loses every key written since the last save.
 - A change can be applied twice after a restart. DEL and SET give the same
   result either way.
 - A change that fails stays at the head, and the changes behind it wait. See

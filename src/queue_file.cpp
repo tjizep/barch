@@ -237,6 +237,7 @@ namespace barch {
     }
 
     void queue_file::write_at(uint64_t position, const uint8_t* from, uint32_t count) const {
+        writes_for_test.fetch_add(1, std::memory_order_relaxed);
         uint32_t done = 0;
         while (done < count) {
             const ssize_t n = ::pwrite(fd, from + done, count - done, (off_t) (position + done));
@@ -275,6 +276,29 @@ namespace barch {
         const auto before_end = (uint32_t) (file_length - position);
         write_at(position, from, before_end);
         write_at(header_length, from + before_end, count - before_end);
+    }
+
+    /*
+     * Under each_add every write waits on the device, so writing the length and
+     * the bytes apart cost an add a wait more than it needs - TODO 1007. Together
+     * they are still before the header, which is the order that matters. An
+     * element that wraps, or is too big to copy cheaply, keeps two writes.
+     */
+    void queue_file::write_element(uint64_t position, const uint8_t* data, uint32_t count) const {
+        uint8_t head[element_header_length]{};
+        qf_put_u32(head, count);
+        position = wrap_position(position);
+        if (count > one_write_limit || position + element_header_length + count > file_length) {
+            ring_write(position, head, element_header_length);
+            if (count > 0)
+                ring_write(position + element_header_length, data, count);
+            return;
+        }
+        std::vector<uint8_t> framed(element_header_length + count);
+        std::memcpy(framed.data(), head, element_header_length);
+        if (count > 0)
+            std::memcpy(framed.data() + element_header_length, data, count);
+        write_at(position, framed.data(), (uint32_t) framed.size());
     }
 
     void queue_file::ring_erase(uint64_t position, uint64_t length) const {
@@ -483,11 +507,7 @@ namespace barch {
             ? header_length
             : wrap_position(last.position + element_header_length + last.length);
 
-        uint8_t head[element_header_length]{};
-        qf_put_u32(head, count);
-        ring_write(position, head, element_header_length);
-        if (count > 0)
-            ring_write(position + element_header_length, data, count);
+        write_element(position, data, count);
 
         /*
          * The header last, which is what makes this atomic: until it is written

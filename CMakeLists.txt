@@ -2518,6 +2518,13 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestAofAhead PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # the default space keeps a change log when node_aof is on - TODO 1004
+        add_test(NAME TestNodeAof
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/nodeaoftest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestNodeAof PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # what a script can't reach in a transaction, and a nested CALLF joining it - TODO 708
         add_test(NAME TestTxScriptApi
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/txscriptapitest.py
@@ -2836,6 +2843,11 @@ else()
         # the consumer: a published message reaching its function - TODO 366
         add_test(NAME TestQueueConsumer
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/queueconsumertest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+        # a fast publisher does not make the consumer recompile - TODO 1005
+        add_test(NAME TestQueueReads
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/queuereadstest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
         add_test(NAME TestCron

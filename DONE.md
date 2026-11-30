@@ -47794,3 +47794,164 @@ not known, so the listing doesn't compare the two on speed.
 reads/s, p50 0.55 ms, p99 1.03 ms, and names the high power mode. The
 hash-only sentence now gives only its memory, 1.0 GB. The notes keep all
 three runs. Long description 2,918/5,000.
+
+
+## 952. The default space keeps a change log with node_aof [29-11-2026]
+
+    The CDC sink lost keys in a crash. On AWS, a SIGKILL of barchd 30 s into
+    a 40 tx/s sysbench run left about 54k of 400k rows stale. The queue had
+    already dropped those changes, so nothing replayed them.
+
+    The entry guessed a missing log. That was right, but the cause was not
+    the image's `aof_dir off`. Turning on `aof_dir` and `cdc.aof on` changed
+    nothing. The sink writes its keys into the default space `node`, through
+    `barch.space["0"]`. `key_space.cpp` reads no per space settings for
+    `node`, so `node.aof` can't be set and `node` never kept a log. DONE 337
+    says internal spaces log only "unless named". `node` can't be named.
+
+    The fix is a server setting, `node_aof`, off by default. When it is on,
+    the default space asks for a change log in `aof_dir`, the way
+    `<space>.aof on` does. The default space already takes its shard count
+    from a server setting (`internal_shards`). A server setting also sits in
+    barchd.env. A key in the configuration space is lost in the crash it is
+    there for (TODO 359).
+
+    The image turns it on: `barchd.env` now ships
+    `aof_dir=/var/lib/barch/aof node_aof=on aof_durability=each`. CDC.md
+    states the guarantee and what turning it off costs.
+
+    `test/nodeaoftest.py` (TestNodeAof):
+
+      - with node_aof on, 500 SETs after a SAVE all come back after a SIGKILL
+      - an overwrite and a delete come back too
+      - so does a write that a function in another space makes to space "0",
+        the sink's path
+      - without node_aof, aof_dir alone still gives the default space no log
+
+    On the old build the test fails: barchd rejects `node_aof` and exits 2.
+    configtest.py lists the new setting.
+
+    Not checked: the throughput cost of `each` on the global space. The queue
+    is `each` already, and on gp3 that held at about 240 changes/s. A synced
+    log write per key adds to that. One sync covers every write appended while
+    it runs (TODO 775), so the cost is less than one round trip per write
+    under load. That has not been measured on AWS. Also left alone: the
+    configuration space still has no log, so a queue declaration changed
+    without a SAVE is lost in a crash.
+
+    336 of 336 tests pass.
+
+## 953. The queue consumer no longer stalls under a fast publisher [29-11-2026]
+
+Asked: fix the stall from the AWS sysbench run. Debezium XADDs into barch.*
+streams, XQUEUE pushes each entry to the `debezium` queue, and the consumer fell
+minutes behind.
+
+Found: the cause was as predicted, but the cost was higher than expected.
+Every push called `consumer::wake()`, and each wake posted its own `tick()`.
+Each tick read the declarations twice, once itself and once in `reconcile()`.
+Each delivery's `record()` ran one more tick. A read compiles every Luau
+declaration. The new test counted 798 reads for 200 pushes, about four per push.
+
+Changed, in `src/queue_service.cpp`:
+- `reconcile()` keeps the full read, broken entries too, with its time, in the
+  registry. A tick works from that copy. It reads again only once the copy is
+  a poll old. A SETF or REMF still reconciles at once through
+  `request_rescan()`, and so do LOAD and replicas through
+  `function_keys_changed()`. The TODO 604 ordering holds: the tick no longer
+  applies a copy of its own, and only `reconcile()` applies, under `opening()`.
+- `begin()` reconciles before its first tick. The registry outlives a consumer.
+- `wake()` posts a tick only when none is queued (`wake_queued`). The tick
+  clears the flag with an exchange before it looks. The exchange reads the
+  pusher's exchange, so the pushed message is there to see. A push after the
+  clear posts again.
+- `QUEUE STATUS` shows `reads=`, the service's declaration reads since start.
+  Its own read for the status is not counted. Documented in `docs/index.html`.
+
+Test: `test/queuereadstest.py` (TestQueueReads, port 14570). It pushes 200
+messages to a queue with a one hour poll and counts reads across the drain. On
+the old logic it read 798 times and failed. With the fix it reads 0 times. The
+handler is called TALLY. COUNT is a taken name, and the first draft called the
+wrong thing. Full suite: 337 of 337 pass.
+
+Not checked:
+- The fold of wakes has no test of its own. How many wakes fold depends on
+  thread timing, and the tests take no timing. The read count is the cost
+  that grew with load.
+- No AWS rerun of the CDC stress test.
+
+## 954. The AWS CDC stress test, rerun with DONE 952 and DONE 953 [29-11-2026]
+
+Asked: stress the CDC path on AWS again, with both fixes in. The first run did
+412k sysbench transactions in 120 s at 4 threads, unthrottled. The queue backed
+up to 1.65M messages and took 1,797 s to drain, at about 1,140 a second.
+
+Set up: as before. Two c7g.large hosts, Postgres 16 with 4 sysbench tables of
+100k rows, and the barchd 0.5.8b image. barchd was swapped for a build of the
+working tree, made on a temporary c7g.2xlarge with -march=armv8-a. node_aof=on.
+
+Predicted: a far faster drain with aof_durability=each.
+
+Found:
+- With aof_durability=each the drain is slower, not faster: 175 messages a
+  second, at 8% CPU. The disk is the limit. node.aof is opened O_DSYNC, and each
+  record takes three synchronous pwrites (length, data, header) of about 0.9 ms
+  on gp3. A CDC message writes about two records, so 5.7 ms a message. The first
+  run had no node log, so it never paid this.
+- `CONFIG SET aof_durability timer` changes nothing while running. The open file
+  keeps its O_DSYNC. A restart is needed.
+- Unthrottled, node_aof=on, aof_durability=timer, queue durability timer: 413k
+  transactions in 120 s. The queue peaked at 973k and drained in about 300 s.
+  Delivery ran at about 6,000 a second, five times the first run. barchd used
+  up to 130% CPU. The queue fix is the gain; the declarations were read 143
+  times in the whole drain.
+- SIGKILL of barchd 40 s into a 90 s run at 30 tx/s, node log and queue both on
+  each: barchd replayed 42,750 writes and 6,106 deletes from node.aof on restart.
+  verify.py: 400,000 rows ok, 0 differ, 0 missing, 0 stale keys.
+- verify.py after every run: 400,000 ok. The first unthrottled pass showed only
+  123k keys. That was not loss: sysbench's default `special` distribution
+  touches only the middle third of the ids. verify.py `--fix` now fills missing
+  rows as well, and the rest were loaded before the crash test.
+- A configuration:SETF made after the last save was lost by a SIGKILL. The
+  queue came back on its older timer declaration. The configuration space has
+  no change log.
+- QUEUE STATUS once read waiting=0 with about 100k waiting. That ended a drain
+  loop early. Seen once, not chased.
+
+Torn down: the three instances, their volumes, the security group and the
+cdc-stress key pair. Nothing tagged Project=cdc-stress is left.
+
+Not done:
+- Writing a node.aof record in one or two syncs instead of three.
+- A change log for the configuration space.
+- The waiting=0 reading in QUEUE STATUS.
+
+## 955. A queue_file add makes two synchronous writes, not three [29-11-2026]
+
+Asked: cut the syncs per node.aof record (DONE 954). Under each_add the file
+is O_DSYNC, so every pwrite waits on the device. add() wrote the 4 byte
+length, then the bytes, then the header. That was three waits. On gp3 it was
+about 2.7 ms a record, and it held CDC delivery to 175 a second.
+
+Found: the length and the bytes can go in one write. Both still land before
+the header, and the header going last is what makes an add atomic. So the
+header stays a write of its own.
+
+Done:
+- `queue_file::write_element()` frames the length and the bytes in one buffer
+  and writes it once. Two cases keep the old two writes: an element that
+  wraps the ring end, and one over `one_write_limit` (64 KiB), which is not
+  worth a copy.
+- The plan said pwritev. It is a copied buffer instead, because the win32
+  shim only has pwrite.
+- `queue_file::writes_for_test` counts every `write_at()` call. Tests use it.
+- test/queuefiletest.cpp: one add under each_add now makes 2 writes. The old
+  code made 3, and the test failed on it as it should. A second test pads a
+  wrapping element through 8 offsets. It checks that the bytes read back
+  whole and that the file never grew, so the wrap path really ran.
+
+Checked: TestQueueFile, TestAofRecord and TestAofLog pass. The full suite
+passes, 337 of 337, after TestBarchInstallPy.
+
+Not checked: no AWS rerun. The expected rate is about 260 a second in place
+of 175 (two waits in place of three). That number is a guess until measured.

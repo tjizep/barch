@@ -116,11 +116,31 @@ struct registry {
      */
     std::unordered_map<std::string, barch::foreign::queue_spec> declared;
     bool declared_read{false};
+    /*
+     * The same read in full, broken ones too, and when it was made - TODO 1005.
+     * A tick works from this. Compiling them on every tick starved a busy queue.
+     */
+    heap::vector<barch::functions::queue_entry> entries;
+    std::chrono::steady_clock::time_point read_at{};
 };
 
 registry& reg() {
     static auto* r = new registry();
     return *r;
+}
+
+/*
+ * Times the service compiled the declarations, shown by QUEUE STATUS - TODO 1005.
+ * Each read compiles every one of them, so a read per tick starved a busy queue.
+ */
+std::atomic<uint64_t>& declaration_reads() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+
+heap::vector<barch::functions::queue_entry> read_declarations() {
+    declaration_reads().fetch_add(1, std::memory_order_relaxed);
+    return barch::functions::queue_declarations();
 }
 
 /** take the queue for one delivery; false while one is already out - TODO 517 */
@@ -322,7 +342,7 @@ std::shared_ptr<queue> queue_for(const std::string& name, std::string& err,
         return f;
     barch::foreign::queue_spec spec;
     bool declared = false;
-    for (const auto& e : barch::functions::queue_declarations()) {
+    for (const auto& e : read_declarations()) {
         if (!e.parse_err.empty() || !e.spec.is_queue)
             continue;
         if (e.spec.name == name) {
@@ -343,8 +363,8 @@ std::shared_ptr<queue> queue_for(const std::string& name, std::string& err,
 
 /**
  * Bring every open queue in line with the declarations - TODO 516. Called on a
- * rescan and at the top of every tick, so a declaration that changes some other
- * way (a LOAD, a replica) is followed within a poll too.
+ * rescan and by a tick once its copy is a poll old, so a declaration that changes
+ * some other way (a LOAD, a replica) is followed within a poll too - TODO 1005.
  *
  * The declarations are read here, under opening(), not handed in. The tick used
  * to read them and then wait for the lock, and a SETF's own rescan could apply
@@ -356,7 +376,8 @@ std::shared_ptr<queue> queue_for(const std::string& name, std::string& err,
 void reconcile() {
     std::lock_guard open_one(opening());
     std::unordered_map<std::string, barch::foreign::queue_spec> want;
-    for (const auto& e : barch::functions::queue_declarations()) {
+    auto all = read_declarations();
+    for (const auto& e : all) {
         if (e.parse_err.empty() && e.spec.is_queue)
             want.emplace(e.spec.name, e.spec);      // the first declaration of a name wins
     }
@@ -364,6 +385,8 @@ void reconcile() {
         std::lock_guard lock(reg().mut);
         reg().declared = want;
         reg().declared_read = true;
+        reg().entries = std::move(all);
+        reg().read_at = std::chrono::steady_clock::now();
     }
     std::vector<std::string> names;
     {
@@ -489,6 +512,24 @@ struct delivery {
  */
 std::string target_space(const std::string& declared) {
     return declared == "default" ? std::string{} : declared;
+}
+
+/**
+ * Every declaration as reconcile() last read them - TODO 1005. Read again first
+ * if that was `max_age_ms` ago or more, or never.
+ */
+heap::vector<barch::functions::queue_entry> declarations_within(uint64_t max_age_ms) {
+    bool stale = false;
+    {
+        std::lock_guard lock(reg().mut);
+        stale = !reg().declared_read
+                || std::chrono::steady_clock::now() - reg().read_at
+                   >= std::chrono::milliseconds(max_age_ms);
+    }
+    if (stale)
+        reconcile();
+    std::lock_guard lock(reg().mut);
+    return reg().entries;
 }
 
 /** the declaration of `name`, from what reconcile() last read */
@@ -860,6 +901,13 @@ struct consumer : std::enable_shared_from_this<consumer> {
      */
     std::mutex post_mu;
     std::atomic<int64_t> pending{0};
+    /*
+     * A wake's tick is posted and has not started - TODO 1005. Every push wakes
+     * the consumer, and each wake posted its own tick, so a busy queue had
+     * thousands waiting ahead of the deliveries' record(). One serves them all:
+     * the tick clears this before it looks, so a push it misses posts again.
+     */
+    std::atomic<bool> wake_queued{false};
     /** strand only, from here down */
     heap::string_map<queue_state> states;
 
@@ -874,16 +922,27 @@ struct consumer : std::enable_shared_from_this<consumer> {
     void begin() {
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t]() { tick(); });
+        // the registry outlives a consumer, so a new one reads afresh
+        asio::post(strand, [this, self, t]() {
+            reconcile();
+            tick();
+        });
     }
 
     void wake() {
         std::lock_guard g(post_mu);
         if (!barch::wake_core::may_post(barch::wake_core::poster::wake, stopping.load(), abandoned.load()))
             return;
+        if (wake_queued.exchange(true, std::memory_order_acq_rel))
+            return;             // the tick already posted will see this push
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t]() { tick(); });
+        asio::post(strand, [this, self, t]() {
+            // an exchange, not a store: it reads the pusher's exchange, so the
+            // message that push wrote is there for this tick to see
+            wake_queued.exchange(false, std::memory_order_acq_rel);
+            tick();
+        });
     }
 
     /** strand only */
@@ -1006,9 +1065,13 @@ struct consumer : std::enable_shared_from_this<consumer> {
     void tick() {
         if (stopping.load())
             return;
-        auto declared = barch::functions::queue_declarations();
-        // an open queue follows its declaration, or stops taking pushes - TODO 516
-        reconcile();
+        /*
+         * An open queue follows its declaration, or stops taking pushes - TODO 516.
+         * A rescan reconciles at once, so only a change made some other way waits
+         * for this, a poll at most. Reading them on every tick starved a busy
+         * queue - TODO 1005.
+         */
+        auto declared = declarations_within(idle_wait());
         uint64_t shortest = 300000;     // five minutes if nothing says otherwise
         for (auto& e : declared) {
             if (!e.spec.is_queue && e.parse_err.empty())
@@ -1292,7 +1355,8 @@ std::string status() {
           << " failed=" << v.failed
           << " dead=" << v.in_dead
           << " unsynced=" << unsynced_of(e.spec.name)
-          << " running=" << (v.running ? "yes" : "no");
+          << " running=" << (v.running ? "yes" : "no")
+          << " reads=" << declaration_reads().load(std::memory_order_relaxed);
         if (!e.parse_err.empty())
             o << " error=" << e.parse_err;
         else if (!v.last_error.empty())

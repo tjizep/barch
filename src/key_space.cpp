@@ -942,7 +942,12 @@ static size_t shards_on_disk(const std::string& decorated_name) {
              * to the server's `aof_dir` instead. A bare `aof_dir` says where
              * logs would go and gives none, so no space - the internal ones
              * least of all - keeps a log it was not asked to keep.
+             *
+             * The default space reads no per space settings, so it asks with
+             * the server's `node_aof` instead - TODO 1004.
              */
+            if (name == "node" && barch::get_node_aof())
+                aof_on = "on";
             const bool own_dir = !aof_dir.empty() && !cfg_off(aof_dir);
             // a space replicated with Raft has the Raft log, and two logs that
             // can disagree are worse than one - TODO 610

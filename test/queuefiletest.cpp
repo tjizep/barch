@@ -588,6 +588,56 @@ int main() {
         check(!peeked || into.size() == 40, "and nothing was sized from it");
     }
 
+    std::printf("an add under each_add makes two writes - TODO 1007\n");
+    {
+        /*
+         * Each write of an O_DSYNC file waits on the device. add() wrote the
+         * element's length, then its bytes, then the header: three waits, about
+         * 2.7 ms a record on gp3, which capped CDC delivery at 175 a second.
+         * The length and the bytes now go down in one write. The header stays
+         * on its own and last, since that order is what makes an add atomic.
+         */
+        ::unlink(path.c_str());
+        barch::queue_file q(path);      // each_add
+        q.add(std::string(40, 'a'));
+        const uint64_t before = barch::queue_file::writes_for_test.load();
+        q.add(std::string(40, 'b'));
+        const uint64_t made = barch::queue_file::writes_for_test.load() - before;
+        check(made == 2, "one add made " + std::to_string(made) + " writes");
+        q.remove();
+        std::vector<uint8_t> got;
+        check(q.peek(got) && as_text(got) == std::string(40, 'b'), "and it reads back whole");
+    }
+
+    std::printf("an add that wraps still reads back whole - TODO 1007\n");
+    {
+        /*
+         * An element that runs off the end of the ring takes the old writes.
+         * `pad` is the room left before the end: 0 starts it at the front,
+         * 1 to 3 split its length, 4 to 7 split its bytes.
+         */
+        for (uint32_t pad = 0; pad < 8; ++pad) {
+            ::unlink(path.c_str());
+            barch::queue_file q(path);
+            const uint64_t ring = barch::queue_file::initial_length - 32;
+            // `big` and then 10 bytes end `pad` short of the end; freeing `big`
+            // leaves the room at the front for the next to wrap into
+            const uint32_t big = (uint32_t) (ring - 2 * barch::queue_file::element_header_length - 10 - pad);
+            q.add(std::string(big, 'x'));
+            q.add(std::string(10, 'y'));
+            q.remove();
+            const std::string want(60, 'z');
+            q.add(want);
+            q.remove();
+            std::vector<uint8_t> got;
+            // the file never grew, so the element really went round the end
+            const bool ok = q.peek(got) && as_text(got) == want
+                            && q.file_bytes() == barch::queue_file::initial_length;
+            if (!ok || pad == 7)
+                check(ok, "a wrapped element reads back whole (split " + std::to_string(pad) + ")");
+        }
+    }
+
     ::unlink(path.c_str());
     std::printf("\n%s\n", failures == 0 ? "all queue_file checks pass"
                                         : "FAILURES: see above");

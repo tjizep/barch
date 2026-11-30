@@ -93,6 +93,7 @@ struct config_state {
     heap::string cgroup_memory_path{"off"};
     heap::string aof_durability{"timer"};
     heap::string aof_dir{"off"};
+    heap::string node_aof{"off"};
     heap::string queue_dir{"off"};
     heap::string traffic_headers{"off"};
     heap::string log_page_access_trace{};
@@ -2294,6 +2295,28 @@ static int ApplyAofDir(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModu
     return VALKEYMODULE_OK;
 }
 
+static ValkeyModuleString *GetNodeAof(const char *unused_arg, void *unused_arg) {
+    std::lock_guard lock(state().config_mutex);
+    return ValkeyModule_CreateString(nullptr, state().node_aof.c_str(), state().node_aof.length());
+}
+static int SetNodeAof(std::string val) {
+    std::lock_guard lock(state().config_mutex);
+    std::transform(val.begin(), val.end(), val.begin(), ::tolower);
+    if (!check_type(val, state().valid_on_off)) {
+        return VALKEYMODULE_ERR;
+    }
+    state().node_aof = val;
+    cfg().node_aof = val == "on" || val == "true" || val == "yes";
+    return VALKEYMODULE_OK;
+}
+static int SetNodeAof(const char *unused_arg, ValkeyModuleString *val, void *unused_arg,
+                      ValkeyModuleString **unused_arg) {
+    return SetNodeAof(std::string(ValkeyModule_StringPtrLen(val, nullptr)));
+}
+static int ApplyNodeAof(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModuleString **unused_arg) {
+    return VALKEYMODULE_OK;
+}
+
 static ValkeyModuleString *GetQueueDir(const char *unused_arg, void *unused_arg) {
     std::lock_guard lock(state().config_mutex);
     return ValkeyModule_CreateString(nullptr, state().queue_dir.c_str(), state().queue_dir.length());
@@ -2597,6 +2620,9 @@ int barch::register_valkey_configuration(ValkeyModuleCtx *ctx) {
 
     ret |= ValkeyModule_RegisterStringConfig(ctx, "aof_dir", "off", VALKEYMODULE_CONFIG_DEFAULT,
                                              GetAofDir, SetAofDir, ApplyAofDir, nullptr);
+
+    ret |= ValkeyModule_RegisterStringConfig(ctx, "node_aof", "off", VALKEYMODULE_CONFIG_DEFAULT,
+                                             GetNodeAof, SetNodeAof, ApplyNodeAof, nullptr);
 
     ret |= ValkeyModule_RegisterStringConfig(ctx, "queue_dir", "off", VALKEYMODULE_CONFIG_DEFAULT,
                                              GetQueueDir, SetQueueDir, ApplyQueueDir, nullptr);
@@ -3079,6 +3105,8 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
         return SetAofDurability(val);
     } else if (name == "aof_dir") {
         return SetAofDir(val);
+    } else if (name == "node_aof") {
+        return SetNodeAof(val);
     } else if (name == "queue_dir") {
         return SetQueueDir(val);
     } else if (name == "traffic_headers") {
@@ -3788,6 +3816,11 @@ std::string barch::get_aof_dir() {
     return cfg_off(cfg().aof_dir) ? std::string() : in_data_dir(cfg().aof_dir);
 }
 
+bool barch::get_node_aof() {
+    std::lock_guard lock(state().config_mutex);
+    return cfg().node_aof;
+}
+
 std::string barch::get_aof_durability() {
     std::lock_guard lock(state().config_mutex);
     return cfg().aof_durability;
@@ -3933,7 +3966,7 @@ static std::string cfg_float(F v) {
 
 const std::vector<std::string>& barch::configuration_names() {
     static const std::vector<std::string> names = {
-        "active_defrag", "aof_dir", "aof_durability", "queue_dir", "compression", "db_number_prefix", "eviction_policy",
+        "active_defrag", "aof_dir", "aof_durability", "node_aof", "queue_dir", "compression", "db_number_prefix", "eviction_policy",
         "cluster_heartbeat_ms", "cluster_secret", "external_host", "foreign_pool_max_age_ms", "foreign_script_insns",
         "function_slice_insns", "function_log_insns", "function_wasm_insns", "function_wasm_max_mb",
         "function_overtime_max", "function_overtime_threads", "function_overtime_max_ms",
@@ -4018,6 +4051,7 @@ static bool get_native_configuration_value(const std::string& name, std::string&
     else if (name == "cgroup_memory_path")          value = c.cgroup_memory_path;
     else if (name == "aof_durability")              value = c.aof_durability;
     else if (name == "aof_dir")                     value = c.aof_dir;
+    else if (name == "node_aof")                    value = cfg_bool(c.node_aof);
     else if (name == "queue_dir")                   value = c.queue_dir;
     else if (name == "traffic_headers")             value = c.traffic_headers;
     else if (name == "pre_evict_thresh")            value = cfg_float(c.pre_evict_thresh);

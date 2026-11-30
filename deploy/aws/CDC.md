@@ -50,20 +50,27 @@ A change that isn't JSON is dropped and counted in the key `cdc:dropped`.
 
 - Changes are applied in WAL order, one at a time. The queue hands out one
   change at a time, from the head.
-- XADD answers only after the change is on the queue. The queue writes each
-  change to disk (`durability = "each"`) in `/var/lib/barch/queues`. If barchd
-  is down, Debezium sends the batch again.
-- A key survives a crash once `CDCAPPLY` has written it. The queue drops a
-  change after `CDCAPPLY` returns, so the key must be on disk by then. The
-  global space keeps a change log for that: `node_aof=on` with
-  `aof_durability=each` in `/etc/barch/barchd.env`. Turn it off and a crash
-  loses every key written since the last save.
-- A change can be applied twice after a restart. DEL and SET give the same
-  result either way.
+- XADD answers only after the change is on the queue, in
+  `/var/lib/barch/queues`. If barchd is down, Debezium sends the batch again.
+- Debezium stores its WAL position in barchd, in the hash
+  `metadata:debezium:offsets`. It does this once a second
+  (`offset.flush.interval.ms`). Then it tells Postgres it may drop WAL up to
+  that position.
+- That write is a checkpoint. barchd's `checkpoint_key` names the hash. Before
+  the write goes in, barchd syncs the change logs, then marks the changes the
+  queue has handled as done, then syncs the queue. Between checkpoints nothing
+  is synced. The queue is declared `durability = "checkpoint"`, and
+  `aof_durability=timer` is enough for the change log.
+- After a crash, the queue holds every change since the last checkpoint, and
+  runs them again. Postgres still has the WAL past it. Nothing is lost, but up
+  to a second of changes runs twice.
+- A change applied twice gives the same result. DEL and SET give the same
+  result either way. While the queue catches up, a key can show an older value
+  for a moment.
 - A change that fails stays at the head, and the changes behind it wait. See
   Problems.
-- Debezium saves its WAL position in `/var/lib/barch-cdc/offsets.dat`. The
-  replication slot keeps WAL on the database until Debezium has read it.
+- The replication slot keeps WAL on the database until Debezium stores its
+  position.
 
 ## 1. Prepare Postgres
 
@@ -174,7 +181,7 @@ DROP PUBLICATION barch_cdc;
 - Debezium logs `not authorized`: the `cdc` user's password in
   `/etc/barch/cdc-password` no longer matches, or it lost a right. Set it again
   as admin, then `SAVE`:
-  `ACL SETUSER cdc on >PASSWORD +read +write +keys +connection +function +stats`.
+  `ACL SETUSER cdc on >PASSWORD +read +write +keys +connection +function +stats +hash`.
 - Debezium can't connect to Postgres: check the security group, `sslmode`, and
   the user's replication rights.
 

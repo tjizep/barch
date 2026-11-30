@@ -47955,3 +47955,66 @@ passes, 337 of 337, after TestBarchInstallPy.
 
 Not checked: no AWS rerun. The expected rate is about 260 a second in place
 of 175 (two waits in place of three). That number is a guess until measured.
+
+## 956. CDC checkpoints on the Postgres WAL, with no sync per message [30-11-2026]
+
+Asked: build the full checkpoint (TODO 1008). Debezium keeps its offset in
+barch and confirms the LSN to Postgres only after that write. Postgres keeps
+the WAL after the last confirmed LSN. So barch need not sync anything between
+checkpoints.
+
+Done:
+- `queue_file` can hold removals back (`sync_when::checkpoint`). A remove
+  moves the live head in memory only. The header on disk keeps the old head,
+  and the ring keeps that room, so an add never writes over a held element.
+  `removal_mark()` and `commit_removals(mark)` make removals up to a mark
+  final. A reopen gives held elements back.
+- Growth with removals held needed care. The ring grows from the head on
+  disk, not the live head. When the live head sits in the wrapped front part,
+  it moves with the data. Without that, a reader got "element at 1968 says it
+  is 1650614882 bytes". The test catches it.
+- A queue durability `checkpoint`. `mq::parse_durability` takes it and all of
+  `barch::parse_durability`. It lives in queue_service, because
+  messagequeuetest doesn't link configuration. The function_api validator
+  uses it too. The dead letter file of such a queue is `on_demand`: only an
+  operator removes from it.
+- `queue::checkpoint(mark)` syncs the queue file and the dead letter file,
+  commits the removals up to the mark, and syncs again.
+- `mq::checkpoint_queues()`: take each checkpoint queue's mark, sync every
+  space's change log (`sync_committed`, which throws on a broken log), then
+  checkpoint each queue. A failed sync commits nothing.
+- Server setting `checkpoint_key`, default "off". An HSET, HMSET or HSETNX on
+  that key runs `checkpoint_queues()` first, then the write, then syncs the
+  space's change log, then replies. A failure answers "checkpoint failed: ...",
+  and Debezium tries again. An atomic flag keeps the common case lock free.
+- Checked: XADD from barchex STREAMS calls `barch.queue` before it answers,
+  so a change is in the queue file (page cache) before Debezium sees OK.
+- Deploy: debezium.properties uses `RedisOffsetBackingStore` at
+  127.0.0.1:14000 as user cdc, key `metadata:debezium:offsets`, flushed each
+  second. barchd.env sets `checkpoint_key` and `aof_durability=timer`. The
+  debezium queue is `durability = "checkpoint"`. CDC.md and README.md say so.
+  The cdc user already has +connection (CLIENT SETNAME) and read/write.
+
+Tests:
+- test/queuefiletest.cpp: six new checks of held removals, a commit, an
+  emptied queue, adds that must not overwrite, a wrap after a commit, and
+  growth with removals held. They failed on the old code.
+- test/queuecheckpointtest.py (TestQueueCheckpoint): handled messages come
+  back after kill -9 with no checkpoint. After an HSET on the checkpoint key
+  they don't. An HSET on another key is no checkpoint. Run with `each` in
+  place of `checkpoint`, it fails on the first check, as it should. A handler
+  named COUNT clashed with a built-in command; it is TALLY.
+- test/configtest.py lists and sets `checkpoint_key`.
+- The full suite passes, 338 of 338, after TestBarchInstallPy.
+
+Found along the way:
+- A checkpoint queue never syncs and never drops held room by itself. With
+  no writer to the checkpoint key, its file only grows. The deploy always has
+  one: Debezium writes once a second.
+- After a crash, up to a second of changes runs again, in order. The end
+  state is the same, but a key can show an older value while the queue
+  catches up.
+- `RedisOffsetBackingStore` in the Debezium Server 3.7 image is assumed, not
+  checked on the instance. Its property names come from the 3.7.1 source.
+
+Not checked: no AWS run with a hard stop.

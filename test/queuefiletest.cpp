@@ -638,6 +638,144 @@ int main() {
         }
     }
 
+    /*
+     * Under `checkpoint` a removal stays in memory until commit_removals(). The
+     * header on disk keeps the old head, and the ring keeps its room, so a
+     * crash gives the removed elements back. A CDC queue wants that: the keys
+     * they were applied to may not be on the disk yet - TODO 1008.
+     */
+    const barch::sync_policy held_back{barch::sync_when::checkpoint, 0};
+    auto all_of = [](const barch::queue_file& q) {
+        std::vector<std::string> out;
+        q.for_each([&](const uint8_t* d, uint32_t n) {
+            out.emplace_back(reinterpret_cast<const char*>(d), n);
+            return true;
+        });
+        return out;
+    };
+    using texts = std::vector<std::string>;
+
+    std::printf("held removals come back after a reopen - TODO 1008\n");
+    {
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, held_back);
+            q.add("a"); q.add("b"); q.add("c");
+            q.remove(2);
+            check(q.size() == 1 && q.held_removals() == 2, "two removals are held");
+            std::vector<uint8_t> got;
+            check(q.peek(got) && as_text(got) == "c", "the live head is past them");
+        }
+        barch::queue_file q(path, held_back);
+        check(all_of(q) == texts{"a", "b", "c"}, "a reopen gives them back");
+    }
+
+    std::printf("a commit makes removals stick - TODO 1008\n");
+    {
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, held_back);
+            q.add("a"); q.add("b"); q.add("c"); q.add("d");
+            q.remove();
+            const uint64_t mark = q.removal_mark();
+            q.remove();             // after the mark: stays held
+            q.commit_removals(mark);
+            check(q.held_removals() == 1, "one removal is still held");
+        }
+        barch::queue_file q(path, held_back);
+        check(all_of(q) == texts{"b", "c", "d"}, "only the one before the mark is gone");
+    }
+
+    std::printf("a queue emptied under hold keeps its elements - TODO 1008\n");
+    {
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, held_back);
+            q.add("a"); q.add("b");
+            q.remove(2);
+            check(q.empty(), "empty to a reader");
+            q.add("c");
+            std::vector<uint8_t> got;
+            check(q.peek(got) && as_text(got) == "c", "the next add is the head");
+        }
+        {
+            barch::queue_file q(path, held_back);
+            check(all_of(q) == texts{"a", "b", "c"}, "and nothing went on the disk");
+            q.remove(3);
+            q.commit_removals(q.removal_mark());
+        }
+        barch::queue_file q(path, held_back);
+        check(q.empty(), "a commit of all of them empties the file");
+    }
+
+    std::printf("an add never writes over a held removal - TODO 1008\n");
+    {
+        /*
+         * Under each_add the room of a removed element is free at once. Held, it
+         * is not: the file grows rather than wrap onto bytes a crash would bring
+         * back.
+         */
+        ::unlink(path.c_str());
+        const uint32_t big = (uint32_t) (barch::queue_file::initial_length / 2);
+        {
+            barch::queue_file q(path, held_back);
+            q.add(std::string(big, 'x'));
+            q.remove();
+            q.add(std::string(big, 'y'));
+            q.add(std::string(big, 'z'));
+        }
+        barch::queue_file q(path, held_back);
+        check(all_of(q) == texts{std::string(big, 'x'), std::string(big, 'y'), std::string(big, 'z')},
+              "the held element is whole after the ring filled");
+    }
+
+    std::printf("an add that wraps after a commit reads back whole - TODO 1008\n");
+    {
+        ::unlink(path.c_str());
+        const uint64_t ring = barch::queue_file::initial_length - 32;
+        const uint32_t big = (uint32_t) (ring - 2 * barch::queue_file::element_header_length - 10);
+        {
+            barch::queue_file q(path, held_back);
+            q.add(std::string(big, 'x'));
+            q.add(std::string(10, 'y'));
+            q.remove();
+            q.commit_removals(q.removal_mark());
+            q.add(std::string(60, 'z'));
+            check(q.file_bytes() == barch::queue_file::initial_length, "the ring did not grow");
+        }
+        barch::queue_file q(path, held_back);
+        check(all_of(q) == texts{std::string(10, 'y'), std::string(60, 'z')}, "it wrapped and reads back");
+    }
+
+    std::printf("a ring that grows with removals held - TODO 1008\n");
+    {
+        /*
+         * Elements of 1000 bytes with their length. A to D fill the ring, A and
+         * B go for good, E wraps round the end and F is at the front. Holding C
+         * to E puts the live head (F) in the front part and the head on disk (C)
+         * in the back. G makes it grow, which moves the front part past the old
+         * end, so F moves too.
+         */
+        ::unlink(path.c_str());
+        const std::string a(996, 'a'), b(996, 'b'), c(996, 'c'), d(996, 'd'),
+                          e(996, 'e'), f(996, 'f'), g(996, 'g');
+        {
+            barch::queue_file q(path, held_back);
+            q.add(a); q.add(b); q.add(c); q.add(d);
+            q.remove(2);
+            q.commit_removals(q.removal_mark());
+            q.add(e); q.add(f);
+            q.remove(3);
+            q.add(g);
+            check(q.file_bytes() > barch::queue_file::initial_length, "the ring grew");
+            std::vector<uint8_t> got;
+            check(q.peek(got) && as_text(got) == f, "the live head moved with it");
+            check(all_of(q) == texts{f, g}, "a reader sees F and G");
+        }
+        barch::queue_file q(path, held_back);
+        check(all_of(q) == texts{c, d, e, f, g}, "a reopen gives back C to E as well");
+    }
+
     ::unlink(path.c_str());
     std::printf("\n%s\n", failures == 0 ? "all queue_file checks pass"
                                         : "FAILURES: see above");

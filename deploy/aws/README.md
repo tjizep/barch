@@ -27,7 +27,7 @@ buyer's guide. Its text fits the listing's 4,000-character usage field.
   `/root/barch-credentials` (mode 600). Until that is done barchd only listens on
   127.0.0.1. If it fails, barchd does not start.
 - First boot also makes the `cdc` user, with
-  `+read +write +keys +connection +function +stats`, and writes its password to
+  `+read +write +keys +connection +function +stats +hash`, and writes its password to
   `/etc/barch/cdc-password` (mode 600, owned by `barch-cdc`). It loads the
   `debezium-sink` package (CDCAPPLY) through barchd's git sync into the key
   space `cdc`, declares the queue `debezium`, and runs
@@ -152,8 +152,9 @@ Postgres --pgoutput--> debezium-server --Redis sink, XADD, AUTH cdc--> barchd: b
   Debezium names each stream `barch.<schema>.<table>`, from `topic.prefix`.
   XADD gives the entry an id and puts `{stream, id, fields}` on the queue.
   `NOSTORE` keeps it out of the stream, so the streams stay empty. XADD fails
-  if the queue won't take it, and Debezium sends the batch again. The queue writes each change
-  to disk (`durability = "each"`).
+  if the queue won't take it, and Debezium sends the batch again. The queue is
+  `durability = "checkpoint"`: it syncs when Debezium stores its offsets in
+  barchd. See CDC.md.
 - `luau/cdcapply.luau` is the queue's handler. It is in the key space `cdc`:
   barchex owns the global space, and barch lets one repository load into a
   space. It writes the keys in the global space through `barch.space["0"]`. Each table has a key template

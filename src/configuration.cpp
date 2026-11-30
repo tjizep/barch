@@ -137,6 +137,7 @@ struct config_state {
     heap::string functions_sync_ms{"0"};
     heap::string functions_git_pull{"off"};
     heap::string functions_git_branch{"main"};
+    heap::string checkpoint_key{"off"};
     heap::string functions_git_commit{"off"};
     heap::string functions_git_ssh_key{"off"};
     heap::string server_port{};
@@ -1982,6 +1983,31 @@ static int ApplyFunctionsGitBranch(ValkeyModuleCtx *unused_arg, void *unused_arg
     return VALKEYMODULE_OK;
 }
 
+// every HSET asks, so the common answer takes no lock - TODO 1008
+static std::atomic<bool> checkpoint_key_on{false};
+
+static ValkeyModuleString *GetCheckpointKey(const char *unused_arg, void *unused_arg) {
+    std::lock_guard lock(state().config_mutex);
+    return ValkeyModule_CreateString(nullptr, state().checkpoint_key.c_str(),
+                                     state().checkpoint_key.length());
+}
+static int SetCheckpointKey(const std::string& val) {
+    std::lock_guard lock(state().config_mutex);
+    if (val.empty())
+        return VALKEYMODULE_ERR;
+    state().checkpoint_key = val;
+    cfg().checkpoint_key = val;
+    checkpoint_key_on = val != "off";
+    return VALKEYMODULE_OK;
+}
+static int SetCheckpointKey(const char *unused_arg, ValkeyModuleString *val, void *unused_arg,
+                            ValkeyModuleString **unused_arg) {
+    return SetCheckpointKey(ValkeyModule_StringPtrLen(val, nullptr));
+}
+static int ApplyCheckpointKey(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModuleString **unused_arg) {
+    return VALKEYMODULE_OK;
+}
+
 static ValkeyModuleString *GetFunctionsGitCommit(const char *unused_arg, void *unused_arg) {
     std::lock_guard lock(state().config_mutex);
     return ValkeyModule_CreateString(nullptr, state().functions_git_commit.c_str(),
@@ -2798,6 +2824,9 @@ int barch::register_valkey_configuration(ValkeyModuleCtx *ctx) {
     ret |= ValkeyModule_RegisterStringConfig(ctx, "functions_git_branch", "main", VALKEYMODULE_CONFIG_DEFAULT,
                                                      GetFunctionsGitBranch, SetFunctionsGitBranch,
                                                      ApplyFunctionsGitBranch, nullptr);
+    ret |= ValkeyModule_RegisterStringConfig(ctx, "checkpoint_key", "off", VALKEYMODULE_CONFIG_DEFAULT,
+                                                     GetCheckpointKey, SetCheckpointKey,
+                                                     ApplyCheckpointKey, nullptr);
     ret |= ValkeyModule_RegisterStringConfig(ctx, "functions_git_commit", "off", VALKEYMODULE_CONFIG_DEFAULT,
                                                      GetFunctionsGitCommit, SetFunctionsGitCommit,
                                                      ApplyFunctionsGitCommit, nullptr);
@@ -3318,6 +3347,11 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
         if (r == VALKEYMODULE_OK)
             return ApplyFunctionsGitPull(nullptr, nullptr, nullptr);
         return r;
+    }else if (name == "checkpoint_key") {
+        auto r = SetCheckpointKey(val);
+        if (r == VALKEYMODULE_OK)
+            return ApplyCheckpointKey(nullptr, nullptr, nullptr);
+        return r;
     }else if (name == "functions_git_branch") {
         auto r = SetFunctionsGitBranch(val);
         if (r == VALKEYMODULE_OK)
@@ -3769,6 +3803,15 @@ uint64_t barch::get_functions_sync_ms() {
 bool barch::get_functions_git_pull() {
     return under_config_lock(cfg().functions_git_pull);
 }
+std::string barch::get_checkpoint_key() {
+    auto key = under_config_lock(cfg().checkpoint_key);
+    return key == "off" ? std::string() : key;
+}
+
+bool barch::checkpoint_key_set() {
+    return checkpoint_key_on.load(std::memory_order_relaxed);
+}
+
 std::string barch::get_functions_git_branch() {
     return under_config_lock(cfg().functions_git_branch);
 }
@@ -3980,7 +4023,7 @@ const std::vector<std::string>& barch::configuration_names() {
         "min_compressed_size", "min_fragmentation_ratio", "ordered_keys", "hybrid_keys",
         "arena_dir", "arena_map", "cgroup_memory_control", "cgroup_memory_headroom", "cgroup_memory_path",
         "functions_dir", "functions_sync_ms", "functions_git_pull", "functions_git_branch",
-        "functions_git_commit", "functions_git_ssh_key",
+        "functions_git_commit", "functions_git_ssh_key", "checkpoint_key",
         "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file", "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "save_interval",
         "server_binding", "server_port", "static_bloom_filter",
         "tls_pem_certificate_chain_file", "tls_private_key_file", "tls_tmp_dh_file",
@@ -4043,6 +4086,7 @@ static bool get_native_configuration_value(const std::string& name, std::string&
     else if (name == "functions_git_branch")         value = c.functions_git_branch.empty() ? "main" : c.functions_git_branch;
     else if (name == "functions_git_commit")         value = c.functions_git_commit.empty() ? "off" : c.functions_git_commit;
     else if (name == "functions_git_ssh_key")        value = c.functions_git_ssh_key;
+    else if (name == "checkpoint_key")               value = c.checkpoint_key.empty() ? "off" : c.checkpoint_key;
     else if (name == "traffic_capture")             value = state().traffic_capture.c_str();
     else if (name == "traffic_file")                value = c.traffic_file;
     else if (name == "traffic_max_bytes")           value = std::to_string(barch::get_traffic_max_bytes());

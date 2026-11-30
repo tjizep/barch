@@ -28,11 +28,13 @@ ADMIN_USER=${ADMIN_USER:-admin}
 # Debezium logs in as this user. +connection is for the PING Debezium sends
 # before each batch. +stats is for the INFO it sends with each batch for its
 # memory check, which runs even with the check turned off. +function is for
-# XADD: a stored function's command needs it. Together they also allow ECHO,
-# CLIENT, HELLO, PUBLISH, STATS, OPS, the route commands, and running and
-# changing functions. They don't allow ACL, CONFIG, SAVE or FLUSHALL.
+# XADD: a stored function's command needs it. +hash is for the offset store:
+# Debezium keeps its WAL position in a hash (see debezium.properties). Together
+# they also allow ECHO, CLIENT, HELLO, PUBLISH, STATS, OPS, the route commands,
+# and running and changing functions. They don't allow ACL, CONFIG, SAVE or
+# FLUSHALL.
 CDC_USER=${CDC_USER:-cdc}
-CDC_RIGHTS=${CDC_RIGHTS:-+read +write +keys +connection +function +stats}
+CDC_RIGHTS=${CDC_RIGHTS:-+read +write +keys +connection +function +stats +hash}
 CDC_PASS_FILE=${CDC_PASS_FILE:-/etc/barch/cdc-password}
 CDC_OWNER=${CDC_OWNER:-barch-cdc}
 # The package with CDCAPPLY, a git repository, and the queue that feeds it. The queue's dir is set to $DATA_DIR/queues below.

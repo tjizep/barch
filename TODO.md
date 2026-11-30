@@ -4192,3 +4192,7 @@
 1006. [Done] AWS CDC stress rerun with DONE 952 and DONE 953 [29-11-2026] Nr 954 9679778
 
 1007. [Done] A queue_file add makes two synchronous writes, not three [29-11-2026] Nr 955 9679778
+
+1008. [Done] CDC checkpoints on the Postgres WAL, with no sync per message [30-11-2026] Nr 956 17338be
+
+1009. The cdc user can't use the Redis offset store. Debezium's RedisOffsetBackingStore runs HGETALL and HSET on metadata:debezium:offsets. Hash commands need the hash category, and CDC_RIGHTS in barch-firstboot.sh lacks +hash. Found on AWS: "not authorized" on each offset read, and no changes flow. Fix: add +hash to CDC_RIGHTS, its comment, CDC.md and README.md. Settled when a fresh host's cdc user can HSET the key, and the AWS hard-stop run passes with it.

@@ -2383,9 +2383,9 @@ namespace functions {
             err = "'" + spec.name + "' is not a queue name";
             return false;
         }
-        barch::aof_sync_setting sync;
-        if (!barch::parse_durability(spec.durability, sync)) {
-            err = "queue service() durability is none, timer, each or a size like 512kb - '"
+        barch::sync_policy sync;
+        if (!barch::mq::parse_durability(spec.durability, sync)) {
+            err = "queue service() durability is none, timer, each, checkpoint or a size like 512kb - '"
                   + spec.durability + "' is none of those";
             return false;
         }

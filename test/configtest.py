@@ -36,7 +36,7 @@ EXPECTED = {
     "max_modifications_before_save", "max_resp_connections", "max_scan_iterators",
     "min_compressed_size", "min_fragmentation_ratio", "ordered_keys", "hybrid_keys",
     "functions_dir", "functions_sync_ms", "functions_git_pull", "functions_git_branch",
-    "functions_git_commit", "functions_git_ssh_key",
+    "functions_git_commit", "functions_git_ssh_key", "checkpoint_key",
     "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file",
     "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "save_interval",
     "server_binding", "server_port", "static_bloom_filter",
@@ -168,6 +168,8 @@ NEW_VALUE = {
     "functions_git_branch": "master",
     "functions_git_commit": "0123456789abcdef0123456789abcdef01234567",
     "functions_git_ssh_key": "file:/tmp/barch-deploy-key",
+    # a write to this key is a queue checkpoint - TODO 1008
+    "checkpoint_key": "metadata:debezium:offsets",
     "pre_evict_thresh": "0.75",
     "rpc_client_max_wait_ms": "15000",
     "rpc_max_buffer": "262144",

@@ -15,6 +15,8 @@
 #include <cmath>
 #include <limits>
 #include "key_type.h"
+#include "configuration.h"
+#include "queue_service.h"
 #include "art/iterator.h"
 static thread_local composite hash_query;
 extern "C"{
@@ -44,6 +46,20 @@ int hset_impl(caller& cc, const arg_t& args, hset_mode mode) {
     }
     if (key_ok(args[1]) != 0) {
         return cc.push_null();
+    }
+    /*
+     * A write to the checkpoint key - TODO 1008. Debezium keeps its offsets
+     * there and acknowledges the WAL up to them, so they must not get ahead of
+     * the queues: checkpoint first, write, then push the write itself down.
+     */
+    const bool checkpoint = barch::checkpoint_key_set()
+        && args[1].to_view() == barch::get_checkpoint_key();
+    if (checkpoint) {
+        try {
+            barch::mq::checkpoint_queues();
+        } catch (const std::exception& e) {
+            return cc.push_error((std::string("checkpoint failed: ") + e.what()).c_str());
+        }
     }
     barch::sharded_store store(cc.kspace());
     // a name already holding a plain value is not a hash to add fields to, and neither is
@@ -87,6 +103,14 @@ int hset_impl(caller& cc, const arg_t& args, hset_mode mode) {
     }
     if (too_big) {
         return cc.push_error(too_large_message());
+    }
+    if (checkpoint) {
+        try {
+            if (const auto& log = cc.kspace()->get_change_log())
+                log->sync_committed();
+        } catch (const std::exception& e) {
+            return cc.push_error((std::string("checkpoint failed: ") + e.what()).c_str());
+        }
     }
     if (mode == hset_mode::ok) {
         return cc.push_simple("OK");

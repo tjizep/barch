@@ -59,7 +59,8 @@ namespace barch {
         never,       // barch never syncs; the page cache decides
         on_demand,   // only when sync() is called, e.g. from a timer
         each_add,    // every addition, before add() returns
-        after_bytes  // once this many bytes have been added since the last sync
+        after_bytes, // once this many bytes have been added since the last sync
+        checkpoint   // only when sync() is called, and removals held - TODO 1008
     };
 
     struct sync_policy {
@@ -245,6 +246,24 @@ namespace barch {
          */
         static inline std::atomic<uint64_t> writes_for_test{0};
 
+        /*
+         * Held removals - TODO 1008. Under `checkpoint` a removal changes what
+         * peek() and size() see, but not the header on disk. That keeps the head
+         * of the last commit, and the ring keeps the room of what was removed
+         * since, so a crash brings those elements back. A CDC queue wants this:
+         * the keys an element was applied to may not have reached the disk yet,
+         * and once it is gone from the queue nothing applies it again.
+         *
+         * The owner takes a mark, makes what the removals did durable, and then
+         * commits up to the mark. Removals after the mark stay held.
+         */
+        /** removals not yet in the header on disk */
+        [[nodiscard]] uint32_t held_removals() const { return held_removed; }
+        /** every removal so far: a mark for commit_removals() */
+        [[nodiscard]] uint64_t removal_mark() const { return removed_total; }
+        /** write the header so the file starts past removal `mark`. Not synced */
+        void commit_removals(uint64_t mark);
+
     private:
         mutable std::string broken_reason{};
         /** refuse a change once broken */
@@ -276,6 +295,13 @@ namespace barch {
         uint32_t element_count{0};
         element first{};
         element last{};
+        /** held removals - TODO 1008: how many, every one ever, and the head on disk */
+        uint32_t held_removed{0};
+        uint64_t removed_total{0};
+        element kept_first{};
+        /** the head and count the header on disk has */
+        [[nodiscard]] element disk_first() const { return held_removed > 0 ? kept_first : first; }
+        [[nodiscard]] uint32_t disk_count() const { return element_count + held_removed; }
 
         void read_at(uint64_t position, uint8_t* into, uint32_t count) const;
         void write_at(uint64_t position, const uint8_t* from, uint32_t count) const;

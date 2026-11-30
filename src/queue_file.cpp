@@ -375,18 +375,20 @@ namespace barch {
     }
 
     uint64_t queue_file::used_bytes() const {
-        if (element_count == 0)
+        // held removals still own their room - TODO 1008
+        if (disk_count() == 0)
             return header_length;
-        if (last.position >= first.position) {
+        const uint64_t head = disk_first().position;
+        if (last.position >= head) {
             // one contiguous run
-            return (last.position - first.position)
+            return (last.position - head)
                    + element_header_length + last.length
                    + header_length;
         }
         // wrapped: the tail is before the head in the file
         return last.position
                + element_header_length + last.length
-               + file_length - first.position;
+               + file_length - head;
     }
 
     uint64_t queue_file::remaining_bytes() const {
@@ -417,10 +419,11 @@ namespace barch {
          * overlap: the copy goes to the old end, and what is copied is at most
          * everything before it.
          */
+        const uint64_t head = disk_first().position;
         const uint64_t end_of_last = wrap_position(last.position + element_header_length
                                                    + last.length);
         uint64_t copied = 0;
-        if (end_of_last <= first.position) {
+        if (end_of_last <= head) {
             const uint64_t count = end_of_last - header_length;
             std::vector<uint8_t> chunk(std::min<uint64_t>(count, initial_length));
             uint64_t moved = 0;
@@ -434,12 +437,15 @@ namespace barch {
         }
 
         // commit: the header is what makes the new length and positions real
-        if (last.position < first.position) {
+        if (last.position < head) {
             const uint64_t new_last = file_length + last.position - header_length;
-            write_header(new_length, element_count, first.position, new_last);
+            write_header(new_length, disk_count(), head, new_last);
             last = element{new_last, last.length};
+            // with removals held the live head can be in the part that moved too
+            if (held_removed > 0 && !first.null() && first.position < head)
+                first = element{file_length + first.position - header_length, first.length};
         } else {
-            write_header(new_length, element_count, first.position, last.position);
+            write_header(new_length, disk_count(), head, last.position);
         }
 
         file_length = new_length;
@@ -470,16 +476,17 @@ namespace barch {
                 && errno != EOPNOTSUPP && errno != ENOSYS)
                 qf_fail("could not allocate room in the queue file", path);
         };
-        if (empty()) {
+        if (disk_count() == 0) {
             allocate(header_length, file_length);
         } else {
+            const uint64_t head = disk_first().position;
             const uint64_t end_of_last = wrap_position(last.position + element_header_length
                                                        + last.length);
-            if (end_of_last > first.position) {
+            if (end_of_last > head) {
                 allocate(end_of_last, file_length);         // after the run, then
-                allocate(header_length, first.position);    // before it, where it wraps to
+                allocate(header_length, head);              // before it, where it wraps to
             } else {
-                allocate(end_of_last, first.position);      // wrapped: the gap between
+                allocate(end_of_last, head);                // wrapped: the gap between
             }
         }
         held = want;
@@ -502,7 +509,8 @@ namespace barch {
         from_held = std::min<uint64_t>({from_held, held, element_header_length + (uint64_t) count});
         expand_if_necessary(count + (held - from_held));
 
-        const bool was_empty = empty();
+        // empty on disk, not just to a reader: held removals keep their room
+        const bool was_empty = disk_count() == 0;
         const uint64_t position = was_empty
             ? header_length
             : wrap_position(last.position + element_header_length + last.length);
@@ -514,12 +522,13 @@ namespace barch {
          * the element is bytes nobody is looking at, and after it the element is
          * in the queue. There is no third state.
          */
-        const uint64_t first_position = was_empty ? position : first.position;
-        write_header(file_length, element_count + 1, first_position, position);
+        const uint64_t first_position = was_empty ? position : disk_first().position;
+        write_header(file_length, disk_count() + 1, first_position, position);
 
+        const bool none_live = empty();
         last = element{position, count};
         ++element_count;
-        if (was_empty)
+        if (none_live)
             first = last;
         held -= from_held;      // it's in the queue now, so that much is used
 
@@ -586,8 +595,31 @@ namespace barch {
         if (n > element_count)
             qf_fail_plain("cannot remove " + std::to_string(n) + " elements from a queue file"
                        " holding " + std::to_string(element_count) + " [" + path + "]");
-        if (n == element_count) {
+        const bool hold = policy.when == sync_when::checkpoint;
+        if (n == element_count && !hold) {
+            removed_total += n;
             clear();
+            return;
+        }
+        if (hold) {
+            /*
+             * TODO 1008: the header on disk keeps its head, so nothing is
+             * written. Removing the last live one doesn't walk on: past `last`
+             * is no element.
+             */
+            if (held_removed == 0)
+                kept_first = first;
+            if (n == element_count) {
+                first = element{};
+            } else {
+                element at = first;
+                for (uint32_t i = 0; i < n; ++i)
+                    at = read_element(wrap_position(at.position + element_header_length + at.length));
+                first = at;
+            }
+            element_count -= n;
+            held_removed += n;
+            removed_total += n;
             return;
         }
 
@@ -613,8 +645,37 @@ namespace barch {
 
         write_header(file_length, element_count - n, new_first, last.position);
         element_count -= n;
+        removed_total += n;
         first = element{new_first, new_first_length};
 
+        if (zero_removed)
+            ring_erase(erase_from, erase_length);
+    }
+
+    void queue_file::commit_removals(uint64_t mark) {
+        const uint64_t committed = removed_total - held_removed;
+        mark = std::min(mark, removed_total);
+        if (mark <= committed)
+            return;
+        check_usable();
+        check_framed();
+        const auto n = (uint32_t) (mark - committed);
+        if (n == disk_count()) {
+            // everything on disk goes, live ones too, since n <= held_removed
+            clear();
+            return;
+        }
+        // n < disk_count(), so every step lands on an element
+        const uint64_t erase_from = kept_first.position;
+        uint64_t erase_length = 0;
+        element at = kept_first;
+        for (uint32_t i = 0; i < n; ++i) {
+            erase_length += element_header_length + at.length;
+            at = read_element(wrap_position(at.position + element_header_length + at.length));
+        }
+        held_removed -= n;
+        write_header(file_length, disk_count(), at.position, last.position);
+        kept_first = held_removed > 0 ? at : element{};
         if (zero_removed)
             ring_erase(erase_from, erase_length);
     }
@@ -623,6 +684,8 @@ namespace barch {
         if (keep >= element_count)
             return;
         check_usable();
+        // a clear drops held removals too. Only a repair at open truncates,
+        // and nothing is held then
         if (keep == 0) {
             clear();
             return;
@@ -636,8 +699,9 @@ namespace barch {
         const uint64_t erase_from = wrap_position(at.position + element_header_length + at.length);
         const uint64_t erase_to = wrap_position(last.position + element_header_length + last.length);
 
-        // the header is what makes it so, the same as remove()
-        write_header(file_length, keep, first.position, at.position);
+        // the header is what makes it so, the same as remove(). Held removals
+        // stay held - TODO 1008
+        write_header(file_length, keep + held_removed, disk_first().position, at.position);
         element_count = keep;
         last = at;
         damaged_reason.clear();         // what's left all framed on the way here
@@ -698,6 +762,9 @@ namespace barch {
         element_count = 0;
         first = element{};
         last = element{};
+        // held removals go with the rest - TODO 1008
+        held_removed = 0;
+        kept_first = element{};
         if (file_length > length)
             set_file_length(length);
         file_length = length;

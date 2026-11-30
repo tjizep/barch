@@ -75,6 +75,7 @@ struct open_queue {
     barch::foreign::queue_spec spec;
     std::shared_ptr<queue> file;
     bool on_timer{false};           // durability = timer: synced by sync_timer_queues
+    bool on_checkpoint{false};      // durability = checkpoint: see checkpoint_queues
     /*
      * A delivery of this queue's head is out - TODO 517. Here rather than in
      * the consumer because it has to outlive one: server::start() replaces the
@@ -250,8 +251,8 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
     std::string dir;
     if (!dir_for(spec, dir, err))
         return nullptr;
-    barch::aof_sync_setting sync;
-    if (!barch::parse_durability(spec.durability, sync)) {
+    sync_policy sync;
+    if (!parse_durability(spec.durability, sync)) {
         err = "queue '" + name + "' has a durability this build cannot parse: " + spec.durability;
         return nullptr;
     }
@@ -272,7 +273,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
         if (was_declared && same_declaration(was, spec))
             return current;
         try {
-            current->set_policy(policy_of(sync));
+            current->set_policy(sync);
             current->set_max_attempts(spec.max_attempts);
         } catch (const std::exception& e) {
             err = std::string("could not apply the new declaration of queue '") + name + "': " + e.what();
@@ -282,7 +283,8 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
         auto& slot = reg().queues[name];
         slot.spec = spec;
         slot.declared = true;
-        slot.on_timer = sync.mode == barch::aof_sync_setting::timer;
+        slot.on_timer = sync.when == sync_when::on_demand;
+        slot.on_checkpoint = sync.when == sync_when::checkpoint;
         barch::log({"queue", name, was_declared ? "follows its new declaration:" : "is declared again:",
                     "handing messages to", spec.space + ":" + spec.call, "as", spec.user,
                     "durability", spec.durability});
@@ -291,7 +293,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
     // new, or moved to another directory
     std::shared_ptr<queue> file;
     try {
-        file = std::make_shared<queue>(path, policy_of(sync), spec.max_attempts);
+        file = std::make_shared<queue>(path, sync, spec.max_attempts);
     } catch (const std::exception& e) {
         err = std::string("could not open queue '") + name + "': " + e.what();
         return nullptr;
@@ -312,7 +314,8 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
     slot.spec = spec;
     slot.file = file;
     slot.declared = true;
-    slot.on_timer = sync.mode == barch::aof_sync_setting::timer;
+    slot.on_timer = sync.when == sync_when::on_demand;
+    slot.on_checkpoint = sync.when == sync_when::checkpoint;
     return file;
 }
 
@@ -1212,6 +1215,44 @@ void wake_current() {
 }
 
 } // namespace
+
+bool parse_durability(const std::string& text, sync_policy& into) {
+    if (text == "checkpoint") {
+        into = {sync_when::checkpoint, 0};
+        return true;
+    }
+    aof_sync_setting setting;
+    if (!barch::parse_durability(text, setting))
+        return false;
+    into = policy_of(setting);
+    return true;
+}
+
+void checkpoint_queues() {
+    std::vector<std::pair<std::string, std::shared_ptr<queue>>> due;
+    {
+        std::lock_guard lock(reg().mut);
+        for (const auto& [name, q] : reg().queues)
+            if (q.on_checkpoint)
+                due.emplace_back(name, q.file);
+    }
+    // the marks come first: a removal made after them may have writes that
+    // the change log sync below misses
+    std::vector<uint64_t> marks;
+    marks.reserve(due.size());
+    for (const auto& q : due)
+        marks.push_back(q.second->removal_mark());
+    sync_change_logs();
+    for (size_t i = 0; i < due.size(); ++i)
+        due[i].second->checkpoint(marks[i]);
+}
+
+void sync_change_logs() {
+    barch::all_spaces([](const std::string&, const barch::key_space_ptr& space) {
+        if (const auto& log = space->get_change_log())
+            log->sync_committed();
+    });
+}
 
 void sync_timer_queues() {
     // every space's maintenance thread calls this; once a poll interval is enough

@@ -2296,6 +2296,13 @@ else()
         set_tests_properties(TestQueueCrash PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # a queue's removals are final only at a checkpoint - TODO 1008
+        add_test(NAME TestQueueCheckpoint
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/queuecheckpointtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestQueueCheckpoint PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # SET over a container made here or loaded from files - TODO 843
         add_test(NAME TestContainerSetOver
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/containersetovertest.py

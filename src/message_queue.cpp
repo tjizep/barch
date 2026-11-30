@@ -82,6 +82,16 @@ namespace barch::mq {
         return {sync_when::on_demand, 0};
     }
 
+    /*
+     * The dead letter file never holds removals back - TODO 1008. Only an
+     * operator removes from it. It is synced with the queue at each checkpoint.
+     */
+    static sync_policy dead_policy(sync_policy p) {
+        if (p.when == sync_when::checkpoint)
+            return {sync_when::on_demand, 0};
+        return p;
+    }
+
     const char* describe(decoded d) {
         switch (d) {
             case decoded::ok: return "ok";
@@ -214,7 +224,7 @@ namespace barch::mq {
         // not created until something is actually dead lettered, so a queue that
         // never fails leaves no second file lying around
         if (!dead)
-            dead = std::make_unique<queue_file>(path + ".dead", policy);
+            dead = std::make_unique<queue_file>(path + ".dead", dead_policy(policy));
         return *dead;
     }
 
@@ -279,7 +289,7 @@ namespace barch::mq {
         std::unique_ptr<queue_file> reopened_dead;
         if (dead) {
             dead->sync();
-            reopened_dead = std::make_unique<queue_file>(path + ".dead", sync);
+            reopened_dead = std::make_unique<queue_file>(path + ".dead", dead_policy(sync));
         }
         file = std::move(reopened);
         if (reopened_dead)
@@ -380,6 +390,22 @@ namespace barch::mq {
 
     void queue::sync() const {
         std::lock_guard lock(mut);
+        file->sync();
+    }
+
+    uint64_t queue::removal_mark() const {
+        std::lock_guard lock(mut);
+        return file->removal_mark();
+    }
+
+    void queue::checkpoint(uint64_t mark) {
+        std::lock_guard lock(mut);
+        // adds go down first: a removal that sticks must not leave a hole
+        // where a message it made room for was never written
+        file->sync();
+        if (dead)
+            dead->sync();
+        file->commit_removals(mark);
         file->sync();
     }
 

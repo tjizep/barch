@@ -6,6 +6,7 @@
 
 #include "cluster_hooks.h"
 #include "key_space.h"
+#include "queue_file.h"
 
 #include <cstdint>
 #include <string>
@@ -31,6 +32,12 @@ namespace barch::mq {
      */
     bool publish(const std::string& name, const std::string& data,
                  uint64_t& sequence, std::string& err);
+
+    /**
+     * A queue's durability: everything barch::parse_durability takes, and
+     * "checkpoint" - TODO 1008. Only a queue takes "checkpoint".
+     */
+    bool parse_durability(const std::string& text, sync_policy& into);
 
     /** one line per declared queue, as FUNCTIONS QUEUES reports it */
     std::string status();
@@ -62,6 +69,27 @@ namespace barch::mq {
      * a poll interval however many spaces call it.
      */
     void sync_timer_queues();
+
+    /**
+     * A checkpoint for every queue whose durability is `checkpoint` - TODO 1008.
+     *
+     * Such a queue never syncs on its own, and holds its removals back. Here
+     * the removals so far become final, once the writes their handlers made
+     * are on the device:
+     *   1. take each queue's removal mark
+     *   2. sync every space's change log
+     *   3. make the removals up to each mark final, and sync each queue
+     * Throws when a sync fails. Then nothing held is made final, and a restart
+     * hands those messages out again.
+     *
+     * A write to the `checkpoint_key` setting's key calls it first. The writer
+     * there (Debezium's offset store) treats the key as its own progress, so
+     * the key must not get ahead of what the queues have made final.
+     */
+    void checkpoint_queues();
+
+    /** push every space's change log to the device. Throws when one can't */
+    void sync_change_logs();
 
     /*
      * A queue whose space is replicated with Raft - TODO 682.

@@ -8,6 +8,11 @@
 -- dir is set here, not with CONFIG SET queue_dir: that setting is lost on a
 -- restart, and this declaration is not.
 --
+-- durability = "checkpoint" syncs nothing per change. A handled change stays
+-- in the file until Debezium stores its offset (checkpoint_key in
+-- barchd.env). After a crash, changes past the last checkpoint run again.
+-- CDCAPPLY gives the same result when a change runs twice.
+--
 -- A change that can't be applied stays at the head and the queue waits, so
 -- the cache doesn't go wrong behind it. QUEUE STATUS says why in last_error.
 -- poll only sets how often an idle queue looks for work. A failed change is
@@ -17,7 +22,7 @@
 function transport()
     return {
         kind = "queue", name = "debezium", space = "cdc",
-        call = "CDCAPPLY", user = "cdc", durability = "each",
+        call = "CDCAPPLY", user = "cdc", durability = "checkpoint",
         max_attempts = 1000000, poll = "2s",
         dir = "/var/lib/barch/queues",
     }

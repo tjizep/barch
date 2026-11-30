@@ -162,6 +162,16 @@ namespace barch::mq {
         /** push what has been written to the device, whatever the policy says */
         void sync() const;
 
+        /*
+         * For durability = checkpoint - TODO 1008. Removals are held back until
+         * a checkpoint, so after a crash every message whose effects might not
+         * be on disk comes back. Take the mark first, then make the handlers'
+         * writes durable, then call checkpoint(mark). Removals made after the
+         * mark stay held.
+         */
+        [[nodiscard]] uint64_t removal_mark() const;
+        void checkpoint(uint64_t mark);
+
         [[nodiscard]] uint32_t size() const;
         [[nodiscard]] bool empty() const;
         [[nodiscard]] uint64_t file_bytes() const;

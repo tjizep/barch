@@ -257,6 +257,8 @@ namespace barch {
         uint64_t functions_sync_ms{0};
         bool functions_git_pull{false};
         std::string functions_git_branch{"main"};
+        /** a write to this key is a queue checkpoint, "off" for none - TODO 1008 */
+        std::string checkpoint_key{"off"};
         /** pin the checkout to this rev; "off" follows the branch */
         std::string functions_git_commit{"off"};
         /** path, file:/path, or env:VAR pointing at a read-only deploy key */
@@ -356,6 +358,12 @@ namespace barch {
     uint64_t get_functions_sync_ms();
     bool get_functions_git_pull();
     std::string get_functions_git_branch();
+    /**
+     * The key whose writes are queue checkpoints - TODO 1008. Empty when it
+     * is "off". checkpoint_key_set() is the cheap test a write makes first.
+     */
+    std::string get_checkpoint_key();
+    bool checkpoint_key_set();
     std::string get_functions_git_commit();
     std::string get_functions_git_ssh_key();
     std::string get_tls_pem_certificate_chain_file();

@@ -4207,6 +4207,8 @@
 
 1014. [Done] Optimize ART insert: non-RMW per-shard counters, single-pass iterative insert, and cached node growth [01-12-2026] Nr 962 8daeee8
 
+1015. [Done] Shrink alloc_pair::lru_l1 to an 8-byte lazy pointer [01-12-2026] Nr 963 2c7064f
+
 1015. [Done] Queue waits before retrying a failed head; refused handler user is blocked [01-12-2026] Nr 963 e37e76b
 
 1016. [Done] TestClusterSplit waits for 50 writes instead of timing one second [01-12-2026] Nr 964 e37e76b

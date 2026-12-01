@@ -48283,6 +48283,20 @@ when `sub_changed` is true. Rebuilt both `cmake-build-relwithdebinfo` and
 `cmake-build-release/barchd`; all 12 targeted tests passed (`TestRangeSize`
 dropped from 8.24 s to 7.20 s).
 
+## 963. Shrink alloc_pair::lru_l1 to an 8-byte lazy pointer [01-12-2026]
+
+TODO 1015. Replaced the inline 2 KB `std::array<std::atomic<lru_l2*>, 256>`
+(`lru_l1`) on `alloc_pair` (`src/logical_allocator.h`) with a single 8-byte
+`std::atomic<lru_table*> lru{nullptr}` allocated lazily on first `set_lru`, and
+fast-pathed `is_lru` / `unset_lru` on `!lru.load(std::memory_order_relaxed)`.
+
+Rebuilt `cmake-build-release/barchd` and `cmake-build-relwithdebinfo`. All 10
+targeted eviction/compression tests passed (`TestEviction`,
+`TestFunctionEviction`, `TestVolatileEvict`, `TestCompression`,
+`TestMergeCompress`, plus setup fixtures). On `SHARDS=373`, RSS dropped from
+1,309,616 KB to 1,306,940 KB (~2.7 MB saved).
+
+
 
 
 ## 963. A queue waits before retrying a failed head, and a refused handler user is blocked [01-12-2026]

@@ -1606,19 +1606,36 @@ struct alloc_pair : public abstract_leaf_pair{
         }
     };
     static constexpr size_t lru_l1_size = 256; // up to 65,536 leaf pages per shard
-    mutable std::array<std::atomic<lru_l2*>, lru_l1_size> lru_l1{};
+    struct lru_table {
+        std::array<std::atomic<lru_l2*>, lru_l1_size> l1{};
+        ~lru_table() {
+            for (auto& p : l1)
+                delete p.load(std::memory_order_relaxed);
+        }
+    };
+    mutable std::atomic<lru_table*> lru{nullptr};
 
     [[nodiscard]] lru_page* find_lru_page(size_t page, bool create) const {
         const size_t i1 = page >> 8;
         const size_t i2 = page & 255;
         if (i1 >= lru_l1_size)
             return nullptr;
-        lru_l2* l2 = lru_l1[i1].load(std::memory_order_acquire);
+        lru_table* tbl = lru.load(std::memory_order_acquire);
+        if (!tbl) {
+            if (!create)
+                return nullptr;
+            auto* fresh = new lru_table();
+            if (!lru.compare_exchange_strong(tbl, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+                delete fresh;
+            else
+                tbl = fresh;
+        }
+        lru_l2* l2 = tbl->l1[i1].load(std::memory_order_acquire);
         if (!l2) {
             if (!create)
                 return nullptr;
             auto* fresh = new lru_l2();
-            if (!lru_l1[i1].compare_exchange_strong(l2, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+            if (!tbl->l1[i1].compare_exchange_strong(l2, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
                 delete fresh;
             else
                 l2 = fresh;
@@ -1645,6 +1662,8 @@ struct alloc_pair : public abstract_leaf_pair{
         }
     }
     [[nodiscard]] bool is_lru(logical_address at) const {
+        if (!lru.load(std::memory_order_relaxed)) [[likely]]
+            return false;
         auto* pg = find_lru_page(at.page(), false);
         if (!pg)
             return false;
@@ -1652,6 +1671,8 @@ struct alloc_pair : public abstract_leaf_pair{
         return (pg->words[bit >> 6].load(std::memory_order_relaxed) & (1ull << (bit & 63))) != 0;
     }
     void unset_lru(logical_address at) const {
+        if (!lru.load(std::memory_order_relaxed)) [[likely]]
+            return;
         auto* pg = find_lru_page(at.page(), false);
         if (!pg)
             return;
@@ -1689,8 +1710,7 @@ struct alloc_pair : public abstract_leaf_pair{
     }
 
     virtual ~alloc_pair() {
-        for (auto& p : lru_l1)
-            delete p.load(std::memory_order_relaxed);
+        delete lru.load(std::memory_order_relaxed);
     }
 
 };

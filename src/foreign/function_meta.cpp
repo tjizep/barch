@@ -373,6 +373,15 @@ bool read_queue(json_el t, queue_spec& spec, std::string& err) {
         }
         spec.max_attempts = (uint32_t) n;
     }
+    json_el b;
+    if (t["batch"].get(b) == simdjson::SUCCESS && !b.is_null()) {
+        int64_t n = 0;
+        if (b.get(n) != simdjson::SUCCESS || n < 1 || n > 1000) {
+            err = "queue transport batch must be a whole number from 1 to 1000";
+            return false;
+        }
+        spec.batch = (uint32_t) n;
+    }
     if (!flag_field(t, "enabled", what, spec.enabled, err))
         return false;
     if (spec.name.empty()) {

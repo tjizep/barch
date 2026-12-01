@@ -19,11 +19,15 @@
 -- tried again at once, a few hundred times a second, so max_attempts at the
 -- 1,000,000 cap holds it for about an hour. Then it goes to the dead letter
 -- queue and the changes behind it are applied.
+--
+-- batch = 500 lets one CDCAPPLY call take up to 500 changes. One call per
+-- change capped the queue at about 7,000 changes a second. A failed batch is
+-- tried one change at a time, so only the failed change holds the queue.
 function transport()
     return {
         kind = "queue", name = "debezium", space = "cdc",
         call = "CDCAPPLY", user = "cdc", durability = "checkpoint",
-        max_attempts = 1000000, poll = "2s",
+        max_attempts = 1000000, poll = "2s", batch = 500,
         dir = "/var/lib/barch/queues",
     }
 end

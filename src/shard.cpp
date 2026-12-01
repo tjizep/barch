@@ -2935,9 +2935,14 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
         // taking only SETs never came due for its interval save - TODO 484
         ++inserts;
         bool inplace = false;
-        if (hybrid_active() && update) {
-            auto i = h.find(key_query{key});
-            if (i != h.end()) {
+        const bool hybrid = hybrid_active();
+        decltype(h)::claim room{};
+        bool key_absent = false;
+        if (hybrid) {
+            auto i = h.find_for_insert(key_query{key}, room);
+            if (i == h.end()) {
+                key_absent = true;
+            } else if (update) {
                 node_ptr n = i->node(this);
                 if (!n.null() && n.is_leaf) {
                     leaf *dl = n.modify_leaf();
@@ -2955,14 +2960,20 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
                         // drop the index while the old leaf is still alive;
                         // art::insert will free it
                         h.erase(i);
+                        room = {};
+                        key_absent = true;
                     }
                 }
             }
         }
         if (!inplace) {
             art::insert(this, options, key, value, update, fc);
-            if (hybrid_active())
-                hash_add_leaf(last_leaf_added);
+            if (hybrid && !last_leaf_added.null() && last_leaf_added.is_leaf) {
+                if (key_absent)
+                    h.insert_claimed(room, last_leaf_added);
+                else
+                    hash_add_leaf(last_leaf_added);
+            }
         }
     }
     wake_key(key);

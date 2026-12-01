@@ -686,6 +686,8 @@ struct queue_spec {
     std::string poll{"30s"};
     /** deliveries before a message is dead lettered */
     uint32_t max_attempts{5};
+    /** most messages handed to one call - TODO 1011 */
+    uint32_t batch{1};
     bool enabled{true};
 };
 

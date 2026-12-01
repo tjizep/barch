@@ -617,6 +617,21 @@ static bool read_queue_table(lua_State* L, lua_State* T, queue_spec& spec,
     }
     lua_pop(T, 1);
 
+    lua_getfield(T, -1, "batch");
+    if (lua_isnumber(T, -1)) {
+        const double n = lua_tonumber(T, -1);
+        // each message is three arguments, so a call stays well inside Luau's limits
+        if (n < 1 || n > 1000 || n != (double) (long long) n) {
+            if (err.empty())
+                err = "queue service() batch must be a whole number from 1 to 1000";
+        } else {
+            spec.batch = (uint32_t) n;
+        }
+    } else if (!lua_isnil(T, -1) && err.empty()) {
+        err = "queue service() batch must be a number";
+    }
+    lua_pop(T, 1);
+
     lua_getfield(T, -1, "enabled");
     if (!lua_isnil(T, -1))
         spec.enabled = lua_toboolean(T, -1) != 0;

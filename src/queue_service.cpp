@@ -236,7 +236,7 @@ std::mutex& opening() {
 bool same_declaration(const barch::foreign::queue_spec& a, const barch::foreign::queue_spec& b) {
     return a.name == b.name && a.space == b.space && a.call == b.call && a.user == b.user
         && a.durability == b.durability && a.dir == b.dir && a.poll == b.poll
-        && a.max_attempts == b.max_attempts && a.enabled == b.enabled;
+        && a.max_attempts == b.max_attempts && a.batch == b.batch && a.enabled == b.enabled;
 }
 
 /**
@@ -472,7 +472,8 @@ struct outcome {
  */
 struct delivery {
     std::string name;
-    message m;
+    /** the head, and the messages behind it in a batch - TODO 1011 */
+    std::vector<message> ms;
     /** remove the message, or count the failure; true when it was dead lettered */
     std::function<bool(const outcome&)> settle_message;
     /** give the claim back */
@@ -481,7 +482,7 @@ struct delivery {
     std::function<bool()> more;
     std::atomic<bool> settled{false};
 
-    delivery(std::string name, message m) : name(std::move(name)), m(std::move(m)) {}
+    delivery(std::string name, std::vector<message> ms) : name(std::move(name)), ms(std::move(ms)) {}
     delivery(const delivery&) = delete;
     delivery& operator=(const delivery&) = delete;
 
@@ -500,7 +501,7 @@ struct delivery {
         try {
             dead = settle_message(out);
         } catch (const std::exception& e) {
-            barch::err({"queue", name, "could not settle message", m.sequence, e.what()});
+            barch::err({"queue", name, "could not settle message", ms.front().sequence, e.what()});
         }
         give_back();            // after the remove, so nobody peeks the old head
         return true;
@@ -780,13 +781,19 @@ void move_file_into_log(const std::string& name, const barch::foreign::queue_spe
 }
 
 std::shared_ptr<delivery> file_delivery(const std::string& name, const std::shared_ptr<queue>& file,
-                                        const message& m) {
-    auto d = std::make_shared<delivery>(name, m);
-    d->settle_message = [file, m](const outcome& out) {
+                                        std::vector<message> ms) {
+    const auto n = (uint32_t) ms.size();
+    const auto head = ms.front(), last = ms.back();
+    auto d = std::make_shared<delivery>(name, std::move(ms));
+    d->settle_message = [file, n, head, last](const outcome& out) {
         if (out.handled)
-            file->remove();
-        else if (!out.blocked)
-            return file->failed(m);
+            file->remove(n);
+        else if (out.blocked)
+            return false;
+        else if (n > 1)
+            file->batch_failed(last.sequence);   // counted when they go out alone
+        else
+            return file->failed(head);
         return false;
     };
     d->give_back = [name] { release(name); };
@@ -801,7 +808,7 @@ std::shared_ptr<delivery> file_delivery(const std::string& name, const std::shar
  */
 std::shared_ptr<delivery> replicated_delivery(const std::string& name, const barch::key_space_ptr& space,
                                               uint32_t max_attempts, const message& m) {
-    auto d = std::make_shared<delivery>(name, m);
+    auto d = std::make_shared<delivery>(name, std::vector<message>{m});
     d->settle_message = [name, space, max_attempts, seq = m.sequence](const outcome& out) {
         if (out.blocked)
             return false;
@@ -820,7 +827,9 @@ std::shared_ptr<delivery> replicated_delivery(const std::string& name, const bar
 }
 
 /*
- * Hand one message to its function.
+ * Hand a message, or a batch of them, to its function. Each message is three
+ * arguments - the message, its sequence, its attempts - eldest first, so a
+ * handler written for one message reads a batch of one the same way.
  *
  * `blocked` is the distinction that matters here. A handler that throws has
  * failed, and the attempt is counted against the message - enough of those and
@@ -829,7 +838,7 @@ std::shared_ptr<delivery> replicated_delivery(const std::string& name, const bar
  * where a space has not finished loading. So that case leaves the message and
  * its count exactly as they were, and says so once per tick instead.
  */
-void deliver(const barch::foreign::queue_spec& spec, const message& m,
+void deliver(const barch::foreign::queue_spec& spec, const std::vector<message>& ms,
              std::function<void(outcome)> answer) {
     // exactly one answer, even if something throws after the handler has already
     // answered through the completion
@@ -847,9 +856,12 @@ void deliver(const barch::foreign::queue_spec& spec, const message& m,
             return;
         }
         heap::vector<std::string> args;
-        args.push_back(m.data);
-        args.push_back(std::to_string(m.sequence));
-        args.push_back(std::to_string(m.attempts));
+        args.reserve(ms.size() * 3);
+        for (const auto& m : ms) {
+            args.push_back(m.data);
+            args.push_back(std::to_string(m.sequence));
+            args.push_back(std::to_string(m.attempts));
+        }
         /*
          * A replicated space's handler that runs from the log goes through it, so
          * every member runs it once and the writes land whole - TODO 682. Only the
@@ -1002,7 +1014,7 @@ struct consumer : std::enable_shared_from_this<consumer> {
                 return;
             // the token rides with the completion, so stop() waits for a handler
             // that is still out on I/O the same as one that is running
-            deliver(spec, d->m, [this, self, t, d](outcome out) {
+            deliver(spec, d->ms, [this, self, t, d](outcome out) {
                 bool dead = false;
                 if (!d->settle(out, dead))
                     return;
@@ -1010,7 +1022,7 @@ struct consumer : std::enable_shared_from_this<consumer> {
                     std::lock_guard g(post_mu);
                     if (barch::wake_core::may_post(barch::wake_core::poster::completion,
                                                    stopping.load(), abandoned.load())) {
-                        record(d->name, std::move(out), dead, d->more);
+                        record(d->name, std::move(out), dead, d->ms.size(), d->more);
                         return;
                     }
                 }
@@ -1030,15 +1042,15 @@ struct consumer : std::enable_shared_from_this<consumer> {
      * finishing and this line means the message is still in the file and is
      * handled again on the next start. At-least-once, and never none.
      */
-    void record(const std::string& name, outcome out, bool dead, std::function<bool()> more) {
+    void record(const std::string& name, outcome out, bool dead, size_t count, std::function<bool()> more) {
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t, name, out, dead, more]() {
+        asio::post(strand, [this, self, t, name, out, dead, count, more]() {
             // the message itself was settled by the delivery - this is counting
             auto& s = states[name];
             s.running = false;
             if (out.handled) {
-                ++s.delivered;
+                s.delivered += count;
                 s.last_error.clear();
             } else if (out.blocked) {
                 // not the message's fault: no attempt counted, nothing removed
@@ -1104,9 +1116,9 @@ struct consumer : std::enable_shared_from_this<consumer> {
             // a delivery from before a server restart may still be out - TODO 517
             if (!claim(e.spec.name))
                 continue;
-            message m;
+            std::vector<message> batch;
             try {
-                if (!file->peek(m)) {
+                if (!file->peek_batch(batch, spec.batch)) {
                     release(e.spec.name);
                     continue;           // nothing waiting
                 }
@@ -1122,14 +1134,14 @@ struct consumer : std::enable_shared_from_this<consumer> {
              * a poison message crash looped.
              */
             try {
-                file->started(m);
+                file->started(batch.front());     // the head's: see queue::peek_batch
             } catch (const std::exception& ex) {
                 release(e.spec.name);
                 s.last_error = std::string("could not record the delivery: ") + ex.what();
                 continue;
             }
             s.running = true;
-            fire(spec, file_delivery(e.spec.name, file, m));
+            fire(spec, file_delivery(e.spec.name, file, std::move(batch)));
         }
         poll_ms = shortest;
         publish_views();
@@ -1391,6 +1403,7 @@ std::string status() {
           << " enabled=" << (e.spec.enabled ? "on" : "off")
           << " durability=" << e.spec.durability
           << " max_attempts=" << e.spec.max_attempts
+          << " batch=" << e.spec.batch
           << " waiting=" << v.waiting
           << " delivered=" << v.delivered
           << " failed=" << v.failed

@@ -48017,4 +48017,231 @@ Found along the way:
 - `RedisOffsetBackingStore` in the Debezium Server 3.7 image is assumed, not
   checked on the instance. Its property names come from the 3.7.1 source.
 
-Not checked: no AWS run with a hard stop.
+AWS hard stop (30-11-2026): two c7g.large hosts, barchd with Debezium Server on
+one, Postgres 16 on the other. sysbench oltp_write_only at 100 tx/s for 150 s
+on four tables of 100,000 rows. At 60 s the barchd host rebooted with sysrq
+b: no sync, page cache lost.
+- barchd was back in 81 s. It replayed 115,197 writes and 14,260 deletes from
+  its change log. The queue reopened with durability checkpoint. Debezium
+  resumed from the offset in barch.
+- After the drain, all 400,000 rows matched Postgres: 0 missing, 0 different.
+  No failed or dead messages.
+- The check waits for slot lag under 100,000 bytes. It stayed near 190,000
+  with no writes, so the wait ran its full 75 minutes. The lag is idle WAL,
+  not unsent changes: the rows matched.
+
+Found on AWS:
+- The first hard-stop run lost 8,423 rows. So did two runs with no crash.
+  Not barch: CDCAPPLY ran with mode "invalidate", so each change deleted its
+  key. The repo's cdc.json defaults to invalidate; only public.orders is
+  upsert. The host's package said upsert after a FUNCTIONS SYNC, so the
+  store had held an older mapping. The verify script counts a deleted key as
+  missing. A stress test needs upsert for every table.
+- To rule out barch, the streams stored entries for one run. The queue
+  delivered all 23,708 of them, in order. Each missing key's last event was a
+  plain update.
+- A model test of queue_file under checkpoint (scratch, not in the tree):
+  random adds, removes, marks, commits and reopens against a deque. 300 seeds
+  passed under ASan and UBSan.
+- The cdc user needed +hash for the offset store (TODO 1009, DONE 957).
+
+## 957. The cdc user can use the Redis offset store [30-11-2026]
+
+Asked: Debezium's RedisOffsetBackingStore runs HGETALL and HSET on
+metadata:debezium:offsets. On AWS each offset read got "not authorized" and no
+changes flowed. Hash commands need the hash category. CDC_RIGHTS lacked it.
+
+Done:
+- deploy/aws/files/barch-firstboot.sh: CDC_RIGHTS ends in +hash. The comment
+  says why. `bash -n` passes.
+- deploy/aws/CDC.md and README.md list +hash in the rights.
+
+Checked: on AWS the cdc user wrote the offset each second. The hard-stop run
+in DONE 956 resumed from it and passed. The firstboot script was not rerun on
+a fresh host; the host's user was changed with ACL SETUSER.
+
+## 958. CDC throughput with the checkpoint build, uncapped [30-11-2026]
+
+Asked: how fast can the CDC path go with no rate cap, and what is the limit
+(TODO 1010). DONE 954 measured the old build at about 6,000 deliveries a
+second against about 13,800 changes a second from Postgres.
+
+Set up: as DONE 956. Two c7g.large hosts (2 vCPU each). Postgres 16 and
+sysbench share one. barchd and Debezium Server share the other. barchd is the
+working tree build: node_aof on, aof_durability timer, queue durability
+checkpoint, checkpoint_key set. cdc.json set to upsert. sysbench
+oltp_write_only on 4 tables of 100,000 rows. Each transaction makes 4 row
+changes.
+
+Found:
+- Uncapped, 4 threads, 60 s: Postgres did 3,492 tx/s, 13,970 row changes a
+  second, 838k in all. The Postgres host was at 0% idle, so that is its own
+  limit with sysbench on the same host.
+- Debezium kept up. Slot lag peaked at 77 MB at the end of the load and was
+  gone 30 s later. Debezium read about 9,000 changes a second while it shared
+  2 vCPU with barchd.
+- barch delivery is the limit. It ran at 4,000 to 5,000 a second while
+  Debezium was busy, and 6,500 to 7,300 a second after. The queue peaked at
+  461k waiting. All 838k were delivered 105 s after the load ended, about
+  5,100 a second overall. That is close to DONE 954. The checkpoint build
+  does not change delivery speed; it removes syncs, and timer durability had
+  few to remove.
+- Delivery is serial, by design: the queue hands out one message at a time
+  to keep order. In the drain, barchd's work moved between three pool
+  threads at about 40% each, while the host still had about 40% idle. More
+  CPU would not help. Disk was not a factor: iowait stayed under 1.5%.
+- Capped at 1,500 tx/s (6,000 changes a second) for 90 s, the queue grew by
+  about 280 a second and peaked at 25k. It cleared within 10 s of the load
+  ending. So this setup holds a little under 6,000 changes a second steady.
+  Above that, the queue absorbs bursts and drains at about 7,000 a second.
+- verify.py after every run: 400,000 rows ok, 0 differ, 0 missing. No failed
+  or dead messages.
+- With no changes flowing, slot lag sat at 2.7 to 3.6 MB and never fell.
+  Debezium confirms only the LSN of events it sees. debezium.properties has
+  no heartbeat.interval.ms, so on a database whose other tables keep
+  writing, Postgres would keep that WAL without bound. A heartbeat fixes
+  that. Not changed here.
+- My first drain check waited for lag under 1 MB and so waited 90 minutes
+  for nothing. The check now waits until lag stops changing.
+
+Not checked:
+- A host with more vCPU for barchd. The delivery limit looks serial, not CPU
+  bound, so it is expected to stay near 7,000 a second.
+- Delivery in batches, or in parallel by key. Either would raise the limit.
+  Both need a change in the queue and in CDCAPPLY.
+
+Torn down: both instances, their volumes, the security group and the
+cdc-stress key pair.
+
+## 959. Deliver CDC queue messages in batches [01-12-2026]
+
+Asked: raise the CDC delivery limit by handing the handler batches, and keep
+order, checkpoint durability and dead lettering (TODO 1011). DONE 958 found
+that serial delivery caps CDC at about 7,000 changes a second on AWS.
+
+Built:
+- A queue declaration option `batch = N`, from 1 to 1000, default 1. It is
+  parsed in both declaration readers (function_meta.cpp and
+  luau_compiler.cpp), counts in `same_declaration`, and shows as `batch=` in
+  QUEUE STATUS after `max_attempts=`.
+- `message_queue::peek_batch` takes the head and the messages after it, in
+  order, up to the limit. It stops at a message that already has attempts.
+  The head goes alone when it has attempts or when it is at or below
+  `singly_through`.
+- The handler gets three arguments per message (message, sequence,
+  attempts), eldest first. Only the head's started marker is written.
+- A batch that returns runs `remove(n)`. With checkpoint durability the
+  removals wait for a checkpoint, as before.
+- A batch that fails is counted against no message. `batch_failed(last)`
+  sets `singly_through`, so those messages go out one at a time. Only a
+  message that fails alone is counted and dead lettered. Later messages go
+  back to batches.
+- A replicated (Raft) queue ignores batch and delivers one at a time.
+- CDCAPPLY takes `call(...)`, reads cdc.json once per call, and applies each
+  change in order. An error fails the whole batch. Changes are idempotent,
+  so running a batch again after a partial run gives the same result.
+- deploy/aws/files/debezium-queue.luau sets `batch = 500`.
+- docs/index.html: a `batch` row, a batch handler example, the failure and
+  crash rules, and `batch=` in the status line.
+
+Found:
+- A crash mid-batch: on restart the head has the started marker, so it
+  goes alone and is counted. `singly_through` is in memory and is lost, so
+  the rest of that batch goes out as a batch again. The TODO entry predicted
+  the whole batch would go one at a time. The docs say what really happens.
+- `batch = "4"` is accepted. Luau's lua_isnumber takes numeric strings. This
+  matches max_attempts.
+- The docs showed handlers as `call(argv)` with an array. Handlers get
+  separate arguments. Both queue examples are fixed. The cron example still
+  uses `call(argv)`; not checked here.
+
+Tests:
+- messagequeuetest: sections for batch shape, a stop at a message with
+  attempts, batch_failed, and removals held for a checkpoint. Pass.
+- test/queuebatchtest.py (TestQueueBatch, port 14973): 11 messages at
+  batch=4 go as 4, 4, 3 in order. No batch is one at a time. A batch with a
+  bad message goes one at a time and only the bad one is dead (dead=1,
+  failed=3, delivered=5). Checkpoint durability over kill -9: all five run
+  again and the head goes alone; after a checkpoint nothing runs again.
+  Batch 0, 1001, 1.5 and "four" are refused. Pass.
+- Full ctest in cmake-build-relwithdebinfo: 339 of 339 pass.
+
+Local drain rates, 200k messages of about 330 bytes, checkpoint durability,
+a handler that sets one key per message: batch=1 26,316/s, 10 81,859/s,
+100 111,721/s, 500 114,381/s.
+
+The real CDCAPPLY with cdc.json in upsert mode, 100k Debezium-shaped
+updates: batch=1 15,298/s, batch=500 50,160/s (3.3 times). Sampled rows all
+hold the last values. Nothing dropped, nothing failed.
+
+Not checked:
+- An AWS run with batch = 500. The local gain says the limit should move
+  well past Postgres's 14,000 changes a second, but that is not measured.
+- That the new Python test fails on the old code. It would: the old build
+  refuses no batch field and delivers one at a time.
+- Debezium heartbeat.interval.ms is still unset (see DONE 958).
+
+## 960. CDC throughput on AWS with batch = 500 [01-12-2026]
+
+Asked: rerun the uncapped test of DONE 958 with the batch build of DONE 959
+(TODO 1012).
+
+Set up: as DONE 958. Two c7g.large hosts. Postgres 16 and sysbench on one;
+barchd and Debezium Server on the other. barchd is the working tree build,
+built on a c7g.2xlarge. The queue declaration is deploy/aws/files/
+debezium-queue.luau with batch = 500. CDCAPPLY and package.luau are the
+working tree copies. cdc.json set to upsert. Rows loaded with verify.py
+--fix. sysbench oltp_write_only, 4 tables of 100,000 rows, 4 threads, 60 s,
+no rate cap.
+
+Found:
+- Postgres did 3,513 tx/s, 14,050 row changes a second, 843k in all. The
+  same as DONE 958.
+- The queue no longer backs up. It peaked at 132 waiting. DONE 958 peaked
+  at 461k.
+- Delivery ran at 9,200 to 10,600 a second during the load and kept pace
+  with what Debezium read. DONE 958 ran at 4,000 to 7,300.
+- Everything arrived 50 s after the load ended, against 105 s. End to end,
+  7,395 changes a second, against 5,100.
+- The limit has moved to the barchd host as a whole. Slot lag still peaked
+  at 78 MB, the same as before, and cleared 50 s after the load. barchd ran
+  at 120 to 127% CPU and Debezium at 35 to 40%, with the host 15 to 19%
+  idle. Most barchd CPU now goes to taking in the XADDs from Debezium, not
+  to delivery. iowait stayed under 1%.
+- verify.py: 400,000 rows ok, 0 differ, 0 missing, 0 stale. 843,094
+  delivered, 0 failed, 0 dead, nothing in cdc:dropped.
+- My public IP changed twice during the run, which cut off SSH. ssh.sh in
+  the scratchpad now adds the current IP to the security group when it
+  changes.
+
+Not checked:
+- Where barchd's ingest CPU goes, per thread or per command. A profile on
+  the host would show whether XADD, STREAMS or the queue push costs most.
+- barchd and Debezium on separate hosts, or a larger host. With delivery no
+  longer the limit, either should raise the rate.
+- A crash during batched load on AWS. The local kill -9 test in
+  queuebatchtest.py covers the queue side.
+- Debezium heartbeat.interval.ms is still unset (DONE 958).
+
+Torn down: all three instances, their volumes, the security group and the
+cdc-stress key pair.
+
+## 961. Use find_for_insert + insert_claimed in shard::insert_unlogged for hybrid fills [01-12-2026]
+
+TODO 1013. In hybrid mode, `barch::shard::insert_unlogged` (`src/shard.cpp`)
+probed the hash index `h` three times on every new-key insert: `h.find`, then
+`h.find` inside `hash_add_leaf`, then `h.insert_unique`.
+
+Switched `insert_unlogged` to `h.find_for_insert(key_query{key}, room)` up
+front. On a miss (new key), `art::insert` runs and `h.insert_claimed(room,
+last_leaf_added)` places the new leaf directly into the claimed slot in one
+probe. On a non-in-place replacement (`update == true`), `h.erase(i)` clears
+`room` and `insert_claimed` inserts directly without re-probing `h.find`.
+When `update == false` and the key already exists in `h`, `hash_add_leaf` still
+handles expired/tombstone replacement.
+
+Built `barchd` and `barch` in `cmake-build-relwithdebinfo`. All 14 targeted
+tests passed (`TestHybrid`, `TestShardRoot`, `TestTextRange`,
+`TestRangeShedOrder`, `TestRangeValues`, `TestRangeSize`, `TestRangeOffset`,
+`TestRangeLimit`, `TestTxRange`, plus setup fixtures).
+

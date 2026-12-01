@@ -11,8 +11,10 @@
 -- every key under the template's fixed prefix. The mapping is the key cdc.json,
 -- loaded from config/cdc.json.
 --
--- An error keeps the change at the head of the queue, and it is tried again.
--- A change that isn't JSON is dropped and counted in cdc:dropped.
+-- The queue may hand over several changes in one call (batch in the queue's
+-- declaration). They are applied in order. An error keeps the changes in the
+-- queue, and they are tried again one at a time. A change that isn't JSON is
+-- dropped and counted in cdc:dropped.
 --
 -- This runs in the space "cdc", where the package loads it, because barchex
 -- owns the global space. The keys it writes are in the global space, the one a
@@ -185,17 +187,14 @@ local function dropped()
     cache():call("INCR", "cdc:dropped")
 end
 
-function call(message, sequence, attempts)
+-- one Debezium change; false when it isn't JSON and was dropped
+local function apply_message(config, message)
     -- XADD writes only JSON here, but a QUEUE PUSH by hand may not.
     -- Trying it again won't help.
     local parsed, m = pcall(simdjson.parse, message)
     if not parsed or type(m) ~= "table" then
         dropped()
-        return "dropped"
-    end
-    local config = barch.store.getJson(CONFIG)
-    if type(config) ~= "table" then
-        fail("no mapping: the key " .. CONFIG .. " is missing or not JSON")
+        return
     end
     local fields = m.fields or {}
     -- compact format: the field is the change's key, the value is the change
@@ -210,6 +209,21 @@ function call(message, sequence, attempts)
                 dropped()
             end
         end
+    end
+end
+
+-- The queue hands over a batch: message, sequence, attempts for each change,
+-- eldest first. An error fails the whole batch. The queue then tries its
+-- changes one at a time, so the ones before the bad change run twice.
+-- Each change gives the same result when it runs twice.
+function call(...)
+    local args = { ... }
+    local config = barch.store.getJson(CONFIG)
+    if type(config) ~= "table" then
+        fail("no mapping: the key " .. CONFIG .. " is missing or not JSON")
+    end
+    for i = 1, #args, 3 do
+        apply_message(config, args[i])
     end
     return "ok"
 end

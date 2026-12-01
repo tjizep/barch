@@ -3,7 +3,7 @@
 -- Debezium Server's Redis sink writes each change with XADD. XADD comes from
 -- barchex STREAMS, which forwards each entry to the barch queue "debezium"
 -- (XQUEUE ADD barch.* debezium NOSTORE). This package holds the queue handler, which
--- applies each change to the cache, one at a time, in the order they came.
+-- applies each change to the cache, in the order they came.
 --
 --   luau/cdcapply.luau   the queue handler
 --   config/cdc.json      how rows map to keys

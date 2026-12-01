@@ -2303,6 +2303,13 @@ else()
         set_tests_properties(TestQueueCheckpoint PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # a queue hands its handler a batch, and a failed batch goes one at a time - TODO 1011
+        add_test(NAME TestQueueBatch
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/queuebatchtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestQueueBatch PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # SET over a container made here or loaded from files - TODO 843
         add_test(NAME TestContainerSetOver
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/containersetovertest.py

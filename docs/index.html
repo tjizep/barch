@@ -4111,7 +4111,7 @@ redis-cli -p 14000 tasks:CALLF TASKS list open</pre></div>
 <header><span class="tag ref">Endpoint reference</span><h2>Queue service</h2></header>
 <div class="bd">
 <h3>Declaration</h3>
-<p>Store a queue declaration as <code>configuration:SETF queues/&lt;declaration&gt;</code>. It must provide <code>kind</code>, <code>name</code>, <code>space</code>, <code>call</code>, and <code>user</code>. The handler named by <code>call</code> receives a 1-based array containing three strings: the message, its sequence number, and the number of earlier failed attempts.</p>
+<p>Store a queue declaration as <code>configuration:SETF queues/&lt;declaration&gt;</code>. It must provide <code>kind</code>, <code>name</code>, <code>space</code>, <code>call</code>, and <code>user</code>. The handler named by <code>call</code> receives three strings as separate arguments: the message, its sequence number, and the number of earlier failed attempts. With <code>batch</code> above 1 it can receive several messages in one call, as three arguments for each, eldest first.</p>
 <pre class="solo">function service()
     return {
         kind = "queue",
@@ -4123,14 +4123,19 @@ redis-cli -p 14000 tasks:CALLF TASKS list open</pre></div>
         dir = "/var/lib/barch/queues",
         poll = "30s",
         max_attempts = 5,
+        batch = 100,
         enabled = true,
     }
 end
 
--- Stored in the jobs space as TAKE.
-function call(argv)
-    local message, sequence, attempts = argv[1], argv[2], argv[3]
-    -- process message; returning nil or false still acknowledges it
+-- Stored in the jobs space as TAKE. With batch = 100 one call
+-- gets up to 100 messages, three arguments for each.
+function call(...)
+    local args = { ... }
+    for i = 1, #args, 3 do
+        local message, sequence, attempts = args[i], args[i + 1], args[i + 2]
+        -- process message; returning nil or false still acknowledges it
+    end
 end</pre>
 <table>
 <thead><tr><th>Field</th><th>Meaning</th><th>Default / values</th></tr></thead>
@@ -4144,6 +4149,7 @@ end</pre>
 <tr><td><code>dir</code></td><td>Directory for <code>&lt;name&gt;.queue</code> and <code>&lt;name&gt;.queue.dead</code>. It overrides the global <code>queue_dir</code>.</td><td>global <code>queue_dir</code></td></tr>
 <tr><td><code>poll</code></td><td>Crash-recovery backstop for checking a blocked queue.</td><td>duration</td></tr>
 <tr><td><code>max_attempts</code></td><td>Failed deliveries allowed before the message moves to the dead-letter queue.</td><td><code>5</code>; from <code>1</code> to <code>1000000</code></td></tr>
+<tr><td><code>batch</code></td><td>Most messages handed to one call. A replicated queue ignores it and hands over one at a time.</td><td><code>1</code>; from <code>1</code> to <code>1000</code></td></tr>
 <tr><td><code>enabled</code></td><td>Whether the consumer should deliver new messages.</td><td><code>true</code></td></tr>
 </tbody>
 </table>
@@ -4165,14 +4171,15 @@ end</pre>
 <li>The handler's return value is not an acknowledgement value. Returning normally, including returning <code>nil</code> or <code>false</code>, acknowledges the message. An error or failed call counts as a failed delivery.</li>
 <li>Failed messages stay at the front and are retried immediately. There is no retry delay or exponential backoff.</li>
 <li>When a message reaches <code>max_attempts</code>, BARCH copies it to <code>&lt;name&gt;.queue.dead</code>, flushes that file, and removes it from the live queue so later messages can run.</li>
+<li>With <code>batch</code> above 1, a call takes the oldest messages that are waiting, up to <code>batch</code> of them, in order. A call that returns removes them all. A call that fails counts against no message; BARCH hands those same messages over again one at a time, so only a message that fails on its own is counted and dead lettered. Messages after them go back to batches. A handler that fails partway may have done part of the batch, so it should give the same result when run twice.</li>
 <li>There is no public ACK, dead-letter inspection, or dead-letter replay command. <code>QUEUE STATUS</code> reports the dead-letter count.</li>
-<li>Each delivery is written to the queue file before the handler runs. After a restart, a delivery that started and never finished counts as a failed attempt, so a message whose handler crashes the process goes to the dead-letter queue after <code>max_attempts</code> starts instead of being retried forever.</li>
+<li>Each delivery is written to the queue file before the handler runs. After a restart, a delivery that started and never finished counts as a failed attempt, so a message whose handler crashes the process goes to the dead-letter queue after <code>max_attempts</code> starts instead of being retried forever. With batches only the first message's start is written, so a crash during a batch counts against the first message only. After the restart that message goes alone, and the rest go back to batches.</li>
 <li>Sequence numbers only go up. A queue that drains and restarts carries on from the last number it handed out, so the sequence is safe to use as an idempotency key.</li>
 </ul>
 <div class="notice note"><b>Queue files are durable, but delivery is still at least once.</b> A crash after the handler finishes and before the live record is removed can deliver the same message again. Use an idempotency key, such as the sequence number, when processing side effects.</div>
 
 <h3><code>QUEUE STATUS</code></h3>
-<pre class="solo">declared=queues/work name=work space=jobs call=TAKE user=worker enabled=on durability=each max_attempts=5 waiting=0 delivered=12 failed=1 dead=0 unsynced=0 running=yes reads=4</pre>
+<pre class="solo">declared=queues/work name=work space=jobs call=TAKE user=worker enabled=on durability=each max_attempts=5 batch=1 waiting=0 delivered=12 failed=1 dead=0 unsynced=0 running=yes reads=4</pre>
 <p>Status includes the declaration, delivery settings, live waiting count, in-memory delivery counters, dead-letter count, how many bytes have been written to the queue file and not yet synced, the current running state, and <code>reads</code>. That last one counts how often the consumer has compiled the declarations since the server started. It is the same on every line. It grows with rescans and polls, not with pushes. With <code>durability = timer</code> the queue is synced on the maintenance tick, so <code>unsynced</code> goes back to 0 within a tick of the last write. A declaration or runtime failure appears as <code>error=...</code> or <code>last_error=...</code>. With no declarations, the reply is <code>no queues are configured</code>.</p>
 </div>
 </div>
@@ -4244,8 +4251,7 @@ QUEUE STATUS
 FUNCTIONS CRON
 FUNCTIONS QUEUES</pre></div>
 <div class="pane"><pre>-- In the target space, store the handler named TAKE.
-function call(argv)
-    local message, sequence, attempts = argv[1], argv[2], argv[3]
+function call(message, sequence, attempts)
     -- process the message; an ordinary return acknowledges it
 end
 

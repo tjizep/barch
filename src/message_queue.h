@@ -149,8 +149,27 @@ namespace barch::mq {
          */
         void started(const message& m);
 
+        /**
+         * Up to `limit` messages from the head, eldest first - TODO 1011. The
+         * head comes alone when a delivery of it has already failed or started,
+         * or when it's in a batch that failed: a failed batch is tried again a
+         * message at a time, so a bad message is found and counted on its own.
+         * False when the queue is empty.
+         */
+        [[nodiscard]] bool peek_batch(std::vector<message>& into, uint32_t limit);
+
         /** drop the eldest message - call it once the handler has succeeded */
         void remove();
+        /** drop the `n` eldest messages - for a batch that succeeded */
+        void remove(uint32_t n);
+
+        /**
+         * A batch whose last message is `last` failed - TODO 1011. Nothing is
+         * counted against its messages. They go out one at a time until `last`
+         * is gone. Kept in memory: after a restart the head's started marker
+         * does the same job.
+         */
+        void batch_failed(uint64_t last);
 
         /**
          * The handler failed. Counts the attempt, and when the count reaches
@@ -205,6 +224,8 @@ namespace barch::mq {
         std::unordered_map<uint64_t, uint32_t> attempts;
         /** how many records in `file` are markers rather than messages */
         uint32_t markers{0};
+        /** messages up to this sequence go out one at a time - TODO 1011 */
+        uint64_t singly_through{0};
 
         /** all of these want `mut` held */
         queue_file& dead_file() const;

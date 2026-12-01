@@ -359,6 +359,51 @@ namespace barch::mq {
         return peek_locked(into);
     }
 
+    bool queue::peek_batch(std::vector<message>& into, uint32_t limit) {
+        std::lock_guard lock(mut);
+        into.clear();
+        message head;
+        if (!peek_locked(head))
+            return false;
+        const bool alone = limit <= 1 || head.attempts > 0 || head.sequence <= singly_through;
+        into.push_back(std::move(head));
+        if (alone)
+            return true;
+        // peek_locked left the head message as the file's first record
+        bool first = true;
+        try {
+            file->for_each([&](const uint8_t* d, uint32_t n) {
+                if (first) {
+                    first = false;
+                    return true;
+                }
+                message m;
+                marker k;
+                switch (classify(d, n, m, k)) {
+                    case kind::marker:
+                        return true;
+                    case kind::message:
+                        // a delivery of it was counted: it goes out on its own
+                        if (attempts.count(m.sequence))
+                            return false;
+                        into.push_back(std::move(m));
+                        return into.size() < limit;
+                    case kind::bad:
+                        break;
+                }
+                return false;           // peek_locked deals with it at the head
+            });
+        } catch (const std::exception&) {
+            // a record that can't frame: the batch stops before it
+        }
+        return true;
+    }
+
+    void queue::batch_failed(uint64_t last) {
+        std::lock_guard lock(mut);
+        singly_through = std::max(singly_through, last);
+    }
+
     void queue::remove_locked() {
         skip_markers_locked();
         std::vector<uint8_t> raw;
@@ -371,6 +416,12 @@ namespace barch::mq {
     void queue::remove() {
         std::lock_guard lock(mut);
         remove_locked();
+    }
+
+    void queue::remove(uint32_t n) {
+        std::lock_guard lock(mut);
+        for (uint32_t i = 0; i < n && file->size() > markers; ++i)
+            remove_locked();
     }
 
     bool queue::failed(const message& m) {

@@ -383,6 +383,101 @@ int main() {
         check(publishes, "and it takes a publish");
     }
 
+    std::printf("batches - TODO 1011\n");
+    {
+        fresh();
+        const auto seqs = [](const std::vector<barch::mq::message>& ms) {
+            std::string s;
+            for (const auto& m : ms)
+                s += (s.empty() ? "" : ",") + std::to_string(m.sequence);
+            return s;
+        };
+        std::vector<barch::mq::message> got;
+        std::string got_s;
+        const auto take = [&](barch::mq::queue& q, uint32_t n) -> std::string {
+            return q.peek_batch(got, n) ? seqs(got) : std::string("none");
+        };
+        {
+            barch::mq::queue q(path, {barch::sync_when::never, 0});
+            q.publish("a");
+            q.publish("b");
+            barch::mq::message m;
+            check(q.peek(m), "a head to start");
+            q.started(m);                           // a marker between b and c
+            q.publish("c");
+            q.publish("d");
+            q.publish("e");
+            // the head's attempt is only counted by a reopen, so it batches here
+            got_s = take(q, 3);
+            check(got_s == "1,2,3", "three from the head, in order, past the marker (" + got_s + ")");
+            check(got[1].data == "b" && got[2].data == "c", "with their bytes");
+            q.remove(3);
+            check(q.size() == 2, "removing three leaves two");
+            got_s = take(q, 10);
+            check(got_s == "4,5", "a batch stops at the tail (" + got_s + ")");
+            got_s = take(q, 1);
+            check(got_s == "4", "a limit of one is the head alone");
+
+            q.batch_failed(5);
+            got_s = take(q, 10);
+            check(got_s == "4", "after a failed batch the head goes alone (" + got_s + ")");
+            check(got[0].attempts == 0, "and nothing was counted against it");
+            q.remove();
+            got_s = take(q, 10);
+            check(got_s == "5", "so does the rest of that batch (" + got_s + ")");
+            q.remove(1);
+            q.publish("f");
+            q.publish("g");
+            got_s = take(q, 10);
+            check(got_s == "6,7", "and what came after batches again (" + got_s + ")");
+
+            q.failed(got[0]);
+            got_s = take(q, 10);
+            check(got_s == "6" && got[0].attempts == 1,
+                  "a head that failed goes alone, with its count (" + got_s + ")");
+            q.remove(5);
+            check(q.empty() && !q.peek_batch(got, 10), "removing more than there are empties it");
+        }
+        {
+            barch::mq::queue q(path, {barch::sync_when::never, 0});
+            q.publish("h");
+            q.publish("i");
+            got_s = take(q, 10);
+            check(got_s == "8,9", "sequences carry on after a reopen (" + got_s + ")");
+            q.started(got.front());
+        }
+        {
+            // a batch that started and never ended: the head's marker counts it
+            barch::mq::queue q(path, {barch::sync_when::never, 0});
+            got_s = take(q, 10);
+            check(got_s == "8" && got[0].attempts == 1, "a batch cut short goes again from its head alone (" + got_s + ")");
+            q.remove();
+            got_s = take(q, 10);
+            check(got_s == "9" && got[0].attempts == 0, "and the next one is not blamed (" + got_s + ")");
+        }
+    }
+
+    std::printf("a batch's removals wait for a checkpoint - TODO 1011\n");
+    {
+        fresh();
+        {
+            barch::mq::queue q(path, {barch::sync_when::checkpoint, 0});
+            for (int i = 0; i < 6; ++i)
+                q.publish("m" + std::to_string(i));
+            std::vector<barch::mq::message> got;
+            check(q.peek_batch(got, 4) && got.size() == 4, "four out");
+            q.remove(4);
+            const auto mark = q.removal_mark();
+            check(q.peek_batch(got, 4) && got.size() == 2, "two left");
+            q.remove(2);
+            q.checkpoint(mark);                     // the first four only
+        }
+        barch::mq::queue q(path, {barch::sync_when::checkpoint, 0});
+        std::vector<barch::mq::message> got;
+        check(q.peek_batch(got, 10) && got.size() == 2 && got[0].data == "m4" && got[1].data == "m5",
+              "a reopen gives back the batch past the checkpoint");
+    }
+
     ::unlink(path.c_str());
     ::unlink(dead.c_str());
     std::printf("\n%s\n", failures == 0 ? "all message queue checks pass"

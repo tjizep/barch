@@ -4206,3 +4206,7 @@
 1013. [Done] Use find_for_insert + insert_claimed in shard::insert_unlogged for hybrid fills [01-12-2026] Nr 961 a67e721
 
 1014. [Done] Optimize ART insert: non-RMW per-shard counters, single-pass iterative insert, and cached node growth [01-12-2026] Nr 962 8daeee8
+
+1015. [Done] Queue waits before retrying a failed head; refused handler user is blocked [01-12-2026] Nr 963 e37e76b
+
+1016. [Done] TestClusterSplit waits for 50 writes instead of timing one second [01-12-2026] Nr 964 e37e76b

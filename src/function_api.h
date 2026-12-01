@@ -396,6 +396,14 @@ namespace functions {
     typedef std::function<void(bool ok, Variable out, std::string err)> call_done;
 
     /**
+     * The rights check call_as_async makes before it runs anything: may `user` call
+     * `call` in `space`. false fills err. A queue asks first, so a refused user
+     * is not counted against the message - TODO 1015.
+     */
+    bool may_call(const barch::key_space_ptr& space, const std::string& user,
+                  const std::string& call, const std::string& first_arg, std::string& err);
+
+    /**
      * call_as without the wait - TODO 436. `done` is called exactly once: inline
      * when the call is refused or is a builtin, otherwise from the function pool
      * when the stored function ends, so a handler parked on I/O holds no thread

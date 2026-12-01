@@ -2310,6 +2310,13 @@ else()
         set_tests_properties(TestQueueBatch PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # A failed head waits before it is tried again; a refused user is blocked - TODO 1015
+        add_test(NAME TestQueueRetry
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/queueretrytest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestQueueRetry PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # SET over a container made here or loaded from files - TODO 843
         add_test(NAME TestContainerSetOver
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/containersetovertest.py

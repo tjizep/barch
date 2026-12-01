@@ -48284,3 +48284,61 @@ when `sub_changed` is true. Rebuilt both `cmake-build-relwithdebinfo` and
 dropped from 8.24 s to 7.20 s).
 
 
+
+## 963. A queue waits before retrying a failed head, and a refused handler user is blocked [01-12-2026]
+TODO 1015. The local CDC simulation lost a message. The handler user `cdc` was gone after a
+restart. The queue failed the head 1,000,000 times in about two minutes and dead lettered it.
+
+Found. Two causes in src/queue_service.cpp, as the entry said:
+- deliver() counted an ACL refusal as a failed attempt. The handler never ran.
+- record() ticked again straight after a failure. Every push also woke a tick. Nothing spaced
+  the attempts. The docs said so: "retried immediately", "no retry delay".
+
+Not predicted: test/queueredeclaretest.py asserted the old rule. It ran a queue as a user with
+no rights, max_attempts 1, and expected the message dead lettered. It now expects the message
+to wait with failed=0. With a poll of an hour, the fixed declaration would then have waited an
+hour too. So a change of space, call or user now ends the wait.
+
+Changed:
+- src/function_api.cpp/.h: `may_call(space, user, call, first_arg, err)` holds the rights
+  checks `call_as_async` made: no space, builtin categories, stored function rights, exposed
+  function categories. `call_as_async` calls it first. The builtin async check now runs after
+  the rights check.
+- src/queue_service.cpp deliver(): calls may_call before the handler. A refusal is a blocked
+  outcome: no attempt counted, nothing removed, last_error set.
+- queue_state gains retry_at_ms, retry_ms, poll_ms and handed_with (space, call, user).
+  record(): success clears the wait. Blocked waits a poll. A counted failure waits 10 ms, then
+  double, up to the poll; a dead lettered head clears it. tick() skips a queue still waiting,
+  arms the timer for what is left, and drops the wait if handed_with changed. This also covers
+  replicated queues, since the check comes before hand_out_replicated.
+- test/queueretrytest.py, TestQueueRetry in CMakeLists.txt. Case 1: a user without +function
+  leaves 21 messages waiting with failed=0 and dead=0, then all deliver once granted (poll 1s).
+  Case 2: a handler that always fails, max_attempts 50, poll 1h, with 200 pushes after the first
+  failure: dead=0 and failed < 20.
+- test/queueredeclaretest.py: the refused user case expects the wait, then the fixed
+  declaration and one push deliver it as TAKETWO.
+- docs/index.html: the delivery rules and the poll row describe the wait and the refused user.
+
+Proved on the old code (HEAD files built in place, then restored): case 1 had failed=18 and
+dead=6; case 2 alone had failed=227 and dead=4. New code: all 23 queue, function and ACL tests
+pass, and the 12 CDC, stream and replication tests pass. Built cmake-build-relwithdebinfo.
+Not rerun: the load simulation, and sanitizer builds.
+
+## 964. TestClusterSplit waits for its writes instead of timing them [01-12-2026]
+TODO 1016. The Cluster TSan CI run on e37e76b failed one check in TestClusterSplit: "a client
+writes through redirects (41 keys)". The test ran the writers for one second, then wanted more
+than 50 acknowledged writes. Under TSan the runner managed 41.
+
+Found: the check measured speed, not redirects. In the same run every key read back and no
+acknowledged write went missing. The test had not changed since October; earlier runs passed
+on faster runners.
+
+Changed: test/clustersplittest.py waits until more than 50 writes are acknowledged, with a
+60 second deadline, then stops the writers. The check after it is unchanged.
+
+Run: against a TSan cluster build of 26-11 (another session's scratch tree; only the test
+changed), with setarch -R. All checks passed; the writers stopped at 58 keys.
+Not proved failing on the old test: that needs a runner as slow as CI's.
+
+The other Cluster job in that run failed at configure: GitHub answered HTTP 618 for the
+nlohmann/json v3.12.0 json.hpp release download. Not a code fault; a rerun should pass.

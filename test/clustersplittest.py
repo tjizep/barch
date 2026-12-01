@@ -115,7 +115,8 @@ try:
     print("single-key reads")
     w = clusternodes.Writers(nodes, SPACE, count=1, prefix="s")
     w.start()
-    time.sleep(1)
+    # a count, not a rate: a second was 41 writes under TSan on CI - TODO 1016
+    wait_for(60, lambda: len(w.acked) > 50)
     w.stop()
     check(len(w.acked) > 50, "a client writes through redirects (%d keys)" % len(w.acked))
     a = nodes[0]

@@ -4147,7 +4147,7 @@ end</pre>
 <tr><td><code>user</code></td><td>User whose permissions are used for the target call.</td><td>required</td></tr>
 <tr><td><code>durability</code></td><td>Queue-file sync policy. <code>each</code> syncs every append; <code>none</code> skips explicit sync; a size such as <code>512kb</code> sets a byte threshold. <code>timer</code> is accepted as a queue-file policy, but the service does not run a separate periodic sync.</td><td><code>none</code></td></tr>
 <tr><td><code>dir</code></td><td>Directory for <code>&lt;name&gt;.queue</code> and <code>&lt;name&gt;.queue.dead</code>. It overrides the global <code>queue_dir</code>.</td><td>global <code>queue_dir</code></td></tr>
-<tr><td><code>poll</code></td><td>Crash-recovery backstop for checking a blocked queue.</td><td>duration</td></tr>
+<tr><td><code>poll</code></td><td>Crash-recovery backstop for checking a blocked queue. Also the longest wait before a failed message is tried again.</td><td>duration</td></tr>
 <tr><td><code>max_attempts</code></td><td>Failed deliveries allowed before the message moves to the dead-letter queue.</td><td><code>5</code>; from <code>1</code> to <code>1000000</code></td></tr>
 <tr><td><code>batch</code></td><td>Most messages handed to one call. A replicated queue ignores it and hands over one at a time.</td><td><code>1</code>; from <code>1</code> to <code>1000</code></td></tr>
 <tr><td><code>enabled</code></td><td>Whether the consumer should deliver new messages.</td><td><code>true</code></td></tr>
@@ -4169,7 +4169,8 @@ end</pre>
 <ul>
 <li>BARCH peeks the oldest message, calls the handler, and removes the message only after the handler completes successfully. This is at-least-once delivery, not exactly-once delivery.</li>
 <li>The handler's return value is not an acknowledgement value. Returning normally, including returning <code>nil</code> or <code>false</code>, acknowledges the message. An error or failed call counts as a failed delivery.</li>
-<li>Failed messages stay at the front and are retried immediately. There is no retry delay or exponential backoff.</li>
+<li>A failed message stays at the front. BARCH waits before it tries it again: 10 ms after the first failure, then twice as long after each one, up to the queue's <code>poll</code>. Pushes do not cut the wait short. A success, or a dead lettered message, resets it.</li>
+<li>A handler user that may not call the function is not the message's fault. BARCH counts no attempt, sets <code>last_error</code>, and tries again after a <code>poll</code>. A change to the declaration's <code>space</code>, <code>call</code> or <code>user</code> ends any wait at the next push or poll.</li>
 <li>When a message reaches <code>max_attempts</code>, BARCH copies it to <code>&lt;name&gt;.queue.dead</code>, flushes that file, and removes it from the live queue so later messages can run.</li>
 <li>With <code>batch</code> above 1, a call takes the oldest messages that are waiting, up to <code>batch</code> of them, in order. A call that returns removes them all. A call that fails counts against no message; BARCH hands those same messages over again one at a time, so only a message that fails on its own is counted and dead lettered. Messages after them go back to batches. A handler that fails partway may have done part of the batch, so it should give the same result when run twice.</li>
 <li>There is no public ACK, dead-letter inspection, or dead-letter replay command. <code>QUEUE STATUS</code> reports the dead-letter count.</li>

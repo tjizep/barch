@@ -93,13 +93,19 @@ try:
     print("a new user, and max_attempts, apply from the next message", flush=True)
     declare(r, "work", "work", "TAKETWO", user="qnone", extra=", max_attempts = 1")
     r.execute_command("QUEUE", "PUSH", "work", "c")
-    assert wait_until(lambda: status_of(r, "work").get("dead") == "1"), \
-        "run as qnone it can't call TAKETWO, and with max_attempts 1 it's dead lettered: %s" \
-        % status_of(r, "work")
+    # a refused user is not the message's fault: c waits, no attempt counted - TODO 1015
+    line = lambda: [l for l in r.execute_command("QUEUE", "STATUS").decode().splitlines()
+                    if " name=work " in l]
+    assert wait_until(lambda: "'qnone' is not authorized" in "".join(line())), line()
+    s = status_of(r, "work")
+    assert s.get("dead") == "0" and s.get("failed") == "0" and s.get("waiting") == "1", \
+        "run as qnone it can't call TAKETWO, and c should wait: %s" % s
     assert r.get("who:c") is None, "c ran as someone allowed to: %r" % r.get("who:c")
-    line = [l for l in r.execute_command("QUEUE", "STATUS").decode().splitlines() if " name=work " in l]
-    assert line and "'qnone' is not authorized" in line[0], line
+    # the fixed declaration ends the wait; a push wakes the queue, the poll is an hour
     declare(r, "work", "work", "TAKETWO")
+    r.execute_command("QUEUE", "PUSH", "work", "c2")
+    assert wait_until(lambda: r.get("who:c2") is not None), "c2 was never handled"
+    assert r.get("who:c") == b"TWO", "c ran as: %r" % r.get("who:c")
 
     # --- durability ----------------------------------------------------------------
     print("a new durability applies to the open queue", flush=True)

@@ -426,7 +426,26 @@ struct queue_state {
     uint64_t failed{0};
     uint64_t dead{0};
     std::string last_error;
+    /*
+     * Not handed out before this, on the steady clock - TODO 1015. A failed head
+     * waits retry_ms, which starts at first_retry_ms and doubles to the queue's
+     * poll; a blocked one waits a poll. Without it a failure went straight back
+     * round, and every push woke it again.
+     */
+    int64_t retry_at_ms{0};
+    uint64_t retry_ms{0};
+    uint64_t poll_ms{30000};
+    // the space, call and user it was last handed out with: a change to any of
+    // them may be the fix, so it ends the wait
+    std::string handed_with;
 };
+
+static constexpr uint64_t first_retry_ms = 10;
+
+static int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 /** the snapshot status() reads, so it never touches the strand's own state */
 struct queue_view {
@@ -855,6 +874,17 @@ void deliver(const barch::foreign::queue_spec& spec, const std::vector<message>&
             reply(outcome{false, true, "target space '" + spec.space + "' does not exist"});
             return;
         }
+        /*
+         * A user that may not call the handler is not the message's fault either.
+         * Counted, a user lost in a restart dead lettered a good message in
+         * minutes - TODO 1015.
+         */
+        std::string refused;
+        if (!barch::functions::may_call(space, spec.user, spec.call,
+                                        ms.empty() ? std::string() : ms.front().data, refused)) {
+            reply(outcome{false, true, refused});
+            return;
+        }
         heap::vector<std::string> args;
         args.reserve(ms.size() * 3);
         for (const auto& m : ms) {
@@ -1052,19 +1082,26 @@ struct consumer : std::enable_shared_from_this<consumer> {
             if (out.handled) {
                 s.delivered += count;
                 s.last_error.clear();
+                s.retry_ms = 0;
+                s.retry_at_ms = 0;
             } else if (out.blocked) {
                 // not the message's fault: no attempt counted, nothing removed
                 s.last_error = out.err;
+                s.retry_at_ms = steady_ms() + (int64_t) s.poll_ms;
             } else {
                 ++s.failed;
                 if (dead)
                     ++s.dead;
                 s.last_error = out.err;
+                // a dead lettered head is gone, so the next one goes at once
+                s.retry_ms = dead ? 0 : std::min(s.poll_ms, s.retry_ms ? s.retry_ms * 2 : first_retry_ms);
+                s.retry_at_ms = dead ? 0 : steady_ms() + (int64_t) s.retry_ms;
             }
             publish_views();
             // straight back round while there is more, rather than waiting for a
-            // poll: a backlog left by a restart should drain at once
-            if (!out.blocked && more())
+            // poll: a backlog left by a restart should drain at once. A head that
+            // must wait is skipped by the tick, which arms for it
+            if (more())
                 tick();
             else
                 arm(idle_wait());
@@ -1100,8 +1137,19 @@ struct consumer : std::enable_shared_from_this<consumer> {
             std::string perr;
             if (barch::cron::parse_duration(e.spec.poll, ms, perr))
                 shortest = std::min(shortest, ms);
+            s.poll_ms = ms;
             if (!e.spec.enabled || s.running)
                 continue;
+            std::string with = e.spec.space + '\n' + e.spec.call + '\n' + e.spec.user;
+            if (s.retry_at_ms) {
+                const int64_t left = s.retry_at_ms - steady_ms();
+                if (left > 0 && with == s.handed_with) {
+                    shortest = std::min(shortest, (uint64_t) left);
+                    continue;
+                }
+                s.retry_at_ms = 0;
+            }
+            s.handed_with = std::move(with);
             if (auto space = replicated_target(e.spec)) {
                 hand_out_replicated(e.spec, space, s);
                 continue;

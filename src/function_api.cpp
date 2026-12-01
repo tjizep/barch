@@ -2587,13 +2587,11 @@ namespace functions {
      * see TODO 249 and 250, so this checks the named user's own categories the
      * way CALLF checks the connection's.
      */
-    void call_as_async(const barch::key_space_ptr& space, const std::string& user,
-                       const std::string& call, const heap::vector<std::string>& args,
-                       call_done done) {
-        auto fail = [&done](std::string e) { done(false, Variable(nullptr), std::move(e)); };
+    bool may_call(const barch::key_space_ptr& space, const std::string& user,
+                  const std::string& call, const std::string& first_arg, std::string& err) {
         if (!space) {
-            fail("no key space");
-            return;
+            err = "no key space";
+            return false;
         }
         std::string name = call;
         for (auto& ch : name)
@@ -2604,26 +2602,56 @@ namespace functions {
                                     barch::read_space_overrides(user));
         auto table = functions_by_name();
         auto f = table->find(name);
-        if (f == table->end()) {
-            /*
-             * Not a builtin, so a stored function - which is the interesting case
-             * and the one a schedule is usually for. Two authorizations, the same
-             * two the RESP session makes: calling a stored function at all needs
-             * `{function,data}`, and a name a resp transport() exposes then carries
-             * its own categories on top - see TODO 188.
-             */
-            if (!allowed(stored_function_cats(), acl)) {
-                fail("'" + user + "' is not authorized to call functions");
-                return;
+        if (f != table->end()) {
+            if (!allowed(f->second.cats_for(first_arg), acl)) {
+                err = "'" + user + "' is not authorized to call '" + call + "'";
+                return false;
             }
+            return true;
+        }
+        /*
+         * Not a builtin, so a stored function - which is the interesting case
+         * and the one a schedule is usually for. Two authorizations, the same
+         * two the RESP session makes: calling a stored function at all needs
+         * `{function,data}`, and a name a resp transport() exposes then carries
+         * its own categories on top - see TODO 188.
+         */
+        if (!allowed(stored_function_cats(), acl)) {
+            err = "'" + user + "' is not authorized to call functions";
+            return false;
+        }
+        auto index = exposed_in(space);
+        if (index) {
+            auto e = index->find(name);
+            if (e != index->end() && !allowed(e->second.cats, acl)) {
+                err = "'" + user + "' is not authorized to call '" + call + "'";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void call_as_async(const barch::key_space_ptr& space, const std::string& user,
+                       const std::string& call, const heap::vector<std::string>& args,
+                       call_done done) {
+        auto fail = [&done](std::string e) { done(false, Variable(nullptr), std::move(e)); };
+        std::string refused;
+        if (!may_call(space, user, call, args.empty() ? std::string() : args[0], refused)) {
+            fail(refused);
+            return;
+        }
+        std::string name = call;
+        for (auto& ch : name)
+            ch = (char) toupper((unsigned char) ch);
+        auto acl = barch::rights_in(space->get_canonical_name(), acl_for_user(user),
+                                    barch::read_space_overrides(user));
+        auto table = functions_by_name();
+        auto f = table->find(name);
+        if (f == table->end()) {
             auto index = exposed_in(space);
             if (index) {
                 auto e = index->find(name);
                 if (e != index->end()) {
-                    if (!allowed(e->second.cats, acl)) {
-                        fail("'" + user + "' is not authorized to call '" + call + "'");
-                        return;
-                    }
                     // the key that exposes the name, not the name: that is what the
                     // function pool loads, and the two differ by design
                     std::vector<std::string> argv;
@@ -2647,11 +2675,6 @@ namespace functions {
         }
         if (f->second.is_asynch) {
             fail("cron cannot call '" + call + "', it is asynchronous");
-            return;
-        }
-        if (!allowed(f->second.cats_for(args.empty() ? std::string_view()
-                                                     : std::string_view(args[0])), acl)) {
-            fail("'" + user + "' is not authorized to call '" + call + "'");
             return;
         }
         heap::vector<std::string> argv;

@@ -4204,3 +4204,5 @@
 1012. [Done] CDC throughput on AWS with batch = 500 [01-12-2026] Nr 960 a67e721
 
 1013. [Done] Use find_for_insert + insert_claimed in shard::insert_unlogged for hybrid fills [01-12-2026] Nr 961 a67e721
+
+1014. [Done] Optimize ART insert: non-RMW per-shard counters, single-pass iterative insert, and cached node growth [01-12-2026] Nr 962 8daeee8

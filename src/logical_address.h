@@ -35,7 +35,17 @@ struct owned_content_stats {
     std::atomic<int64_t> logical{0};
 
     void zero() {
-        n4 = 0; n16 = 0; n48 = 0; n256 = 0; occupants = 0; leaves = 0; logical = 0;
+        n4.store(0, std::memory_order_relaxed);
+        n16.store(0, std::memory_order_relaxed);
+        n48.store(0, std::memory_order_relaxed);
+        n256.store(0, std::memory_order_relaxed);
+        occupants.store(0, std::memory_order_relaxed);
+        leaves.store(0, std::memory_order_relaxed);
+        logical.store(0, std::memory_order_relaxed);
+    }
+    /** Single-writer bump under the shard's unique latch (no locked RMW) - TODO 1014. */
+    static void bump(std::atomic<int64_t>& a, int64_t delta) {
+        a.store(a.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
     }
 };
 

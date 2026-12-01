@@ -48245,3 +48245,42 @@ tests passed (`TestHybrid`, `TestShardRoot`, `TestTextRange`,
 `TestRangeShedOrder`, `TestRangeValues`, `TestRangeSize`, `TestRangeOffset`,
 `TestRangeLimit`, `TestTxRange`, plus setup fixtures).
 
+## 962. Optimize ART insert: non-RMW per-shard counters, single-pass iterative insert, and cached node growth [01-12-2026]
+
+TODO 1014. Reduced per-insert overhead in the ART fill path:
+
+1. **Single-writer relaxed bumps (`src/logical_address.h`, `src/art/node_impl.cpp`,
+   `src/art/node_content.h`, `src/art/node_impl.h`, `src/art/art.cpp`):**
+   Added `owned_content_stats::bump(a, delta)` (`store(load(relaxed) + delta,
+   relaxed)`) and replaced `seq_cst` / `fetch_add` locked RMWs on
+   `alloc.owned.leaves`, `alloc.owned.n4`/`n16`/`n48`/`n256`, `owned.occupants`,
+   and `t->size` (all mutated strictly under the shard's unique latch).
+2. **Single-pass iterative insert (`src/art/art.cpp`):** Replaced
+   `recursive_insert` + `t->clear_trace()` + `t->update_trace(+1)` in
+   `art::insert` and `art::insert_no_replace` with `iterative_insert`, using a
+   256-slot stack frame array and one upward pass that propagates child pointer
+   changes and increments `descendants` together.
+3. **Node growth & `add_child` fast-path (`src/art/node_impl.h`):** Added an
+   `ok_children` fast-path to `node4`/`node16`/`node48`/`node256::add_child` so
+   pointer expansion and `modify()` are skipped when children already fit, and
+   cached `new_node.modify()` once during `node4->16->48->256` growth instead of
+   re-resolving on every child copy.
+
+Built `barchd` and `barch` in `cmake-build-relwithdebinfo`. All 16 targeted
+tests passed (`TestHybrid`, `TestShardRoot`, `TestTextRange`,
+`TestRangeShedOrder`, `TestRangeValues`, `TestRangeSize`, `TestRangeOffset`,
+`TestRangeLimit`, `TestTxRange`, `TestRangeContainers`, `TestRangeRouting`,
+plus setup fixtures).
+
+Follow-up after benchmark (2.78M SET/s regression): `frame fixed_frames[256]`
+held `art::node_ptr` (each containing a 256-byte `node_ptr_storage`), which
+zero-initialized ~72 KB on the stack per insert and blew out L1D. Replaced
+`frame` with a 16-byte uninitialized POD (`{logical_address::AddressIntType addr,
+unsigned pos}`), using `t->get_nodes().modify<art::node_data>(...)->descendants`
+directly on the upward pass (safe across `hash_arena` `mremap`, with no
+`node_ptr` construction or virtual dispatch) and `art::resolve_read_node` only
+when `sub_changed` is true. Rebuilt both `cmake-build-relwithdebinfo` and
+`cmake-build-release/barchd`; all 12 targeted tests passed (`TestRangeSize`
+dropped from 8.24 s to 7.20 s).
+
+

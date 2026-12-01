@@ -104,16 +104,19 @@ namespace art {
 
         unsigned add_child(unsigned char c, node_ptr &ref, node_ptr child) override {
             if (data().occupants < 4) {
+                if (this->ok_children({child}))
+                    return add_child_inner(c, child);
                 return this->expand_pointers(ref, {child}).modify()->add_child_inner(c, child);
             } else {
                 auto new_node = this->allocate_node(node_16, {child});
+                auto *nm = new_node.modify();
                 // Copy the child pointers and the key map
-                new_node.modify()->set_children(0, this, 0, data().occupants);
-                new_node.modify()->set_keys(nd().keys, data().occupants);
-                new_node.modify()->copy_header(this);
+                nm->set_children(0, this, 0, data().occupants);
+                nm->set_keys(nd().keys, data().occupants);
+                nm->copy_header(this);
                 ref = new_node;
                 free_node(this);
-                return new_node.modify()->add_child(c, ref, child);
+                return nm->add_child(c, ref, child);
             }
         }
 
@@ -235,20 +238,23 @@ namespace art {
 
         unsigned add_child(unsigned char c, node_ptr &ref, node_ptr child) override {
             if (this->data().occupants < 16) {
+                if (this->ok_children({child}))
+                    return add_child_inner(c, child);
                 return this->expand_pointers(ref, {child}).modify()->add_child_inner(c, child);
             } else {
-
                 auto new_node = this->allocate_node(node_48, {child});
-
+                auto *nm = new_node.modify();
                 // Copy the child pointers and populate the key map
-                new_node.modify()->set_children(0, this, 0, this->data().occupants);
-                for (unsigned i = 0; i < this->data().occupants; i++) {
-                    new_node.modify()->set_key(this->nd().keys[i], i + 1);
+                const unsigned occ = this->data().occupants;
+                nm->set_children(0, this, 0, occ);
+                const auto *keys = this->nd().keys;
+                for (unsigned i = 0; i < occ; i++) {
+                    nm->set_key(keys[i], i + 1);
                 }
-                new_node.modify()->copy_header(this);
+                nm->copy_header(this);
                 ref = new_node;
                 free_node(this);
-                return new_node.modify()->add_child(c, ref, child);
+                return nm->add_child(c, ref, child);
             }
         }
 
@@ -408,10 +414,12 @@ namespace art {
 
         unsigned add_child(unsigned char c, node_ptr &ref, node_ptr child) override {
             if (nd().occupants < 48) {
+                if (this->ok_children({child}))
+                    return add_child_inner(c, child);
                 return this->expand_pointers(ref, {child}).modify()->add_child_inner(c, child);
             } else {
-
-                auto new_node = this->allocate_node(node_256, {});
+                auto new_node = this->allocate_node(node_256, {child});
+                auto *nm = new_node.modify();
                 auto &dat = nd();
                 for (unsigned i = 0; i < 256; i++) {
                     if (dat.keys[i]) {
@@ -419,16 +427,20 @@ namespace art {
                         if (nc.null()) {
                             abort();
                         }
-                        new_node = new_node.modify()->expand_pointers({nc});
-                        new_node.modify()->set_child(i, nc);
+                        if (!nm->ok_children({nc})) {
+                            new_node = nm->expand_pointers({nc});
+                            nm = new_node.modify();
+                        }
+                        nm->set_child(i, nc);
                     }
                 }
-                new_node.modify()->copy_header(this);
-                statistics::node256_occupants += new_node->data().occupants;
-                this->get_logical().owned.occupants += (int64_t) new_node->data().occupants;
+                nm->copy_header(this);
+                const auto occ = nm->data().occupants;
+                statistics::node256_occupants += occ;
+                owned_content_stats::bump(this->get_logical().owned.occupants, (int64_t) occ);
                 ref = new_node;
                 free_node(this);
-                return new_node.modify()->add_child(c, ref, child);
+                return nm->add_child(c, ref, child);
             }
         }
 
@@ -609,11 +621,14 @@ namespace art {
             }
         }
 
-        unsigned add_child(unsigned char c, node_ptr &, node_ptr child) override {
+        unsigned add_child(unsigned char c, node_ptr &ref, node_ptr child) override {
+            if (!this->ok_children({child})) {
+                return this->expand_pointers(ref, {child}).modify()->add_child(c, ref, child);
+            }
             if (!has_child(c)) {
                 auto &dat = nd();
                 ++statistics::node256_occupants;
-                ++this->get_logical().owned.occupants;
+                owned_content_stats::bump(this->get_logical().owned.occupants, 1);
                 ++dat.occupants; // just to keep stats ok
                 if (!child.is_leaf) {
                     dat.descendants += child->data().descendants;

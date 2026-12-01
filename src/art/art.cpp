@@ -1403,127 +1403,170 @@ static art::node_ptr handle_leaf_replacement(
     return nullptr;
 }
 
-static art::node_ptr recursive_insert(
+static art::node_ptr iterative_insert(
     art::tree *t,
     const art::key_options &options,
-    art::node_ptr n,
-    art::node_ptr &ref,
     art::value_type key,
     art::value_type value,
-    int depth, int *old, int replace,
+    int replace,
+    int &old_val,
     const art::NodeResult &fc) {
-    // If we are at a nullptr node, inject a leaf
-    if (n.null()) {
-        ref = t->tree_make_leaf(key, value, options);
-        // The last leaf added must match the `key` parameter
-        t->last_leaf_added = ref;
-        return nullptr;
-    }
-    // If we are at a leaf, we need to replace it with a node
-    if (n.is_leaf) {
-        const art::leaf *l = n.cl();
-        // Check if we are updating an existing value
-        if (l->compare(key) == 0) {
-            *old = 1;
-
-            return handle_leaf_replacement(t, options, n, ref, key, value, replace, fc);
-        }
-        art::node_ptr l1 = n;
-        // Create a new leaf
-        art::node_ptr l2 = t->tree_make_leaf(key, value, options);
-        t->last_leaf_added = l2;
-        // New value, we must split the leaf into a initial_node, pasts the new children to get optimal pointer size
-        auto new_stored = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {l1, l2});
-        auto *new_node = new_stored.modify();
-        // Determine longest prefix
-        l = n.const_leaf();
-        unsigned longest_prefix = longest_common_prefix(l, l2.const_leaf(), depth);
-        new_node->data().set_prefix_len(longest_prefix);
-        memcpy(new_node->data().partial, key.bytes + depth,
-               std::min<unsigned>(art::max_prefix_llength, longest_prefix));
-        // Add the leaves to the new initial_node
-        ref = new_node;
-        ref.modify()->add_child(l->get_key()[depth + longest_prefix], ref, l1);
-        if (l1.is_leaf) // because l1 isn't going to be in the path
-        {
-            ++ref.modify()->data().descendants;
-        }
-        auto l2k = l2.const_leaf()->get_key()[depth + longest_prefix];
-        auto l2idx = ref.modify()->add_child(l2k, ref, l2);
-        t->push_trace({ref, l2, l2idx, l2k});
-        return nullptr;
-    }
-    auto &d = n->data();
-    // Check if given node has a prefix
-    if (d.prefix_len()) {
-        // Determine if the prefixes differ, since we need to split
-        int prefix_diff = prefix_mismatch(n, key, depth);
-        if ((uint32_t) prefix_diff >= d.prefix_len()) {
-            depth += d.prefix_len();
-            goto RECURSE_SEARCH;
-        }
-
-        // Create a new node and a new leaf
-        art::node_ptr new_leaf = make_leaf(*t, key, value, options);
-        t->last_leaf_added = new_leaf;
-        auto new_node = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {n, new_leaf});
-        // pass children to get opt. ptr size
-        ref = new_node;
-        new_node.modify()->data().set_prefix_len(prefix_diff);
-        memcpy(new_node.modify()->data().partial, n->data().partial,
-               std::min<int>(art::max_prefix_llength, prefix_diff));
-        // Adjust the prefix of the old node
-        auto &modn = n.modify()->data();
-        if (n->data().prefix_len() <= art::max_prefix_llength) {
-            auto ck = modn.partial[prefix_diff];
-            ref.modify()->add_child(ck, ref, n); // descendants of n will be added to ref
-            modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
-            memmove(modn.partial, modn.partial + prefix_diff + 1,
-                    std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+    // Pure POD frame: zero stack initialization on entry (unlike node_ptr arrays).
+    struct frame {
+        logical_address::AddressIntType addr;
+        unsigned pos;
+    };
+    frame fixed_frames[256];
+    std::vector<frame> dyn_frames;
+    size_t depth_frames = 0;
+    auto push_frame = [&](logical_address::AddressIntType addr, unsigned pos) {
+        if (depth_frames < 256) [[likely]] {
+            fixed_frames[depth_frames++] = {addr, pos};
         } else {
-            modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
-            const auto *l = inner_minimum(n).const_leaf();
-            auto ck = l->get_key()[depth + prefix_diff];
-            ref.modify()->add_child(ck, ref, n);
-            memcpy(modn.partial, l->key() + depth + prefix_diff + 1,
-                   std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+            if (dyn_frames.empty())
+                dyn_frames.assign(fixed_frames, fixed_frames + 256);
+            dyn_frames.push_back({addr, pos});
+            ++depth_frames;
+        }
+    };
+    auto frame_at = [&](size_t i) -> frame& {
+        return dyn_frames.empty() ? fixed_frames[i] : dyn_frames[i];
+    };
+
+    art::node_ptr n = t->root;
+    art::node_ptr new_sub{};
+    bool sub_changed = false;
+    art::node_ptr replaced_old{};
+    int depth = 0;
+
+    for (;;) {
+        if (n.null()) {
+            new_sub = t->tree_make_leaf(key, value, options);
+            t->last_leaf_added = new_sub;
+            sub_changed = true;
+            break;
+        }
+        if (n.is_leaf) {
+            const art::leaf *l = n.cl();
+            if (l->compare(key) == 0) {
+                old_val = 1;
+                art::node_ptr ref = n;
+                replaced_old = handle_leaf_replacement(t, options, n, ref, key, value, replace, fc);
+                if (ref != n) {
+                    new_sub = ref;
+                    sub_changed = true;
+                }
+                break;
+            }
+            art::node_ptr l1 = n;
+            art::node_ptr l2 = t->tree_make_leaf(key, value, options);
+            t->last_leaf_added = l2;
+            art::node_ptr ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {l1, l2});
+            auto *nm = ref.modify();
+            l = n.const_leaf();
+            const unsigned longest_prefix = longest_common_prefix(l, l2.const_leaf(), depth);
+            nm->data().set_prefix_len(longest_prefix);
+            memcpy(nm->data().partial, key.bytes + depth,
+                   std::min<unsigned>(art::max_prefix_llength, longest_prefix));
+            nm->add_child(l->get_key()[depth + longest_prefix], ref, l1);
+            nm = ref.modify();
+            ++nm->data().descendants; // l1
+            const auto l2k = l2.const_leaf()->get_key()[depth + longest_prefix];
+            nm->add_child(l2k, ref, l2);
+            ++ref.modify()->data().descendants; // l2
+            new_sub = ref;
+            sub_changed = true;
+            break;
         }
 
-        // Insert the new leaf (safely considering optimal pointer sizes)
-        auto idx = ref.modify()->add_child(key[depth + prefix_diff], ref, new_leaf);
+        auto *nm = n.modify();
+        auto &d = nm->data();
+        if (d.prefix_len()) {
+            const int prefix_diff = prefix_mismatch(n, key, depth);
+            if ((uint32_t) prefix_diff < d.prefix_len()) {
+                art::node_ptr new_leaf = make_leaf(*t, key, value, options);
+                t->last_leaf_added = new_leaf;
+                art::node_ptr ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {n, new_leaf});
+                auto *rnm = ref.modify();
+                rnm->data().set_prefix_len(prefix_diff);
+                auto &modn = n.modify()->data();
+                memcpy(rnm->data().partial, modn.partial,
+                       std::min<int>(art::max_prefix_llength, prefix_diff));
+                if (modn.prefix_len() <= art::max_prefix_llength) {
+                    const auto ck = modn.partial[prefix_diff];
+                    rnm->add_child(ck, ref, n); // descendants of n added to ref
+                    modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
+                    memmove(modn.partial, modn.partial + prefix_diff + 1,
+                            std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+                } else {
+                    modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
+                    const auto *l = inner_minimum(n).const_leaf();
+                    const auto ck = l->get_key()[depth + prefix_diff];
+                    rnm->add_child(ck, ref, n);
+                    memcpy(modn.partial, l->key() + depth + prefix_diff + 1,
+                           std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+                }
+                ref.modify()->add_child(key[depth + prefix_diff], ref, new_leaf);
+                ++ref.modify()->data().descendants; // new_leaf
+                new_sub = ref;
+                sub_changed = true;
+                break;
+            }
+            depth += d.prefix_len();
+        }
 
-        t->push_trace({ref, new_leaf, idx, key[depth]});
+        const unsigned pos = nm->index(key[depth]);
+        const art::node_ptr child = nm->get_node(pos);
+        if (!child.null()) {
+            push_frame(n.logical.address(), pos);
+            n = child;
+            ++depth;
+            continue;
+        }
 
-        return nullptr;
+        art::node_ptr l = t->tree_make_leaf(key, value, options);
+        t->last_leaf_added = l;
+        art::node_ptr ref = n;
+        nm->add_child(key[depth], ref, l);
+        ++ref.modify()->data().descendants;
+        if (ref != n) {
+            new_sub = ref;
+            sub_changed = true;
+        }
+        break;
     }
-    // if node does not have a prefix - search more
-RECURSE_SEARCH:;
 
-    // Find a child to recurse to
-    unsigned pos = n->index(key[depth]);
-    art::node_ptr child = n->get_node(pos);
-
-    if (!child.null()) {
-        if (!n.is_leaf) {
-            t->push_trace({n, child, pos, key[depth]});
+    const bool added = (old_val == 0);
+    for (size_t i = depth_frames; i > 0; --i) {
+        auto &f = frame_at(i - 1);
+        if (!sub_changed) {
+            if (added) {
+                ++t->get_nodes().modify<art::node_data>(logical_address{f.addr, t})->descendants;
+                continue;
+            }
+            break;
         }
-        art::node_ptr nc = child;
-        auto r = recursive_insert(t, options, child, nc, key, value, depth + 1, old, replace,fc);
-        if (nc != child) {
-            n = n.modify()->expand_pointers(ref, {nc});
-            n.modify()->set_child(pos, nc);
+        art::node_ptr orig = art::resolve_read_node(logical_address{f.addr, t});
+        art::node_ptr cur = orig;
+        auto *cm = cur.modify();
+        if (!cm->ok_children({new_sub})) {
+            art::node_ptr ref = cur;
+            cur = cm->expand_pointers(ref, {new_sub});
+            cm = cur.modify();
         }
-        return r;
+        cm->set_child(f.pos, new_sub);
+        if (added)
+            ++cm->data().descendants;
+        if (cur != orig) {
+            new_sub = cur;
+        } else {
+            sub_changed = false;
+        }
     }
-
-    // No child, node goes within the current node (n)
-    art::node_ptr l = t->tree_make_leaf(key, value, options);
-    t->last_leaf_added = l;
-    // check to see if pointers need to expand to 8 bytes (usually starts at 4 bytes for compression)
-    n = n.modify()->expand_pointers(ref, {l});
-    auto idx = n.modify()->add_child(key[depth], ref, l);
-    t->push_trace({ref, l, idx, key[depth]});
-    return nullptr;
+    if (sub_changed) {
+        t->root = new_sub;
+    }
+    return replaced_old;
 }
 
 /**
@@ -1547,13 +1590,11 @@ bool art::insert
             throw_exception<std::runtime_error>("value too large");
         }
         art::require_terminated_key(key);
-        t->clear_trace();
 
-        art::node_ptr old = recursive_insert(t, options, t->root, t->root, key, value, 0, &old_val, replace ? 1 : 0, fc);
+        art::node_ptr old = iterative_insert(t, options, key, value, replace ? 1 : 0, old_val, fc);
 
         if (!old_val) {
-            t->size.fetch_add(1, std::memory_order_relaxed);
-            t->update_trace(+1);
+            t->size.store(t->size.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             ++statistics::insert_ops;
             ++statistics::new_keys_added;
 
@@ -1592,9 +1633,9 @@ void art::insert_no_replace(art::tree *t, const art::key_options &options, art::
     }
     art::require_terminated_key(key);
     int old_val = 0;
-    art::node_ptr r = recursive_insert(t, options, t->root, t->root, key, value, 0, &old_val, 0,fc);
-    if (r.null()) {
-        t->size++;
+    art::node_ptr r = iterative_insert(t, options, key, value, 0, old_val, fc);
+    if (r.null() && !old_val) {
+        t->size.store(t->size.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
 }
 

@@ -72,7 +72,7 @@ namespace art {
             barch::log({"allocated leaf at", logical.address(),"size", leaf_size});
         }
         ++statistics::leaf_nodes;
-        ++alloc.owned.leaves;
+        owned_content_stats::bump(alloc.owned.leaves, 1);
         note_key_lead(key.bytes, key.size);
         l->set_key(key);
         l->set_value(v);
@@ -113,7 +113,7 @@ void art::free_leaf_node(leaf *l, logical_address logical) {
     l->set_deleted();
     logical.get_ap<alloc_pair>().get_leaves().free(logical, l->byte_size());
     --statistics::leaf_nodes;
-    --ap.owned.leaves;
+    owned_content_stats::bump(ap.owned.leaves, -1);
 }
 
 void art::free_leaf_node(art::node_ptr n) {

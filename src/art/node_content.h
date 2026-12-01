@@ -269,19 +269,19 @@ namespace art {
             switch (node_type) {
                 case node_4:
                     ++statistics::n4_nodes;
-                    ++alloc.owned.n4;
+                    owned_content_stats::bump(alloc.owned.n4, 1);
                     break;
                 case node_16:
                     ++statistics::n16_nodes;
-                    ++alloc.owned.n16;
+                    owned_content_stats::bump(alloc.owned.n16, 1);
                     break;
                 case node_48:
                     ++statistics::n48_nodes;
-                    ++alloc.owned.n48;
+                    owned_content_stats::bump(alloc.owned.n48, 1);
                     break;
                 case node_256:
                     ++statistics::n256_nodes;
-                    ++alloc.owned.n256;
+                    owned_content_stats::bump(alloc.owned.n256, 1);
                     break;
                 default:
                     abort();
@@ -295,19 +295,19 @@ namespace art {
             switch (node_type) {
                 case node_4:
                     --statistics::n4_nodes;
-                    --alloc.owned.n4;
+                    owned_content_stats::bump(alloc.owned.n4, -1);
                     break;
                 case node_16:
                     --statistics::n16_nodes;
-                    --alloc.owned.n16;
+                    owned_content_stats::bump(alloc.owned.n16, -1);
                     break;
                 case node_48:
                     --statistics::n48_nodes;
-                    --alloc.owned.n48;
+                    owned_content_stats::bump(alloc.owned.n48, -1);
                     break;
                 case node_256:
                     --statistics::n256_nodes;
-                    --alloc.owned.n256;
+                    owned_content_stats::bump(alloc.owned.n256, -1);
                     break;
                 default:
                     abort();

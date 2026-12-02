@@ -1,0 +1,6 @@
+#pragma once
+#define LIBGOSSIP_VERSION_MAJOR 1
+#define LIBGOSSIP_VERSION_MINOR 4
+#define LIBGOSSIP_VERSION_PATCH 2
+#define LIBGOSSIP_VERSION "1.4.2"
+#define LIBGOSSIP_NAME "libgossip"

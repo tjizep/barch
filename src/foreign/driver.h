@@ -365,6 +365,21 @@ struct store_access {
                        std::string& err)> locked{};
 
     /**
+     * Run `body` holding a lock on `name` in this space, and no shard - TODO 1018.
+     *
+     * Two bodies with the same name run one at a time; bodies with other names run
+     * side by side. The body reads and writes any shard, each call locking its own
+     * shard as it would outside. So a script's records spread over many shards can be
+     * changed as one, as long as every writer of them takes the same name.
+     *
+     * Refused inside a locked region or another mutex body, which is what keeps it
+     * from a cycle: a holder waits only on shard locks, and a shard holder never
+     * waits here. `body` returns false if the script raised.
+     */
+    std::function<bool(const std::string& name, const std::function<bool()>& body,
+                       std::string& err)> mutex{};
+
+    /**
      * Which shard a key routes to, and whether this call already holds its lock.
      *
      * Both exist because the locked region is deliberately restrictive: one shard or

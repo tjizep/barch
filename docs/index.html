@@ -3048,6 +3048,7 @@ conf:save()
 <tr><td><code>barch.store.shardNumber(k)</code></td><td>which shard a key routes to. Two keys with the same number can be locked together</td></tr>
 <tr><td><code>barch.store.hasLock(k)</code></td><td>whether this call already holds that key's shard</td></tr>
 <tr><td><code>barch.store.locked(k, fn)</code></td><td>run <code>fn</code> with the shard write locked — see below</td></tr>
+<tr><td><code>barch.store.mutex(name, fn)</code></td><td>run <code>fn</code> holding a lock on <code>name</code>, and no shard — see below</td></tr>
 <tr><td><code>barch.space[name]</code></td><td>a key space as a value: <code>sp[k]</code> reads, <code>sp[k] = v</code> writes, <code>sp[k] = nil</code> removes, and <code>for row in sp</code> walks it. <code>sp:range(lo, hi, n [, offset])</code> pages through it the same way <code>barch.store.range</code> does. <code>sp:rangeValues(lo, hi, n [, offset])</code> does the same with values, as <code>barch.store.rangeValues</code> does. The space must already exist; referencing an unknown name raises an error</td></tr>
 <tr><td><code>sp:kind(n)</code> / <code>sp:container(n)</code></td><td>what a container is (<code>list</code>, <code>hash</code>, <code>orderedset</code>) and a handle over it: <code>for member, value in c</code>. An ordered set's value is its score</td></tr>
 <tr><td><code>barch.config()</code></td><td>the space's own settings as a table</td></tr>
@@ -3117,6 +3118,14 @@ end)</pre></div>
 <li><b>Locked regions cannot be nested.</b> An inner region is already covered by the outer lock.</li>
 </ul>
 <p>So <code>store.range</code>, and a container living elsewhere, are not usable inside a single-key region. Under the whole-space form they are, since every shard is held.</p></div>
+<p>A record can span shards: a stream's state key and its entry keys hash to different shards. A single-key region can't hold it. The whole-space form can, but then every other write in the space waits, so writes run one at a time. <code>barch.store.mutex</code> locks a name instead:</p>
+<div class="code"><pre>barch.store.mutex("orders:" .. id, function()
+    local n = tonumber(barch.store.get("orders:" .. id .. ":count")) or 0
+    barch.store.set("orders:" .. id .. ":count", tostring(n + 1))
+    barch.store.set("orders:" .. id .. ":last", now)
+end)</pre></div>
+<p>Two bodies with the same name run one at a time. Bodies with other names run side by side. No shard is held, so the body reads and writes any shard, and each store call takes its own shard lock as it would outside. The lock only counts between bodies that take it: a plain <code>set</code> on the same keys doesn't wait. Every writer of the record must take the same name.</p>
+<p>The body runs under the rules of a locked region: no yield, a hard instruction cap, no <code>barch.call</code>, <code>barch.queue</code>, <code>sql.query</code> or <code>mail.send</code>. A mutex inside a mutex is refused, and so is a mutex inside a locked region. A shard holder never waits on a mutex, and that keeps the two from deadlocking. A locked region inside a mutex is allowed. The lock is local to the server, and it is refused inside a transaction. Names hash into a fixed table of 4096 locks, so two names can share a lock. They then wait on each other, but the result is still correct.</p>
 </div>
 </div>
 

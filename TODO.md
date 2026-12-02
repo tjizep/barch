@@ -4212,3 +4212,25 @@
 1015. [Done] Queue waits before retrying a failed head; refused handler user is blocked [01-12-2026] Nr 963 e37e76b
 
 1016. [Done] TestClusterSplit waits for 50 writes instead of timing one second [01-12-2026] Nr 964 e37e76b
+
+1017. [Done] json.hpp fetch has a fallback URL [01-12-2026] Nr 965 4a5f3f5
+
+1018. [Done] barch.store.mutex, a lock per name; barchex streams lock per stream [01-12-2026] Nr 966 4a5f3f5
+
+1019. [Done] barch.store.mutex spins before it sleeps [02-12-2026] Nr 967 4a5f3f5
+
+1020. TestClusterTxSplit failed under TSan in the cluster CI rerun of 4a5f3f5 (run
+   46712143633): node 1 exited with 66 on SIGTERM. NuRaft v3.0.0's
+   `raft_server::shutdown` reads and resets `srv_to_join_` with no lock, while an asio
+   worker's `handle_append_entries_resp` -> `become_follower` resets it under `lock_`.
+   DONE 738 made `raft_group::stop` wait for barch's own calls; this one comes from
+   NuRaft's own thread, so that does not cover it. Asked: fix it. Plan: patch the
+   fetched source so shutdown takes `lock_` around the `srv_to_join_` and
+   `srv_to_leave_` block. Settled when the patch applies to v3.0.0's source and the
+   cluster TSan CI passes with it.
+   Status 02-12-2026: patch is in CMakeLists.txt after TODO 675's. Run with cmake -P on
+   v3.0.0's raft_server.cxx it wraps the block as planned, and a second run leaves the
+   file alone. reset_srv_to_join calls clear_snapshot_sync_ctx, which NuRaft's own
+   response handlers already call under lock_, so the lock order is not new. Not built
+   or run: no local tree has BARCH_CLUSTER on, and a configure can download. Open until
+   the cluster TSan CI passes with it pushed.

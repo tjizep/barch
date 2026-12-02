@@ -14,6 +14,7 @@
 #include "repo_library.h"
 #include "uuid_text.h"
 
+#include <array>
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -1607,6 +1608,57 @@ namespace functions {
             }
             return ran;
         };
+        /*
+         * A lock on a name - TODO 1018.
+         *
+         * A fixed table of mutexes, picked by a hash of the space and the name. Two
+         * names may share one; they then wait on each other, which is slower but not
+         * wrong, since a body takes no second one. No shard is held, so the body's
+         * store calls lock their shards as they would outside, one at a time.
+         */
+        s.mutex = [space, may_write = s.may_write](
+                const std::string& name, const std::function<bool()>& body,
+                std::string& err) -> bool {
+            if (!may_write) {
+                err = "FUNCTION not authorized to write there";
+                return false;
+            }
+            static thread_local bool inside = false;
+            if (barch::shard_hold::current().space) {
+                // a shard holder must never wait here, or two threads can each wait
+                // on what the other holds
+                err = "FUNCTION a mutex inside a locked region";
+                return false;
+            }
+            if (inside) {
+                err = "FUNCTION already inside a mutex";
+                return false;
+            }
+            static std::array<std::mutex, 4096> table;
+            size_t h = std::hash<std::string_view>{}(name) ^
+                       (std::hash<const void*>{}(space.get()) * 0x9e3779b97f4a7c15ull);
+            // Spin a while before sleeping - TODO 1019. A body holds the lock for a
+            // few microseconds. Sleeping on it costs a futex wake and a context
+            // switch per hand off, so one busy name kept 2.6 of 8 cores busy.
+            auto& m = table[h % table.size()];
+            constexpr int spins = 2000;
+            bool got = false;
+            for (int i = 0; i < spins && !(got = m.try_lock()); ++i) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#endif
+            }
+            if (!got)
+                m.lock();
+            std::lock_guard guard(m, std::adopt_lock);
+            inside = true;
+            struct release {
+                ~release() { inside = false; }
+            } rel;
+            return body();
+        };
         s.shard_number = [space](const std::string& key) -> int64_t {
             auto converted = space->encode_key(art::value_type{key.data(), key.size()});
             return (int64_t) space->get_shard_index(converted.get_value());
@@ -2100,6 +2152,7 @@ namespace functions {
         route(out, r, &sa::container_del, "remove", in_tx::refused);
         route(out, r, &sa::container_page, "range", in_tx::refused);
         route(out, r, &sa::locked, "locked", in_tx::refused);
+        route(out, r, &sa::mutex, "mutex", in_tx::refused);
         // the whole value is copied into the overlay first, its read logged - TODO 737
         route(out, r, &sa::setBufferAt, "setBufferAt", "SET");
         route(out, r, &sa::incrIntAt, "incrIntAt", "SET");

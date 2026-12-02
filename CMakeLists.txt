@@ -385,11 +385,14 @@ if (BARCH_CLUSTER)
             URL "https://github.com/caomengxuan666/libgossip/archive/refs/tags/v1.4.2.tar.gz"
             URL_HASH SHA256=9ebda62923dc25bd056c4c6fbdc0f79098d6a51730910f8d32b59fd6760a37b3
     )
-    # libgossip's json serializer; a submodule there, so not in its tarball
+    # libgossip's json serializer; a submodule there, so not in its tarball. The
+    # release asset server has refused it (HTTP 618), so the same file from the
+    # repository is tried next; the hash holds for both - TODO 1017
     FetchContent_Declare(
             nlohmann_json
             DOWNLOAD_NO_EXTRACT TRUE
             URL "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+                "https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp"
             URL_HASH SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
     )
     FetchContent_MakeAvailable(nuraft libgossip nlohmann_json)
@@ -466,6 +469,25 @@ if (BARCH_CLUSTER)
         endif ()
         string(REPLACE "${_restart}" "${_restart}    if (stopping_) return; // barch: TODO 675\n" _nuraft_src "${_nuraft_src}")
         file(WRITE ${_nuraft_timeout} "${_nuraft_src}")
+    endif ()
+
+    # NuRaft v3.0.0's shutdown checks and resets srv_to_join_ and srv_to_leave_ with
+    # no lock. An asio worker that reads a newer term in an append response calls
+    # become_follower, which resets srv_to_join_ under the server's lock. TSan caught
+    # the two at once on a SIGTERM - TODO 1020. Shutdown takes the lock around that
+    # block. It already takes it above to set stopping_, and peer::shutdown waits on
+    # nothing. As above, a NuRaft without this code stops the configure.
+    set(_nuraft_server ${nuraft_SOURCE_DIR}/src/raft_server.cxx)
+    file(READ ${_nuraft_server} _nuraft_src)
+    string(FIND "${_nuraft_src}" "barch: TODO 1020" _nuraft_patched)
+    if (_nuraft_patched EQUAL -1)
+        set(_join "    // Server to join/leave.\n    if (srv_to_join_) {\n        reset_srv_to_join();\n    }\n    if (srv_to_leave_) {\n        reset_srv_to_leave();\n    }\n")
+        string(FIND "${_nuraft_src}" "${_join}" _join_at)
+        if (_join_at EQUAL -1)
+            message(FATAL_ERROR "NuRaft's shutdown isn't what TODO 1020's fix expects")
+        endif ()
+        string(REPLACE "${_join}" "    {   recur_lock(lock_); // barch: TODO 1020\n${_join}    }\n" _nuraft_src "${_nuraft_src}")
+        file(WRITE ${_nuraft_server} "${_nuraft_src}")
     endif ()
 
     # what libgossip's CMakeLists would generate, and json.hpp where it includes it from
@@ -2317,6 +2339,13 @@ else()
         set_tests_properties(TestQueueRetry PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # A lock on a name that holds no shard, for records spread over shards - TODO 1018
+        add_test(NAME TestStoreMutex
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/storemutextest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestStoreMutex PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # SET over a container made here or loaded from files - TODO 843
         add_test(NAME TestContainerSetOver
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/containersetovertest.py
@@ -3780,6 +3809,8 @@ else()
                 TestMemClients
                 # a region's own write lock met by its reads - TODO 497
                 TestLockedRead
+                # a lock on a name, held while its body takes shard locks - TODO 1018
+                TestStoreMutex
                 # defrag on the maintenance thread while clients write - TODO 364
                 TestDefragTomb
                 # maintenance reads active_defrag while CONFIG SET writes it - TODO 605

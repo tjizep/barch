@@ -493,19 +493,15 @@ static int callback_pcall(lua_State* L, int nargs, int nresults) {
  *
  * What fn returns is what this returns, so a region can hand its result out.
  */
-static int store_locked(lua_State* L) {
-    std::string key;
-    int fn_at = 1;
-    if (lua_isstring(L, 1) && !lua_isnoneornil(L, 2)) {
-        size_t n = 0;
-        const char* k = luaL_checklstring(L, 1, &n);
-        key.assign(k, n);
-        fn_at = 2;
-    }
+using region_call = decltype(store_access::locked) store_access::*;
+
+/** runs the function at fn_at inside the region `call` makes, and hands out its result */
+static int run_region(lua_State* L, const char* what, region_call call,
+                      const std::string& key, int fn_at) {
     luaL_checktype(L, fn_at, LUA_TFUNCTION);
-    const auto* s = store_of(L, "locked", true);
-    if (!s->locked)
-        luaL_error(L, "FUNCTION barch.store.locked is not available here");
+    const auto* s = store_of(L, what, true);
+    if (!(s->*call))
+        luaL_error(L, "FUNCTION barch.store.%s is not available here", what);
 
     auto* rc = static_cast<run_ctx*>(lua_callbacks(L)->userdata);
     int base = lua_gettop(L);
@@ -531,7 +527,7 @@ static int store_locked(lua_State* L) {
         locked_flag& operator=(const locked_flag&) = delete;
     };
 
-    bool ok = s->locked(key, [&]() -> bool {
+    bool ok = (s->*call)(key, [&]() -> bool {
         locked_flag flag(rc);
         if (rc) {
             // cannot yield while the shard is held, so the usual slice is a hard
@@ -555,6 +551,34 @@ static int store_locked(lua_State* L) {
         lua_error(L);
     }
     return lua_gettop(L) > base ? 1 : 0;
+}
+
+static int store_locked(lua_State* L) {
+    std::string key;
+    int fn_at = 1;
+    if (lua_isstring(L, 1) && !lua_isnoneornil(L, 2)) {
+        size_t n = 0;
+        const char* k = luaL_checklstring(L, 1, &n);
+        key.assign(k, n);
+        fn_at = 2;
+    }
+    return run_region(L, "locked", &store_access::locked, key, fn_at);
+}
+
+/*
+ * barch.store.mutex(name, fn) - run fn while holding a lock on `name`, and no shard.
+ * See TODO 1018.
+ *
+ * For records spread over shards that one keyed region can't cover, and that the whole
+ * space region would serialise with everything else. Every writer of the records must
+ * take the same name; a plain store call doesn't wait on it. Inside, fn runs under the
+ * same rules as a locked region: no yield, no barch.call or barch.queue, a hard
+ * instruction cap.
+ */
+static int store_mutex(lua_State* L) {
+    size_t n = 0;
+    const char* k = luaL_checklstring(L, 1, &n);
+    return run_region(L, "mutex", &store_access::mutex, std::string(k, n), 2);
 }
 
 /*
@@ -4019,6 +4043,8 @@ void install_barch_bindings(lua_State* L) {
     lua_setfield(L, -2, "parseJson");
     lua_pushcfunction(L, store_locked, "locked");
     lua_setfield(L, -2, "locked");
+    lua_pushcfunction(L, store_mutex, "mutex");
+    lua_setfield(L, -2, "mutex");
     lua_pushcfunction(L, store_shard_number, "shardNumber");
     lua_setfield(L, -2, "shardNumber");
     lua_pushcfunction(L, store_has_lock, "hasLock");

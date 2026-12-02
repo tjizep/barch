@@ -48356,3 +48356,115 @@ Not proved failing on the old test: that needs a runner as slow as CI's.
 
 The other Cluster job in that run failed at configure: GitHub answered HTTP 618 for the
 nlohmann/json v3.12.0 json.hpp release download. Not a code fault; a rerun should pass.
+
+## 965. json.hpp has a fallback URL [01-12-2026]
+TODO 1017. The cluster build fetched json.hpp from one URL, the nlohmann/json v3.12.0 release
+download. On e37e76b and 2c7064f GitHub's release asset server answered HTTP 618 after its 302,
+and the Cluster CI job failed at configure. A rerun of 2c7064f got the file.
+
+Changed: CMakeLists.txt lists a second URL in the nlohmann_json FetchContent declaration,
+https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp.
+CMake tries the URLs in order and checks the same URL_HASH.
+
+Checked:
+- The repository copy is 953,436 bytes with SHA256 aaf127c0...5de63, the pinned hash.
+- A small CMake project (cmake 3.28.3) with the same declaration and a first URL that 404s
+  configured and got the file with the right hash. Another with the real first URL did too.
+
+Found: with DOWNLOAD_NO_EXTRACT the file is named after the first URL, not the one that served
+it. The broken test's file was no-such-file.hpp. Both real URLs end in json.hpp, so
+${nlohmann_json_SOURCE_DIR}/json.hpp, which the cluster build copies, is there either way. A
+first URL with another name would break that.
+
+Not run: a full cluster configure of the project.
+
+## 966. barch.store.mutex: a lock per name, used per stream [01-12-2026]
+TODO 1018. barchex's stream writes locked the whole space with `barch.store.locked(fn)`,
+so every XADD on the server ran one at a time. A keyed region can't replace it: a stream's
+state key and its entry keys hash to different shards, and a keyed region refuses a
+second shard.
+
+Changed in barch:
+- `store_access::mutex(name, body, err)` in src/foreign/driver.h, made in
+  src/function_api.cpp next to `locked`. A fixed table of 4096 std::mutex, picked by a hash
+  of the space and the name. No shard is held, so the body's store calls lock their own
+  shards. Refused without write rights, inside a locked region (a shard holder must never
+  wait on it), inside another mutex body (a thread_local flag), and in a transaction
+  (`in_tx::refused` in `tx_aware`).
+- `barch.store.mutex(name, fn)` in src/foreign/luau_bindings.cpp. `store_locked` and it
+  share `run_region`: the body runs with `rc->locked` set, so no yield, no barch.call,
+  barch.queue, sql.query or mail.send, and a hard instruction cap. Errors are raised after
+  the lock is back. Luau only; the WASM driver has no binding.
+- test/storemutextest.py, TestStoreMutex, also in the sanitizer list.
+- docs/index.html: the store table and the locking section.
+
+Changed in barchex (branch streams, uncommitted): `locked(name, fn)` in
+streams/streams.luau uses `barch.store.mutex`. XADD, XDEL and XTRIM lock `ROOT .. key`;
+XQUEUE ADD and REMOVE lock FORWARDS. docs/streams.md says so, and that reads take no lock.
+
+Found:
+- A locked region inside a mutex can't form a cycle, since the holder waits only on shard
+  locks, as any store call does. So it is allowed, not refused as planned.
+- Reads no longer wait on writers. A read can see an XADD's entry before the stream's
+  length counts it. Before, the whole space lock held every shard and reads waited.
+
+Checked:
+- TestStoreMutex: 12 clients x 300 read-modify-writes of two keys on shards 3 and 7 under one
+  name, beside two clients in whole space locked regions: exact counts, no deadlock. A
+  raising body gives the name back. Nesting, mutex in locked, barch.call, barch.queue and a
+  transaction are refused. On the old code it fails: barch.store.mutex is nil.
+- TestTxStoreRange, TestRangeLock, TestGetBuffers and TestNestedCall pass. These run
+  store.locked through barchd.
+- barchex tests/test_streams.py: 12 of 12 pass. No pytest is installed, so they ran under a
+  stand-in runner with a small pytest stub, against cmake-build-release/barchd.
+- memtier, 8 threads x 25 clients, 8 s, Release barchd on cores 0-7:
+  | XADD on | whole space lock | no lock | mutex |
+  |---|---|---|---|
+  | random streams | 53k/s | 201k/s | 165k/s |
+  | one stream | 55k/s | 221k/s | 66k/s |
+  Luau store.set ran at 450-555k/s. One stream still runs one write at a time; that is the
+  point of the lock.
+
+- TSan (cmake-build-tsan, built through CMakeFiles/Makefile2 so it didn't reconfigure; run
+  by hand under setarch -R with log_path): TestStoreMutex at full scale, TestTxStoreRange,
+  TestRangeLock, TestGetBuffers and TestNestedCall at BARCH_TEST_SCALE=0.2, and the 12 barchex
+  stream tests all pass, with no report files.
+
+Not run: functiontest and lockedreadtest (they use the Python module and the venv is stale),
+a reconfigure. cmake-build-release was built with ninja after marking build.ninja
+current, because a reconfigure would download json.hpp again for the TODO 1017 URL change.
+The next build there reconfigures.
+
+## 967. barch.store.mutex spins before it sleeps [02-12-2026]
+
+Asked: add the spin to barch.store.mutex, so one busy name goes faster (TODO 1019).
+
+What was found. XADD on one stream was limited by the hand off of its mutex, not by
+the work under it. Each waiter slept on a futex, and each unlock woke one. At 200
+connections barchd kept 2.6 of 8 cores busy and did about 70k context switches a
+second, one per XADD.
+
+The change, in src/function_api.cpp `s.mutex`: try_lock up to 2000 times with a
+pause between tries (x86 `pause`, aarch64 `yield`, nothing elsewhere), then lock. A
+body holds the lock a few microseconds, so a waiter mostly gets it while spinning.
+The count is a constant. In the earlier experiment 200 spins gave 82k/s, 2000 gave
+101k/s and 20000 gave 106k/s, so 2000 takes most of the gain.
+
+Measured with memtier against the barchex streams clone (bxm, commit 987eea9),
+barchd on cores 0-7, memtier on 8-15, Release build:
+
+| load | before | after |
+|---|---|---|
+| one stream, 8 x 25 connections | 70k/s | 103k-105k/s |
+| one stream, 8 x 1 connections | 102k/s | 128k/s |
+| many streams, 8 x 25 connections | about 200k/s | 203k/s |
+
+A first run while the TSan tree was building gave 91k/s; the cores were shared.
+The ceiling for one name is about 140k/s, set by the work under the lock (three
+store calls and the Luau around them, about 7 µs).
+
+Tests: storemutextest.py passed against the Release barchd and the TSan barchd
+(setarch -R, log_path set, zero reports). It was run by hand: cmake-build-release
+has not been reconfigured, so ctest there does not list TestStoreMutex yet.
+The barchex streams tests (test_streams, 12 tests, run with the stub pytest runner)
+also passed against the TSan barchd with the spin in, with zero reports.

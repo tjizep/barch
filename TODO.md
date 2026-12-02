@@ -4219,18 +4219,6 @@
 
 1019. [Done] barch.store.mutex spins before it sleeps [02-12-2026] Nr 967 4a5f3f5
 
-1020. TestClusterTxSplit failed under TSan in the cluster CI rerun of 4a5f3f5 (run
-   46712143633): node 1 exited with 66 on SIGTERM. NuRaft v3.0.0's
-   `raft_server::shutdown` reads and resets `srv_to_join_` with no lock, while an asio
-   worker's `handle_append_entries_resp` -> `become_follower` resets it under `lock_`.
-   DONE 738 made `raft_group::stop` wait for barch's own calls; this one comes from
-   NuRaft's own thread, so that does not cover it. Asked: fix it. Plan: patch the
-   fetched source so shutdown takes `lock_` around the `srv_to_join_` and
-   `srv_to_leave_` block. Settled when the patch applies to v3.0.0's source and the
-   cluster TSan CI passes with it.
-   Status 02-12-2026: patch is in CMakeLists.txt after TODO 675's. Run with cmake -P on
-   v3.0.0's raft_server.cxx it wraps the block as planned, and a second run leaves the
-   file alone. reset_srv_to_join calls clear_snapshot_sync_ctx, which NuRaft's own
-   response handlers already call under lock_, so the lock order is not new. Not built
-   or run: no local tree has BARCH_CLUSTER on, and a configure can download. Open until
-   the cluster TSan CI passes with it pushed.
+1020. [Done] NuRaft shutdown takes its lock around srv_to_join_ [02-12-2026] Nr 968 1d0bebf
+
+1021. [Done] The memory limit counts the function states; INFO shows closeness [02-12-2026] Nr 969 1d0bebf

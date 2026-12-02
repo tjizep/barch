@@ -2155,6 +2155,11 @@ else()
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/memclientstest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+        # max_memory counts the Luau states, and INFO says how close it is - TODO 1021
+        add_test(NAME TestLuauMemLimit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/luaumemlimittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
         # STATS shows max_spin as max_spin, not as local_calls - TODO 494
         add_test(NAME TestStatsSpin
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/statsspintest.py

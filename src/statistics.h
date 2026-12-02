@@ -69,6 +69,16 @@ namespace statistics {
      */
     extern std::atomic<uint64_t> luau_native_compiled;
     /**
+     * What zstd's contexts and dictionaries hold, what WAMR asks its allocator for,
+     * and the Raft log entries kept in memory until a compaction drops them -
+     * TODO 1021. zstd and WAMR go through heap::counted_alloc, so they are inside
+     * used_memory as well. The Raft log is NuRaft's own buffers, counted beside it.
+     */
+    extern std::atomic<uint64_t> zstd_bytes;
+    extern std::atomic<uint64_t> wasm_bytes;
+    // inline, so the Raft tests that build group_store alone need no statistics.cpp
+    inline std::atomic<uint64_t> raft_log_bytes{0};
+    /**
      * How many times a running function read the clock to check its deadline. It
      * used to be every interrupt; now it's one in every few, and this is what a test
      * counts to see that. TODO 809.
@@ -203,10 +213,16 @@ namespace statistics {
      * what max_memory is held to: the data and the connection buffers together, the
      * way redis counts client buffers against maxmemory. Refusing writes and every
      * eviction trigger go by this - TODO 493.
+     *
+     * The Luau and wasm states count too - TODO 1021. Redis counts its scripts'
+     * memory against maxmemory. Without them a script could grow past the limit
+     * and nothing would evict or refuse.
      */
     inline uint64_t memory_for_limit() {
         return logical_allocated()
-             + connection_buffer_bytes.load(std::memory_order_relaxed);
+             + connection_buffer_bytes.load(std::memory_order_relaxed)
+             + luau_bytes.load(std::memory_order_relaxed)
+             + wasm_bytes.load(std::memory_order_relaxed);
     }
     extern std::atomic<uint64_t> bytes_in_free_lists;
     /**

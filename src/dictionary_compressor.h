@@ -125,6 +125,9 @@ private:
     ZSTD_DDict * ddict{nullptr};
     ZSTD_DCtx  * dctx{nullptr};
     ZSTD_CCtx  * cctx{nullptr};
+    /** what cdict and ddict hold, as counted into statistics::zstd_bytes - TODO 1021 */
+    size_t dict_bytes{0};
+    void count_dicts();
 
     // The raw dictionary blob
     buffer_type dictionary_data{};

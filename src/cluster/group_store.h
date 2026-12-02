@@ -5,6 +5,7 @@
 #define BARCH_CLUSTER_GROUP_STORE_H
 
 #include "nuraft.hxx"
+#include "statistics.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -225,7 +226,28 @@ namespace barch::cluster {
         int32_t self_id{-1};
         std::string self_endpoint{};
         uint64_t bytes{0};          // the file's length
-        uint64_t live_bytes{0};     // roughly what a rewrite would write
+        /**
+         * live_bytes, mirrored into statistics::raft_log_bytes - TODO 1021. The
+         * entries are held in memory until a compaction drops them, outside the
+         * counted heap, so INFO adds up every group's share from here.
+         */
+        struct counted_bytes {
+            uint64_t v{0};
+            counted_bytes() = default;
+            counted_bytes(const counted_bytes&) = delete;
+            counted_bytes& operator=(const counted_bytes&) = delete;
+            ~counted_bytes() { statistics::raft_log_bytes -= v; }
+            counted_bytes& operator+=(uint64_t n) { v += n; statistics::raft_log_bytes += n; return *this; }
+            counted_bytes& operator-=(uint64_t n) { v -= n; statistics::raft_log_bytes -= n; return *this; }
+            counted_bytes& operator=(uint64_t n) {
+                statistics::raft_log_bytes += n;
+                statistics::raft_log_bytes -= v;
+                v = n;
+                return *this;
+            }
+            operator uint64_t() const { return v; }
+        };
+        counted_bytes live_bytes{};     // roughly what a rewrite would write
         uint64_t rewritten{0};
         bool cut_tail{false};
         bool unsynced{false};

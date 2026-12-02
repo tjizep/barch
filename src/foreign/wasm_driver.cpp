@@ -15,6 +15,7 @@
 #include "key_space.h"
 #include "configuration.h"
 #include "statistics.h"
+#include "sastam.h"
 #include "fetch_luau.h"
 #include "ids.h"
 #include "../function_api.h"
@@ -1428,12 +1429,31 @@ NativeSymbol natives[] = {
     {"http_request", (void*) n_http_request, "(iiiiiiii)i", nullptr},
 };
 
+/*
+ * WAMR's allocations, counted - TODO 1021. What a module and its instances take
+ * through these is in used_memory and counts against maxmemory, like a Luau state.
+ * WAMR is built without its usage and user data options, so these are the plain
+ * malloc, realloc and free shapes.
+ */
+void* wasm_alloc(unsigned int size) {
+    return heap::counted_alloc(statistics::wasm_bytes, size);
+}
+void* wasm_realloc(void* ptr, unsigned int size) {
+    return heap::counted_realloc(statistics::wasm_bytes, ptr, size);
+}
+void wasm_free(void* ptr) {
+    heap::counted_free(statistics::wasm_bytes, ptr);
+}
+
 /** the runtime, once per process, with the natives registered before any load */
 bool runtime_ready() {
     static const bool ready = [] {
         RuntimeInitArgs init;
         memset(&init, 0, sizeof init);
-        init.mem_alloc_type = Alloc_With_System_Allocator;
+        init.mem_alloc_type = Alloc_With_Allocator;
+        init.mem_alloc_option.allocator.malloc_func = (void*) wasm_alloc;
+        init.mem_alloc_option.allocator.realloc_func = (void*) wasm_realloc;
+        init.mem_alloc_option.allocator.free_func = (void*) wasm_free;
         init.native_module_name = "barch";
         init.native_symbols = natives;
         init.n_native_symbols = sizeof natives / sizeof natives[0];

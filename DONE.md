@@ -48468,3 +48468,106 @@ Tests: storemutextest.py passed against the Release barchd and the TSan barchd
 has not been reconfigured, so ctest there does not list TestStoreMutex yet.
 The barchex streams tests (test_streams, 12 tests, run with the stub pytest runner)
 also passed against the TSan barchd with the spin in, with zero reports.
+
+## 968. NuRaft shutdown takes its lock around srv_to_join_ [02-12-2026]
+
+TODO 1020. A cluster CI rerun of 4a5f3f5 (run 46712143633) failed one test under TSan.
+TestClusterTxSplit passed every check, but node 1 exited with 66 on SIGTERM. The same
+commit had passed the run before, so the race shows up only sometimes.
+
+**What it was.** NuRaft v3.0.0's `raft_server::shutdown`, on barchd's main thread
+(`cluster::stop` -> `raft_group::stop` -> `raft_launcher::shutdown`), runs
+`if (srv_to_join_) reset_srv_to_join();` with no lock. At the same time an asio worker
+read a newer term in an append response. `handle_append_entries_resp` called
+`become_follower`, which resets `srv_to_join_` under `lock_` and `cli_lock_`. TSan saw
+the two touch the same shared_ptr. `reset_srv_to_join` checks the pointer and then
+uses it, so a reset between the two would crash shutdown, not just warn.
+
+DONE 738 fixed a race on the same field. It made `raft_group::stop` wait for the
+NuRaft calls barch's own threads make. This reset came from NuRaft's own network
+thread, which barch never sees, so 738 could not cover it.
+
+**The fix**, in CMakeLists.txt after TODO 675's patch: the fetched raft_server.cxx gets
+`{ recur_lock(lock_); ... }` around the `srv_to_join_` and `srv_to_leave_` block in
+`shutdown`. A NuRaft without that block stops the configure. Shutdown already takes
+`lock_` above to set `stopping_`. `peer::shutdown` waits on nothing. The one other call
+under the lock, `clear_snapshot_sync_ctx`, is one NuRaft's own response handlers make
+under `lock_` in four places, so no new lock order comes in.
+
+**Checks.** Run with `cmake -P` on v3.0.0's raft_server.cxx, the patch wrapped the
+block and nothing else, and a second run left the file alone. Nothing was built
+locally: no local tree has BARCH_CLUSTER on, and a configure can download. The user
+pushed it as 1d0bebf. Cluster CI run 46870137295 passed both jobs; cluster-tsan ran
+77 of 77, TestClusterTxSplit in 53.8 s. One pass does not prove a race that shows up
+only sometimes is gone, but the report named this exact read and write.
+
+## 969. The memory limit counts the function states, and INFO shows how close it is [02-12-2026]
+
+TODO 1021. Asked: check that the queue and Luau memory reach the heap stat, audit
+`new` and `malloc` outside it, check the libraries for hooks and stats, and give a
+closeness figure against max_memory.
+
+What the audit found:
+- `used_memory` is `heap::allocated`. Luau was in it. The queue code was not: it
+  uses std containers. Its data sits in files, so what it holds in memory is
+  small: the batch in flight, the attempts map, and the registry.
+- The limit is not `used_memory`. Refusing writes and eviction go by
+  `memory_for_limit()`, which was the data plus the connection buffers. Luau was
+  left out, so a script could grow past max_memory with nothing refused.
+- src has one `malloc`, the one inside `heap::allocate`. Nothing overrides
+  `operator new`. Nearly every raw `new` is a singleton that is never freed. The
+  allocations that grow and are not counted:
+  - the LRU bitmaps, about 3% of the data;
+  - the Raft log entries kept until compaction;
+  - zstd's contexts and dictionaries;
+  - WAMR;
+  - plain std containers everywhere.
+- Libraries:
+  - Luau is hooked already.
+  - zstd takes a `ZSTD_customMem` and has `ZSTD_sizeof_*`.
+  - WAMR takes `Alloc_With_Allocator`.
+  - NuRaft has no allocator hook, and its stat_mgr has no memory figures.
+  - asio, crow, curl and the SQL clients have no hook and no stats.
+  - glibc 2.34 removed the malloc hooks. `mallinfo2()` still gives the total.
+
+What changed:
+- `memory_for_limit()` adds `luau_bytes` and the new `wasm_bytes`.
+- `heap::counted_alloc`, `counted_realloc` and `counted_free` keep the size in a
+  16 byte header. They add to `allocated` and to a named counter.
+- zstd's contexts are made with `_advanced` and these allocators. The dictionaries
+  keep zstd's allocator: the create call that takes one also changes how the
+  parameters are picked. Their size is read with `ZSTD_sizeof_CDict` and `_DDict`
+  after each change.
+- WAMR uses `Alloc_With_Allocator` with the counted allocators.
+- group_store's `live_bytes` is now a type that mirrors every change into
+  `statistics::raft_log_bytes`. That counter is an inline variable, so the Raft
+  tests that build group_store alone still link.
+- New INFO MEMORY fields:
+  - `maxmemory_used`, plus `_human`;
+  - `maxmemory_closeness`: the used figure over max_memory, 0.00 when unlimited;
+  - `used_memory_malloc`, plus `_human`: `uordblks + hblkhd` from mallinfo2, or 0
+    without glibc;
+  - `used_memory_malloc_uncounted`: malloc less (`used_memory` - vmm);
+  - `used_memory_zstd`, `used_memory_wasm`, `used_memory_raft_log`.
+- docs/index.html: max_memory_bytes says what it counts and names the new fields.
+
+Test: test/luaumemlimittest.py (TestLuauMemLimit). A function keeps an 8 MB table
+in a chunk local. With max_memory 1 MB above everything else, a SET is refused at
+closeness 8.95. With the limit raised by the Luau bytes alone, the SET goes through.
+On the old limit, with shard.cpp's check taking `luau_bytes` back out, it fails:
+"a SET went through with 13160644 bytes in Luau and max_memory at 1147222".
+
+A plain barchd with 1000 keys showed malloc at 28 MB, 17 MB of it uncounted, and
+zstd at 200 KB. `collectgarbage` isn't in the sandbox, so the test can't make a
+state shrink on demand. It checks the cause by raising the limit instead.
+
+Checked:
+- The Release build is clean.
+- 27 memory, eviction, function, compression and Luau tests pass.
+- All 174 `short` tests pass.
+- The release tree has WASM and cluster off:
+  - wasm_driver.cpp was compiled with `-fsyntax-only`, BARCH_HAS_WASM, and
+    ci-build-arch's WAMR headers.
+  - group_store.cpp was not compiled here, since there are no NuRaft headers
+    locally. Its counter type was built and run on its own against statistics.h.
+  - Both need the cluster CI.

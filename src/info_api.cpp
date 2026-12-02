@@ -27,6 +27,9 @@
 #include "statistics.h"
 #include "tx_session.h"
 #include <fstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <unistd.h>
 #ifdef _WIN32
 #include <psapi.h>
@@ -103,6 +106,21 @@ static std::string perc(uint64_t numerator, uint64_t denominator) {
  */
 static std::string diff(uint64_t a, uint64_t b) {
     return tos((int64_t) a - (int64_t) b);
+}
+/**
+ * What glibc's malloc has handed out and not had back, mmapped blocks included -
+ * TODO 1021. Everything barch allocates outside its vmm arenas goes through malloc,
+ * counted or not, so this less the counted part is what nothing counts. mallinfo2
+ * walks every arena under its lock, so it is for INFO, not for a hot path. 0 where
+ * there is no glibc.
+ */
+static uint64_t malloc_in_use() {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    const struct mallinfo2 m = mallinfo2();
+    return m.uordblks + m.hblkhd;
+#else
+    return 0;
+#endif
 }
 static std::atomic<uint64_t> memory_peak{0};
 static uint64_t update_memory_peak(uint64_t used) {
@@ -260,6 +278,12 @@ int INFO(caller& call, const arg_t& argv) {
         if (maxmemory == std::numeric_limits<uint64_t>::max()) {
             maxmemory = 0; // redis reports an unbounded limit as 0
         }
+        // what eviction and refusing writes compare with maxmemory - TODO 1021
+        const uint64_t for_limit = statistics::memory_for_limit();
+        const std::string closeness = maxmemory == 0 ? fixed2(0.0) : ratio(for_limit, maxmemory);
+        const uint64_t in_malloc = malloc_in_use();
+        // the heap's counted bytes that came from malloc: all of it but the arenas
+        const uint64_t counted_malloc = used > vmm ? used - vmm : 0;
         std::string policy = barch::get_eviction_policy();
         if (policy == "none") {
             policy = "noeviction";
@@ -325,6 +349,17 @@ int INFO(caller& call, const arg_t& argv) {
         "maxmemory:"+tos(maxmemory)+"\n"
         "maxmemory_human:"+human(maxmemory)+"\n"
         "maxmemory_policy:"+policy+"\n"
+        // how close the limit is: 1.00 is where writes are refused - TODO 1021
+        "maxmemory_used:"+tos(for_limit)+"\n"
+        "maxmemory_used_human:"+human(for_limit)+"\n"
+        "maxmemory_closeness:"+closeness+"\n"
+        // what malloc holds, and the part of it no barch counter sees - TODO 1021
+        "used_memory_malloc:"+tos(in_malloc)+"\n"
+        "used_memory_malloc_human:"+human(in_malloc)+"\n"
+        "used_memory_malloc_uncounted:"+diff(in_malloc, counted_malloc)+"\n"
+        "used_memory_zstd:"+tos(statistics::zstd_bytes)+"\n"
+        "used_memory_wasm:"+tos(statistics::wasm_bytes)+"\n"
+        "used_memory_raft_log:"+tos(statistics::raft_log_bytes)+"\n"
         "mem_fragmentation_ratio:"+ratio(rss, used)+"\n"
         "mem_fragmentation_bytes:"+diff(rss, used)+"\n"
         "mem_not_counted_for_evict:0\n"

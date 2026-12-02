@@ -97,6 +97,20 @@ namespace heap {
     void *luau_allocate_unzeroed(size_t size);
 
     /**
+     * malloc for a library that frees by pointer alone - TODO 1021.
+     *
+     * zstd and WAMR take an allocator hook, but their free has no size. These keep
+     * the size in a 16 byte header in front of the block, so a free can take back
+     * what it added. The bytes go into `allocated`, so `used_memory` sees them, and
+     * into `count`, so INFO can say whose they are.
+     */
+    void *counted_alloc(std::atomic<uint64_t>& count, size_t size);
+    /** as realloc(), with `count` and `allocated` moved by the change */
+    void *counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size);
+    /** frees what counted_alloc() or counted_realloc() gave */
+    void counted_free(std::atomic<uint64_t>& count, void *ptr);
+
+    /**
      * What a memory bound has to protect - TODO 348.
      *
      * `allocated` minus `named_vmm_allocated`: everything the process holds

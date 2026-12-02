@@ -121,6 +121,46 @@ void *heap::luau_reallocate(void *ptr, size_t osize, size_t nsize) {
     return r;
 }
 
+static constexpr size_t counted_header = 16;   // keeps malloc's 16 byte alignment
+
+void *heap::counted_alloc(std::atomic<uint64_t>& count, size_t size) {
+    auto *r = static_cast<uint8_t *>(malloc(size + counted_header));
+    if (!r)
+        return nullptr;
+    memcpy(r, &size, sizeof size);
+    count += size;
+    allocated += size;
+    return r + counted_header;
+}
+
+void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size) {
+    if (!ptr)
+        return counted_alloc(count, size);
+    auto *b = static_cast<uint8_t *>(ptr) - counted_header;
+    size_t was = 0;
+    memcpy(&was, b, sizeof was);
+    auto *r = static_cast<uint8_t *>(realloc(b, size + counted_header));
+    if (!r)
+        return nullptr;                     // the old block is still there, still counted
+    memcpy(r, &size, sizeof size);
+    count += size;
+    count -= was;
+    allocated += size;
+    allocated -= was;
+    return r + counted_header;
+}
+
+void heap::counted_free(std::atomic<uint64_t>& count, void *ptr) {
+    if (!ptr)
+        return;
+    auto *b = static_cast<uint8_t *>(ptr) - counted_header;
+    size_t was = 0;
+    memcpy(&was, b, sizeof was);
+    count -= was;
+    allocated -= was;
+    ::free(b);
+}
+
 bool heap::valid_ptr(void *ptr, size_t size) {
     if (!ptr) return false;
     if (!size) return true;

@@ -13,6 +13,8 @@
 #include <map>
 #include <memory>
 #include <fstream>
+// the _advanced create calls take an allocator - TODO 1021. zstd is linked static
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <zdict.h>
 
@@ -21,18 +23,49 @@
 #include "ioutil.h"
 #include "statistics.h"
 
+/*
+ * The contexts allocate through these, so their workspaces show in used_memory -
+ * TODO 1021. A compression context grows its workspace on first use, which a size
+ * taken at create time would miss.
+ */
+static void* zstd_alloc(void*, size_t size) {
+    return heap::counted_alloc(statistics::zstd_bytes, size);
+}
+static void zstd_free(void*, void* ptr) {
+    heap::counted_free(statistics::zstd_bytes, ptr);
+}
+static constexpr ZSTD_customMem zstd_counted{zstd_alloc, zstd_free, nullptr};
+
 dictionary_compressor::dictionary_compressor(size_t min_samples_size)
     :   min_samples_size(min_samples_size)
 {
-    dctx = ZSTD_createDCtx();
-    cctx = ZSTD_createCCtx();
+    dctx = ZSTD_createDCtx_advanced(zstd_counted);
+    cctx = ZSTD_createCCtx_advanced(zstd_counted);
 }
 
 dictionary_compressor::~dictionary_compressor() {
     if (cdict) ZSTD_freeCDict(cdict);
     if (ddict) ZSTD_freeDDict(ddict);
+    cdict = nullptr;
+    ddict = nullptr;
+    count_dicts();
     if (cctx) ZSTD_freeCCtx(cctx);
     if (dctx) ZSTD_freeDCtx(dctx);
+}
+
+/*
+ * The dictionaries are made with zstd's own allocator: the create call that takes
+ * one also takes parameters, and the plain call picks them in a way it doesn't
+ * export. They don't grow once made, so their size is read after each change
+ * instead - TODO 1021.
+ */
+void dictionary_compressor::count_dicts() {
+    const size_t now = (cdict ? ZSTD_sizeof_CDict(cdict) : 0) + (ddict ? ZSTD_sizeof_DDict(ddict) : 0);
+    statistics::zstd_bytes += now;
+    statistics::zstd_bytes -= dict_bytes;
+    heap::allocated += now;
+    heap::allocated -= dict_bytes;
+    dict_bytes = now;
 }
 const dictionary_compressor::buffer_type& dictionary_compressor::compress(const buffer_type& data) {
 
@@ -183,6 +216,7 @@ void dictionary_compressor::create_from_dictionary(const buffer_type& other_dict
     // Create Contexts
     cdict = ZSTD_createCDict(other_dictionary_data.data(), other_dictionary_data.size(), 3); // Compression level 3
     ddict = ZSTD_createDDict(other_dictionary_data.data(), other_dictionary_data.size());
+    count_dicts();
 
     if (cdict && ddict) {
         dictionary_data = other_dictionary_data;
@@ -203,6 +237,7 @@ void dictionary_compressor::clear() {
     if (ddict) ZSTD_freeDDict(ddict);
     cdict = nullptr;
     ddict = nullptr;
+    count_dicts();
     sample_sizes.clear();
     training_samples.clear();
 }

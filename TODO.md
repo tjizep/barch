@@ -4232,3 +4232,5 @@
 1025. [Done] io_uring is the default RESP stack [04-12-2026] Nr 973 65fd740
 
 1026. [Done] Optimize 1:10 W:R GET hot path from perf profile [04-12-2026] Nr 974 65fd740
+
+1027. [Done] TestTxList's listed_now let a handshake timeout through [04-12-2026] Nr 975 c21114b

@@ -99,15 +99,19 @@ def listed_now():
     up until it's done: on Windows which thread a connection gets is close to chance.
     So a try that isn't answered soon is given up and the next goes to another"""
     for _ in range(40):
-        c = redis.Redis(host="127.0.0.1", port=PORT, socket_timeout=0.5, decode_responses=True,
-                        single_connection_client=True)
-        c.response_callbacks.pop("INFO", None)
+        # single_connection_client connects and says HELLO in the constructor, so a
+        # blocked thread times out there. It has to be in the try - TODO 1027
+        c = None
         try:
+            c = redis.Redis(host="127.0.0.1", port=PORT, socket_timeout=0.5, decode_responses=True,
+                            single_connection_client=True)
+            c.response_callbacks.pop("INFO", None)
             return listed(c)
         except redis.exceptions.TimeoutError:
             pass
         finally:
-            c.close()
+            if c is not None:
+                c.close()
     raise AssertionError("no connection got INFO transactions answered")
 
 

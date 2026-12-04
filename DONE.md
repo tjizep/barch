@@ -48807,3 +48807,31 @@ stage-1 leaf prefetch (`s373_no`: 8.04M ops/s, p50 0.567 ms, p99 1.047 ms,
 p99.9 1.703 ms vs 1.263 ms / 2.287 ms without stage-1; `s373_yes`: 7.89M ops/s,
 p99 1.039 ms, p99.9 1.583 ms vs 1.151 ms / 2.223 ms without stage-1).
 
+
+## 975. TestTxList's listed_now let a handshake timeout through [04-12-2026]
+
+TestTxList failed on Windows CI run 47348834550 (c21114b), in "a commit holding the
+space, and one waiting on it". It was the only failure of 352.
+
+What was found: e's COMMITTX blocks its I/O thread while it waits on d's shard, as
+DONE 645 says. `listed_now()` was written for that. Each try uses a fresh connection
+with a 0.5 s timeout, and a timeout moves on to the next try. But it built the client
+with `single_connection_client=True` before its `try`. redis-py 8 connects and sends
+HELLO in that constructor (client.py, `get_connection()` in `__init__`). So when the
+fresh connection landed on the blocked thread, the timeout came from the constructor
+and escaped. The test died at line 194, and its `finally: p.kill()` killed barchd.
+That kill is why both COMMITTX threads got `[WinError 10054]`. It looked like a server
+reset, but the server log shows no crash.
+
+It was not caused by the changes in c21114b. Everything io_uring is behind
+BARCH_URING, which Windows doesn't build. On Windows a connection's thread is close
+to chance, so this fails only now and then. The other red Windows runs were other
+tests (TestLuauMemLimit on e173186, TestRespProtoErrClose on 631c182).
+
+Fix: the client is made inside the `try`, and closed only if it was made.
+
+Test: listed_now was lifted out of the test and pointed at a listener that accepts and
+never answers. The old code escaped with "TimeoutError Timeout reading from socket".
+The new one retried every try and ended with its own AssertionError. TestTxList passed
+3 runs on io_uring and 3 on asio (BARCH_IO_URING=0). Linux can't force the Windows
+thread pick, so the CI run is the real check.

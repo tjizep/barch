@@ -4222,3 +4222,5 @@
 1020. [Done] NuRaft shutdown takes its lock around srv_to_join_ [02-12-2026] Nr 968 1d0bebf
 
 1021. [Done] The memory limit counts the function states; INFO shows closeness [02-12-2026] Nr 969 1d0bebf
+
+1022. [Done] TestLuauMemLimit skips the malloc check on Windows [03-12-2026] Nr 970 e173186

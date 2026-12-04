@@ -1,3 +1,4 @@
+import sys
 import scale
 import redis
 import barch
@@ -17,7 +18,8 @@ scale.workdir()
 #   2. a function keeps a big table between calls, the limit goes on just above the
 #      data, and a SET is refused for memory
 #   3. with the limit raised by the Luau bytes alone, the same SET goes through
-#   4. the zstd, wasm, raft log and malloc figures are there
+#   4. the zstd, wasm, raft log and malloc figures are there. malloc is above 0
+#      except on Windows, where it is always 0.
 
 PORT = scale.port(default=14310)
 HEADROOM = 1 << 20                  # max_memory = data + connection buffers + this
@@ -39,7 +41,10 @@ try:
                   "used_memory_malloc_uncounted", "used_memory_zstd", "used_memory_wasm",
                   "used_memory_raft_log"):
         assert field in m, f"INFO MEMORY has no {field}"
-    assert m["used_memory_malloc"] > 0, m["used_memory_malloc"]
+    # the malloc figure comes from glibc's mallinfo2. Windows has no glibc, so it is 0
+    # there - TODO 1022.
+    if sys.platform != "win32":
+        assert m["used_memory_malloc"] > 0, m["used_memory_malloc"]
 
     # --- 2. a table the state keeps ------------------------------------------------
     # the chunk's local outlives a call: the session keeps the compiled function

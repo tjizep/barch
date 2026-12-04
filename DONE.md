@@ -48571,3 +48571,29 @@ Checked:
   - group_store.cpp was not compiled here, since there are no NuRaft headers
     locally. Its counter type was built and run on its own against statistics.h.
   - Both need the cluster CI.
+
+## 970. TestLuauMemLimit skips the malloc check on Windows [03-12-2026]
+
+TODO 1022. Asked: fix the Windows CI failure by changing the test, not the code.
+
+Windows CI run 46919988842 failed one test of 351: TestLuauMemLimit, at
+`assert m["used_memory_malloc"] > 0` with the value 0. The other 264 that ran passed.
+
+`malloc_in_use()` in src/info_api.cpp reads glibc's `mallinfo2`, and only with glibc
+2.33 or later. Everywhere else it returns 0, and its comment says so. MinGW builds
+against the Windows C runtime, so the figure is always 0 there. The test came in with
+TODO 1021 and asked for > 0 on every platform. Only Linux CI ran it before the
+release push, so the gap showed up there first.
+
+Changed test/luaumemlimittest.py only:
+- The field checks still run everywhere.
+- `used_memory_malloc > 0` runs only when `sys.platform != "win32"`.
+- The header comment says malloc is 0 on Windows.
+
+The code is unchanged. A Windows figure would need a heap walk (`HeapWalk` or
+`_heapwalk`). Nobody asked for one.
+
+Checked:
+- TestLuauMemLimit passes in cmake-build-release, after TestBarchInstallPy refreshed
+  the venv module. The > 0 check still runs there.
+- Not run on Windows yet. The next Windows CI run settles that.

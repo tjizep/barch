@@ -43,8 +43,22 @@
 #include "key_hash.h"
 #include "key_type.h"
 #include "drop_core.h"
+#include "uring_io.h"
 namespace barch {
     extern std::atomic<uint64_t> client_id;
+    /** the timer that goes with a socket type - TODO 1024 */
+    template<typename TSock>
+    struct session_io {
+        using timer_type = asio::steady_timer;
+        static constexpr bool uring = false;
+    };
+#ifdef BARCH_URING
+    template<>
+    struct session_io<uring::socket> {
+        using timer_type = uring::timer;
+        static constexpr bool uring = true;
+    };
+#endif
     template<typename TSock>
     class resp_session :
         public abstract_session,
@@ -119,6 +133,34 @@ namespace barch {
         void start()
         {
             do_read();
+        }
+        /*
+         * Run `f` on the socket's thread, later. The io_uring socket has its own
+         * context in place of an asio executor - TODO 1024.
+         */
+        template<typename F>
+        void post_home(F&& f) {
+            if constexpr (session_io<TSock>::uring)
+                socket_.get_executor().post(std::forward<F>(f));
+            else
+                asio::post(socket_.get_executor(), std::forward<F>(f));
+        }
+        /** all of `n` bytes on the socket, or an error, as asio::async_write */
+        template<typename H>
+        void write_all(const void* data, size_t n, H&& h) {
+            if constexpr (session_io<TSock>::uring)
+                socket_.async_write(data, n, std::forward<H>(h));
+            else
+                asio::async_write(socket_, asio::buffer(data, n), std::forward<H>(h));
+        }
+        [[nodiscard]] bool on_home_thread() {
+            if constexpr (session_io<TSock>::uring) {
+                return socket_.get_executor().running_in_this_thread();
+            } else {
+                const auto ex = socket_.get_executor();
+                const auto* io = ex.template target<asio::io_context::executor_type>();
+                return io && io->running_in_this_thread();
+            }
         }
         // socket independent function to get info for session
         std::string get_info_l(const std::string& laddress, const std::string& raddress ) const {
@@ -203,7 +245,7 @@ namespace barch {
                 // while the shard write lock is still held. execute can run
                 // the waiter on this thread, and reply_after_wait takes the
                 // same lock.
-                asio::post(this->socket_.get_executor(),
+                post_home(
                            [this,self,woken_by,woken_space,woken_shard,gen]() {
                     note_mode();
                     /*
@@ -896,7 +938,7 @@ namespace barch {
             if (buffered) {
                 // posted rather than called, so a long run of pauses and resumes
                 // never builds up a stack
-                asio::post(socket_.get_executor(), [on_read]() mutable { on_read({}, 0, false); });
+                post_home([on_read]() mutable { on_read({}, 0, false); });
                 return;
             }
             // one read at a time. A park's read already out is taken over, and what
@@ -975,11 +1017,9 @@ namespace barch {
             if (!f || !std::filesystem::exists(f, ec))
                 return;
             {
-                const auto ex = socket_.get_executor();
-                const auto* io = ex.template target<asio::io_context::executor_type>();
                 // written beside it and renamed, so it's never read half made
                 const std::string held = std::string(f) + ".held";
-                { std::ofstream out(held + ".new"); out << (io && io->running_in_this_thread() ? "home" : "away"); }
+                { std::ofstream out(held + ".new"); out << (on_home_thread() ? "home" : "away"); }
                 barch::replace_file((held + ".new").c_str(), held.c_str());
             }
             while (std::filesystem::exists(f, ec))
@@ -1047,13 +1087,11 @@ namespace barch {
          */
         size_t run_get_batch() {
             enum { most = 32 };
-            // every request comes through here, and most are no GET. Ask for two
-            // first: clearing all of `raw` for each SET was 4% of a fill - TODO 896
-            std::string_view first[2];
-            if (parser.peek_get_run(first, 2) < 2)
+            if (!parser.has_get_start())
                 return 0;
             std::string_view raw[most];
-            const size_t n = parser.peek_get_run(raw, most);
+            size_t ends[most];
+            const size_t n = parser.peek_get_run(raw, ends, most);
             if (n < 2 || barch::traffic::capturing() || caller.is_buffering()
                 || caller.is_collecting_exec() || caller.has_blocks() || !caller.plain_space())
                 return 0;
@@ -1093,25 +1131,33 @@ namespace barch {
                 kh[m] = barch::key_hash(keys[m].chars(), keys[m].size);
                 owner[m] = store.shard_ref_for(keys[m], kh[m]);
                 if (!owner[m]) break;
-                // a hint: a shard that can't be read at once is left cold
+                // stage 0: prefetch hash slots
                 auto* t = owner[m];
                 if (!t->sources() && t->get_latch().try_lock_shared()) {
                     t->prefetch_search(keys[m], 0);
                     t->get_latch().unlock_shared();
                 }
             }
+            // stage 1: prefetch leaf pages once hash slots are in flight - TODO 1026
+            for (size_t i = 0; i < m; ++i) {
+                auto* t = owner[i];
+                if (!t->sources() && t->get_latch().try_lock_shared()) {
+                    t->prefetch_search(keys[i], 1);
+                    t->get_latch().unlock_shared();
+                }
+            }
             size_t done = 0;
+            auto emit_leaf = [](void* ctx, const art::leaf* cl, const art::node_ptr& r) {
+                auto* st = static_cast<vector_stream*>(ctx);
+                auto vt = cl->get_value();
+                if (cl->is_compressed()) {
+                    vt = dictionary::decompress(art::space_of(r), vt);
+                }
+                redis::rwrite_bulk(*st, vt.chars(), vt.size);
+            };
             try {
                 for (; done < m; ++done) {
-                    const bool found = store.search(keys[done], kh[done], owner[done],
-                                                    [&](const art::node_ptr& r) {
-                        auto cl = r.const_leaf();
-                        auto vt = cl->get_value();
-                        if (cl->is_compressed()) {
-                            vt = dictionary::decompress(art::space_of(r), vt);
-                        }
-                        redis::rwrite_bulk(stream, vt.chars(), vt.size);
-                    });
+                    const bool found = store.search_leaf(keys[done], kh[done], owner[done], emit_leaf, &stream);
                     if (found) continue;
                     // GET's own miss: nil unless a container holds the key - TODO 851
                     if (barch::kind_of_container(store, art::value_type{raw[done].data(), raw[done].size()},
@@ -1122,11 +1168,11 @@ namespace barch {
             } catch (std::exception&) {
                 // nothing was written for it: it runs the usual way and says why
             }
-            for (size_t i = 0; i < done; ++i) {
-                parser.read_new_request();
-                ++calls_recv;
-                ++statistics::local_calls;
-                note_command_call(*get_cmd);
+            if (done > 0) {
+                parser.consume_get_run(ends[done - 1], done);
+                calls_recv.fetch_add(done, std::memory_order_relaxed);
+                statistics::local_calls += done;
+                note_command_calls(*get_cmd, done);
             }
             return done;
         }
@@ -1358,7 +1404,7 @@ namespace barch {
             if (stream_core::posts_next(stream_busy)) {
                 stream_busy = true;
                 auto self(this->shared_from_this());
-                asio::post(socket_.get_executor(), [this, self]() { stream_next(); });
+                post_home([this, self]() { stream_next(); });
             }
             return true;
         }
@@ -1423,7 +1469,7 @@ namespace barch {
                      * The collector only drops its own reference, so a worker call or
                      * a read still out keeps the session alive until it's done.
                      */
-                    asio::post(socket_.get_executor(), [this, self]() {
+                    post_home([this, self]() {
                         std::error_code ignored;
                         socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
 #ifdef _WIN32
@@ -1576,7 +1622,7 @@ namespace barch {
             write_busy = true;
             publish_send_queue();
             auto self(this->shared_from_this()); // see the note in do_read
-            asio::async_write(socket_, asio::buffer(sending.buf),
+            write_all(sending.buf.data(), sending.buf.size(),
                 [this, self](std::error_code ec, std::size_t length){
                     note_mode();
                     sending.clear();
@@ -1626,7 +1672,7 @@ namespace barch {
                 // there's nothing to write), and continue_reading looks at the send
                 // queue, which belongs to the socket's thread - TODO 490
                 auto self(this->shared_from_this());
-                asio::post(socket_.get_executor(), [this, self]() {
+                post_home([this, self]() {
                     note_mode();
                     chain = phase_reading{park_read_out() ? read_flight::park : read_flight::none};
                     continue_reading();
@@ -1704,7 +1750,7 @@ namespace barch {
                          * add_caller_blocks, and a wake from then on answered on the
                          * socket's thread: two threads on one caller and one socket.
                          */
-                        asio::post(socket_.get_executor(), [this, self, batch, at]() {
+                        post_home([this, self, batch, at]() {
                             suspend_for_blocks(batch, at);
                         });
                     } else {
@@ -1756,7 +1802,7 @@ namespace barch {
                 return;
             }
             auto self(this->shared_from_this()); // see TODO 196
-            asio::async_write(socket_, asio::buffer(ctx->stream.buf),
+            write_all(ctx->stream.buf.data(), ctx->stream.buf.size(),
                 [this, self, ctx, then](std::error_code ec, std::size_t length){
                     if (!ec){
                         net_stat stat;
@@ -1782,7 +1828,7 @@ namespace barch {
             if (ctx->stream.empty()) return;
 
             auto self(this->shared_from_this()); // see TODO 196
-            asio::async_write(socket_, asio::buffer(ctx->stream.buf),
+            write_all(ctx->stream.buf.data(), ctx->stream.buf.size(),
                 [this, self, ctx](std::error_code ec, std::size_t length){
                     if (!ec){
                         net_stat stat;
@@ -1875,7 +1921,7 @@ namespace barch {
 
         // millisecond waiter. time_t_timer only ticks once a second, so a
         // 200ms FOREIGN timeout never beat a 500ms fetch.
-        asio::steady_timer timer;
+        typename session_io<TSock>::timer_type timer;
         int64_t waiter_deadline{0};
         // when this park's time runs out, kept through a park again - TODO 879
         int64_t park_deadline{0};

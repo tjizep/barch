@@ -30,7 +30,7 @@
 #include "thread_pool.h"
 #include "asio_resp_session.h"
 #include "rpc/barch_session.h"
-//#include "uring_resp_session.h"
+#include "uring_io.h"
 #include "rpc/constants.h"
 #include "cron.h"
 #include "queue_service.h"
@@ -191,6 +191,10 @@ namespace barch {
         thread_pool asio_resp_pool{(double)resp_pool_factor/100.0f};
         thread_pool work_pool{asynch_proccess_workers};
         thread_pool raft_pool{(int) raft_wait_workers};
+#ifdef BARCH_URING
+        // runs uring_resp_ios when BARCH_IO_URING=1 - TODO 1024
+        thread_pool uring_pool{(double)resp_pool_factor/100.0f};
+#endif
 
         /*
          * Declared before io and workers, so it is destroyed after both.
@@ -205,7 +209,12 @@ namespace barch {
          * sockets live in. See TODO 196.
          */
         std::vector<std::shared_ptr<asio_work_unit>> asio_resp_ios{};
-        //std::vector<std::shared_ptr<uring_work_unit>> uring_resp_ios{};
+#ifdef BARCH_URING
+        // TCP and UDS sessions with BARCH_IO_URING=1, on io_uring in place of asio.
+        // Here for the same reason as asio_resp_ios - TODO 1024
+        std::vector<std::unique_ptr<uring::context>> uring_resp_ios{};
+        std::atomic<size_t> uring_distributor{};
+#endif
 
         asio::io_context io{};
         asio::io_context workers{};
@@ -227,11 +236,15 @@ namespace barch {
         std::atomic<size_t> asio_resp_distributor{};
         std::mutex session_latch;
         bool use_ssl = false;
-        const bool use_uring = false;
+        bool use_uring = false;
         typedef asio::local::stream_protocol uds;
         std::vector<std::shared_ptr<resp_session<tcp::socket>>> tcp_sessions;
         std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_sessions;
         std::vector<std::shared_ptr<resp_session<ssl_stream>>> ssl_sessions;
+#ifdef BARCH_URING
+        std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_sessions;
+        heap::unordered_set<size_t> open_pos_uring;
+#endif
         moodycamel::LightweightSemaphore collector_control{};
         moodycamel::LightweightSemaphore collector_exit{};
         heap::unordered_set<size_t> open_pos_tcp;
@@ -264,6 +277,15 @@ namespace barch {
         void register_session(const std::shared_ptr<resp_session<ssl_stream>>& session) {
             register_(session, open_pos_ssl, ssl_sessions);
         }
+#ifdef BARCH_URING
+        void register_session(const std::shared_ptr<resp_session<uring::socket>>& session) {
+            register_(session, open_pos_uring, uring_sessions);
+        }
+        uring::context& get_uring_unit() {
+            size_t r = uring_distributor.fetch_add(1, std::memory_order_relaxed);
+            return *uring_resp_ios[r % uring_resp_ios.size()];
+        }
+#endif
         /*
          * asio_resp_ios is filled in the constructor before any thread that could
          * call this exists, and is not touched again until stop(), so reading it
@@ -349,6 +371,14 @@ namespace barch {
             append_lines(out, tcp_copy);
             append_lines(out, uds_copy);
             append_lines(out, ssl_copy);
+#ifdef BARCH_URING
+            std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_copy;
+            {
+                std::lock_guard lock(session_latch);
+                uring_copy = uring_sessions;
+            }
+            append_lines(out, uring_copy);
+#endif
         }
 
         void start_session_collector() {
@@ -359,6 +389,9 @@ namespace barch {
                     collect_sessions<tcp::socket>(open_pos_tcp,tcp_sessions);
                     collect_sessions<uds::socket>(open_pos_uds,uds_sessions);
                     collect_sessions<ssl_stream>(open_pos_ssl,ssl_sessions);
+#ifdef BARCH_URING
+                    collect_sessions<uring::socket>(open_pos_uring,uring_sessions);
+#endif
                     ++statistics::collector_sweeps;
                 }
                 log({"ending session collector thread"});
@@ -382,6 +415,10 @@ namespace barch {
                 }
 
             }
+#ifdef BARCH_URING
+            for (auto& c : uring_resp_ios)
+                c->stop();
+#endif
             /*
              * The sockets' threads are stopped, so a worker waiting for one of them
              * to send a streamed reply - a KEYS, say - would wait out
@@ -404,6 +441,15 @@ namespace barch {
                     if (s) s->abandon_stream();
                 for (auto& s : ssl_copy)
                     if (s) s->abandon_stream();
+#ifdef BARCH_URING
+                std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_copy;
+                {
+                    std::lock_guard lock(session_latch);
+                    uring_copy = uring_sessions;
+                }
+                for (auto& s : uring_copy)
+                    if (s) s->abandon_stream();
+#endif
             }
             try {
                 io.stop();
@@ -425,6 +471,9 @@ namespace barch {
             pool.stop();
 
             asio_resp_pool.stop();
+#ifdef BARCH_URING
+            uring_pool.stop();
+#endif
             collector_control.signal(1);
             collector_exit.wait();
             if (session_collector.joinable())
@@ -450,6 +499,10 @@ namespace barch {
                 open_pos_tcp.clear();
                 open_pos_uds.clear();
                 open_pos_ssl.clear();
+#ifdef BARCH_URING
+                uring_sessions.clear();
+                open_pos_uring.clear();
+#endif
             }
 
             //port = 0;
@@ -636,6 +689,24 @@ namespace barch {
                     }
                     auto session = std::make_shared<resp_session<typename Proto::socket>>(std::move(endpoint),workers, raft_workers, cs[0]);
 #else
+#ifdef BARCH_URING
+                    if constexpr (std::is_same_v<Proto, tcp> || std::is_same_v<Proto, uds>) {
+                        if (use_uring) {
+                            // off asio and onto a ring - TODO 1024
+                            constexpr int family = std::is_same_v<Proto, tcp> ? AF_INET : AF_UNIX;
+                            const int fd = endpoint.release();
+                            if constexpr (std::is_same_v<Proto, tcp>) {
+                                int flag = 1;
+                                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*) &flag, sizeof(flag));
+                            }
+                            auto session = std::make_shared<resp_session<uring::socket>>(
+                                uring::socket(get_uring_unit(), fd, family), workers, raft_workers, cs[0]);
+                            register_session(session);
+                            session->start();
+                            return;
+                        }
+                    }
+#endif
                     auto unit = this->get_asio_unit();
                     typename Proto::socket socket (unit->io);
                     handle_assign(socket, endpoint);
@@ -710,6 +781,38 @@ namespace barch {
         }
 #endif
 
+#ifdef BARCH_URING
+        /*
+         * TCP and UDS sessions run on io_uring rings, one per thread, in place of
+         * asio - TODO 1024. It is the default - TODO 1025. BARCH_IO_URING=0 keeps
+         * asio. TLS stays on asio. A kernel or sandbox without io_uring keeps asio,
+         * and says so.
+         */
+        void start_uring() {
+            const char* v = std::getenv("BARCH_IO_URING");
+            if ((v && std::string(v) == "0") || use_ssl)
+                return;
+            if constexpr (!(std::is_same_v<Proto, tcp> || std::is_same_v<Proto, uds>))
+                return;
+            std::string why;
+            if (!uring::available(why)) {
+                barch::err({"io_uring can't be used, so the sessions stay on asio:", why});
+                return;
+            }
+            uring_resp_ios.resize(uring_pool.size());
+            for (auto& c : uring_resp_ios)
+                c = std::make_unique<uring::context>();
+            uring_pool.start([this](size_t tid) -> void {
+                try {
+                    uring_resp_ios[tid]->run();
+                } catch (std::exception& e) {
+                    barch::err({"io_uring context failed", e.what()});
+                }
+            });
+            use_uring = true;
+            barch::log({"io_uring resp pool size", uring_pool.size()});
+        }
+#endif
         server_context(Proto::endpoint ep, bool ssl)
 #ifdef _WIN32
         :   accept(open_acceptor(io, ep))
@@ -753,6 +856,9 @@ namespace barch {
              * its own. See TODO 197.
              */
             num_started = 0;
+#ifdef BARCH_URING
+            start_uring();
+#endif
             barch::log({"resp pool size",asio_resp_pool.size()});
             asio_resp_ios.resize(asio_resp_pool.size());
             for (auto &unit : asio_resp_ios) {

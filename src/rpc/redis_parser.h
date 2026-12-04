@@ -53,10 +53,23 @@ namespace redis {
          * terminated, and last only until the next add_data. TODO 851
          */
         size_t peek_get_run(std::string_view* keys, size_t most) const;
+        size_t peek_get_run(std::string_view* keys, size_t* ends, size_t most) const;
+        void consume_get_run(size_t end_pos, size_t count) {
+            buffer_start = end_pos;
+            parameters_processed += 5 * count;
+            messages_processed += count;
+        }
+        [[nodiscard]] bool has_get_start() const {
+            return state == 0 && buffer_size - buffer_start >= 4
+                   && full_buffer[buffer_start] == '*'
+                   && full_buffer[buffer_start + 1] == '2'
+                   && full_buffer[buffer_start + 2] == '\r'
+                   && full_buffer[buffer_start + 3] == '\n';
+        }
         size_t peek_set_run(std::string_view* keys, size_t most) const;
     private:
         template<char n0, char n1, char n2, int argc>
-        size_t peek_run(std::string_view* keys, size_t most) const;
+        size_t peek_run(std::string_view* keys, size_t* ends, size_t most) const;
     public:
         size_t get_max_buffer_size() const;
     private:
@@ -69,6 +82,8 @@ namespace redis {
         int item_nr = 0;
         int32_t bstr_size = 0;
         size_t buffer_start = 0l;
+        // where the request part way in starts, so add_data can drop what's before it
+        size_t request_at = 0l;
         size_t buffer_size = 0l;
         size_t max_buffer_size = 0l;
         size_t parameters_processed = 0l;

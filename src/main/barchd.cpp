@@ -73,6 +73,8 @@ void usage(const char* argv0) {
                                  << (barch::get_server_binding().empty()
                                      ? std::string("0.0.0.0")
                                      : barch::get_server_binding()) << ")\n"
+        "                        A path with a / in it is a Unix socket. It takes no\n"
+        "                        port: leave --port out or make it 0\n"
         "      --dir PATH        work here; barch writes its shards to the working\n"
         "                        directory, so this is where the data lives\n"
         "  -c, --config K=V      set a configuration value, repeatable. The same names\n"
@@ -272,13 +274,29 @@ int main(int argc, char** argv) {
      * thread of its own - which is why these two were kept local. They are recorded
      * and not acted on now; TODO 241 has the rest of it.
      */
+    /*
+     * A binding with a '/' in it is a Unix socket path, and the binding setting turns
+     * the port to 0 for it. Port 0 is how START and the docs ask for a socket, so it
+     * is taken here too, but only with a path - TODO 1023. A real port with a path
+     * is refused rather than dropped.
+     */
+    const bool socket_path =
+        (bind.empty() ? barch::get_server_binding() : bind).find('/') != std::string::npos;
     if (!port.empty()) {
         auto n = strtoul(port.c_str(), nullptr, 10);
-        if (n == 0 || n > 65535) {
+        if (port.find_first_not_of("0123456789") != std::string::npos || n > 65535) {
             std::cerr << argv[0] << ": bad port '" << port << "'\n";
             return 2;
         }
-        if (barch::set_configuration_value("server_port", port, false) != 0) {
+        if (n == 0 && !socket_path) {
+            std::cerr << argv[0] << ": port 0 is for a Unix socket; give --bind a path\n";
+            return 2;
+        }
+        if (n != 0 && socket_path) {
+            std::cerr << argv[0] << ": a socket path takes no port; leave --port out or make it 0\n";
+            return 2;
+        }
+        if (n != 0 && barch::set_configuration_value("server_port", port, false) != 0) {
             std::cerr << argv[0] << ": cannot listen on port '" << port << "'\n";
             return 2;
         }

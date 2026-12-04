@@ -1087,18 +1087,9 @@ namespace arena {
         [[nodiscard]] bool is_from(const uint8_t* add) const {
             return add > page_data && add < (page_data+page_data_size);
         }
-        [[nodiscard]] uint8_t *get_page_data(logical_address r, bool modify) const {
+        [[nodiscard]] [[gnu::noinline]] uint8_t *get_page_data_slow(logical_address r, bool modify) const {
             size_t page_pos = r.page() * physical_page_size;
             size_t offset = r.offset();
-            // these two validate an address that can have come out of a file, so they
-            // are reporting bad input rather than a broken invariant, and they throw
-            // instead of aborting. shard::load already wraps _load in a try/catch that
-            // logs "could not load", which is where a bad file is meant to end up;
-            // abort() walked straight past it. Inside the valkey module it was worse
-            // than a crash - several loader threads abort at once, valkey's
-            // sigsegvHandler takes a global lock and then joins the main thread, which
-            // is itself waiting for that lock, and the process hangs at zero cpu
-            // instead of dying. See TODO 42
             if (cow == nullptr && cow_size > 0) {
                 throw_exception<std::runtime_error>("invalid CoW page data");
             }
@@ -1108,8 +1099,15 @@ namespace arena {
             if (cow != nullptr) {
                 return get_cow_page(r.page(), r.offset(), modify);
             }
-
             return page_data + page_pos + offset;
+        }
+        [[nodiscard]] inline uint8_t *get_page_data(logical_address r, bool modify) const {
+            static_assert(physical_page_size == page_size, "physical_page_size must equal page_size");
+            const size_t pos = r.address();
+            if (cow == nullptr && cow_size == 0 && pos <= page_data_size) [[likely]] {
+                return page_data + pos;
+            }
+            return get_page_data_slow(r, modify);
         }
         void begin() {
             drop_cow();

@@ -100,6 +100,9 @@ typedef heap::string_map<barch_info> function_map;
  * atomic_ref rather than std::atomic members: barch_info has a defaulted move
  * assignment the table relies on, and an atomic member would delete it.
  */
+inline void note_command_calls(barch_info& i, uint64_t count) {
+    std::atomic_ref<uint64_t>(i.calls).fetch_add(count, std::memory_order_relaxed);
+}
 inline void note_command_call(barch_info& i, uint64_t nanos = 0) {
     std::atomic_ref<uint64_t>(i.calls).fetch_add(1, std::memory_order_relaxed);
     if (nanos)

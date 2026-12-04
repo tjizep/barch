@@ -212,6 +212,9 @@ namespace barch {
         bool search(art::value_type key, uint64_t kh, shard_ptr t, const node_cb& cb) const;
         /** search() on a borrowed shard, from shard_ref_for - TODO 854 */
         bool search(art::value_type key, uint64_t kh, shard_ref t, const node_cb& cb) const;
+        /** search() without std::function or duplicate const_leaf() - TODO 1026 */
+        typedef void (*leaf_node_fn)(void* ctx, const art::leaf* l, const art::node_ptr& r);
+        bool search_leaf(art::value_type key, uint64_t kh, shard_ref t, leaf_node_fn cb, void* ctx) const;
         /**
          * the same read, keeping the difference `search` throws away.
          *

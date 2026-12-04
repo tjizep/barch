@@ -4224,3 +4224,11 @@
 1021. [Done] The memory limit counts the function states; INFO shows closeness [02-12-2026] Nr 969 1d0bebf
 
 1022. [Done] TestLuauMemLimit skips the malloc check on Windows [03-12-2026] Nr 970 e173186
+
+1023. [Done] barchd takes a Unix socket path on its command line [04-12-2026] Nr 971 65fd740
+
+1024. [Done] An io_uring RESP stack beside asio [04-12-2026] Nr 972 65fd740
+
+1025. [Done] io_uring is the default RESP stack [04-12-2026] Nr 973 65fd740
+
+1026. [Done] Optimize 1:10 W:R GET hot path from perf profile [04-12-2026] Nr 974 65fd740

@@ -369,14 +369,6 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
     // a moving route is checked again under the lock, and that path owns its shard
     if (spc->routes_move())
         return search(key, kh, shard_for(key, kh), cb);
-    /*
-     * The same as the shard_ptr search where routes don't move, but with no
-     * shared_ptr copy - TODO 854. Every GET copied the shard's shared_ptr twice,
-     * here and in its read_lock. Each copy and release is a locked add on the
-     * control block, which every thread reading that shard writes, and
-     * allocate_shared puts the shard's vtable pointer in the same cache line. So
-     * a GET waited on another core's line for the add and for each virtual call.
-     */
     if (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key))
         return false;
     std::optional<ref_read_lock> release;
@@ -387,6 +379,36 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
         return false;
     }
     cb(r);
+    return true;
+}
+
+bool sharded_store::search_leaf(art::value_type key, uint64_t kh, shard_ref t, leaf_node_fn cb, void* ctx) const {
+    if (!t) return false;
+    if (spc->routes_move()) {
+        auto owned = shard_for(key, kh);
+        if (!owned) return false;
+        if (!owned->sources() && owned->has_static_bloom_filter() && !owned->is_bloom(key))
+            return false;
+        std::optional<read_lock> release;
+        if (!shard_already_held(spc.get(), owned.get()))
+            release.emplace(owned);
+        auto r = owned->search(key, kh);
+        if (r.null()) return false;
+        const art::leaf* cl = r.const_leaf();
+        if (cl->is_tomb()) return false;
+        cb(ctx, cl, r);
+        return true;
+    }
+    if (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key))
+        return false;
+    std::optional<ref_read_lock> release;
+    if (!shard_already_held(spc.get(), t))
+        release.emplace(t);
+    auto r = t->search(key, kh);
+    if (r.null()) return false;
+    const art::leaf* cl = r.const_leaf();
+    if (cl->is_tomb()) return false;
+    cb(ctx, cl, r);
     return true;
 }
 

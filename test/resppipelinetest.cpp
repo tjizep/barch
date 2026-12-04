@@ -16,6 +16,7 @@
 //
 #include "rpc/redis_parser.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -168,6 +169,55 @@ int main(int argc, char** argv) {
                     ++failures;
                 }
             }
+        }
+    }
+
+    /*
+     * Reads that always end at the same place in a request - TODO 1024. io_uring
+     * hands a session reads of one fixed size, and with requests of one size each
+     * read ends part way into a request. The parser only let go of what it had run
+     * between requests, so its buffer grew by every byte sent. It has to stay near
+     * one read, and every request still has to come out whole.
+     */
+    {
+        std::vector<request> same;
+        const std::string key(1002, 'k');   // 1024 bytes a request, as the backpressure test
+        for (size_t i = 0; i < 4000; ++i)
+            same.push_back({"GET", key});
+        std::string wire3;
+        for (const auto& r : same)
+            wire3 += encode(r);
+        redis::redis_parser parser;
+        size_t at = 0, got = 0;
+        bool wrong = false;
+        // a first read of 500 puts every later read's end 500 bytes into a request
+        size_t n = 500;
+        while (at < wire3.size() && !wrong) {
+            n = std::min(n, wire3.size() - at);
+            parser.add_data(wire3.data() + at, n);
+            at += n;
+            n = 32768;
+            for (;;) {
+                const auto& params = parser.read_new_request();
+                if (params.empty())
+                    break;
+                if (params.size() != 2 || params[0] != "GET" || params[1] != key) {
+                    wrong = true;
+                    break;
+                }
+                ++got;
+            }
+        }
+        if (wrong || got != same.size()) {
+            std::printf("FAIL: fixed reads ending mid-request: %zu of %zu requests%s\n", got,
+                        same.size(), wrong ? ", one came out different" : "");
+            ++failures;
+        }
+        if (parser.get_max_buffer_size() > 4 * 32768) {
+            std::printf("FAIL: fixed reads ending mid-request: the parser held %zu bytes of %zu"
+                        " sent - it isn't dropping requests it has run\n",
+                        parser.get_max_buffer_size(), wire3.size());
+            ++failures;
         }
     }
 

@@ -2245,6 +2245,13 @@ else()
         set_tests_properties(TestBarchd PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # barchd on a Unix socket from its command line - TODO 1023
+        add_test(NAME TestBarchdSocket
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/barchdsockettest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestBarchdSocket PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # the static bloom filter turned on and off under readers - TODO 581
         add_test(NAME TestBloomToggle
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/bloomtoggletest.py

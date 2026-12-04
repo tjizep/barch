@@ -279,7 +279,12 @@ redis-cli -p 14000 GET greeting
 <span class="c"># or hosted as a Valkey module (barch also listens natively on 14000)</span>
 valkey-server valkey.conf --loadmodule ./build/_barch.so
 valkey-cli -p 6379 B.SET greeting hello
-valkey-cli -p 14000 GET greeting</pre>
+valkey-cli -p 14000 GET greeting
+
+<span class="c"># or on a Unix socket: a --bind path with a / in it, and no port (or port 0)</span>
+./cmake-build-release/barchd --bind /run/barch/barch.sock --dir ./data
+redis-cli -s /run/barch/barch.sock GET greeting</pre>
+<p>A Unix socket skips the TCP stack. On one test machine, memtier ran 1.5 to 1.7 times as many operations a second over the socket as over loopback TCP. Use it when the client is on the same host and can open a socket path. Debezium's Redis sink takes a <code>host:port</code> address, so it stays on TCP.</p>
 
 <h2>2 · Embedded L1 (SWIG)</h2>
 <pre class="solo"><span class="c"># python</span>

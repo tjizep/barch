@@ -119,19 +119,34 @@ namespace redis {
             buffer_start = 0;
             full_buffer.clear();
             buffer_size = 0;
-        } else if (state == state_start && item_nr == 0 && buffer_start > 0
-                   && buffer_start >= buffer_size - buffer_start) {
+        } else {
             /*
-             * Between requests, but with part of the next one already in. The
-             * clear above never happens then, so a client pipelining without pause,
-             * whose reads mostly end mid-request, grew this by every byte it ever
-             * sent - TODO 490. Nothing holds an offset between requests, so the
-             * consumed front can go. Only once it's at least half, so the copy is
-             * never more than what was consumed.
+             * Part of the next request is already in. The clear above never
+             * happens then, so a client pipelining without pause, whose reads
+             * mostly end mid-request, grew this by every byte it ever sent - TODO
+             * 490. The consumed front can go. Only once it's at least half, so the
+             * copy is never more than what was consumed.
+             *
+             * Part way into a request, only what came before it can go - TODO
+             * 1024. Its items so far are offsets, so they move with it. A read
+             * that always ends at the same place in a request, as io_uring's
+             * fixed size reads do with requests of one size, never ends between
+             * requests, and this grew by every byte sent.
              */
-            full_buffer.erase(0, buffer_start);
-            buffer_size -= buffer_start;
-            buffer_start = 0;
+            const bool between = state == state_start && item_nr == 0;
+            const size_t front = between ? buffer_start : request_at;
+            if (front > 0 && front <= buffer_start && front >= buffer_size - front) {
+                full_buffer.erase(0, front);
+                buffer_size -= front;
+                buffer_start -= front;
+                request_at = 0;
+                if (!between) {
+                    for (int i = 0; i < item_nr && (size_t) i < spans.size(); ++i) {
+                        if (spans[(size_t) i].first != UINT32_MAX)
+                            spans[(size_t) i].first -= (uint32_t) front;
+                    }
+                }
+            }
         }
         full_buffer.append(data, len);
         buffer_size += len;
@@ -283,7 +298,7 @@ namespace redis {
      * template arguments, so each caller's loop compares against constants
      */
     template<char n0, char n1, char n2, int argc>
-    size_t redis_parser::peek_run(std::string_view* keys, size_t most) const {
+    size_t redis_parser::peek_run(std::string_view* keys, size_t* ends, size_t most) const {
         // part way into a request, buffer_start is not where one begins
         if (state != state_start) return 0;
         const char* b = full_buffer.data();
@@ -321,17 +336,22 @@ namespace redis {
             std::string_view c, k, v;
             if (!bulk(c) || !bulk(k) || (argc == 3 && !bulk(v))) break;
             if (c.size() != 3 || (c[0] | 0x20) != n0 || (c[1] | 0x20) != n1 || (c[2] | 0x20) != n2) break;
-            keys[found++] = k;
+            keys[found] = k;
+            if (ends) ends[found] = p;
+            ++found;
         }
         return found;
     }
 
     size_t redis_parser::peek_get_run(std::string_view* keys, size_t most) const {
-        return peek_run<'g', 'e', 't', 2>(keys, most);
+        return peek_run<'g', 'e', 't', 2>(keys, nullptr, most);
+    }
+    size_t redis_parser::peek_get_run(std::string_view* keys, size_t* ends, size_t most) const {
+        return peek_run<'g', 'e', 't', 2>(keys, ends, most);
     }
     // plain SET key value only: one with options is left out
     size_t redis_parser::peek_set_run(std::string_view* keys, size_t most) const {
-        return peek_run<'s', 'e', 't', 3>(keys, most);
+        return peek_run<'s', 'e', 't', 3>(keys, nullptr, most);
     }
 
     const std::vector<string_param_t>& redis_parser::read_new_request(){
@@ -353,6 +373,7 @@ namespace redis {
                            full_buffer[buffer_start] == '\r' &&
                            full_buffer[buffer_start + 1] == '\n')
                         buffer_start += 2;
+                    request_at = buffer_start;
                     arr_size_item = read_next_item();
                     if (arr_size_item.empty()) {
                         return empty;

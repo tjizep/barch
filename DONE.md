@@ -48597,3 +48597,213 @@ Checked:
 - TestLuauMemLimit passes in cmake-build-release, after TestBarchInstallPy refreshed
   the venv module. The > 0 check still runs there.
 - Not run on Windows yet. The next Windows CI run settles that.
+
+## 971. barchd takes a Unix socket path on its command line [04-12-2026]
+
+TODO 1023. Asked: let barchd take a socket path on the command line.
+
+What was found: most of it already worked. The binding setting turns the port to 0
+when the value holds a `/`, so `barchd --bind /path` listened on the socket. Two
+things were wrong:
+- `--port 0` was refused as a bad port. Port 0 is how START and the docs ask for a
+  socket, so it was the form people tried first.
+- The help text said nothing about sockets.
+
+A `--bind /path --port 14000` also dropped the port without a word, since the
+binding is set after the port.
+
+What changed in src/main/barchd.cpp:
+- A binding with a `/` is a socket path. The binding comes from `--bind`, or from
+  the configuration when `--bind` is left out.
+- `--port 0` is taken with a path. Without one, barchd stops with "port 0 is for a
+  Unix socket; give --bind a path".
+- A real port with a path is refused, not dropped.
+- A port with anything but digits is still a bad port. Before, `strtoul` read
+  "abc" as 0 and the 0 check caught it, so that check is now explicit.
+- The help text for `--bind` describes the socket form.
+
+docs/index.html: the quickstart shows `barchd --bind PATH` with `redis-cli -s`, and
+gives the memtier figures from the same day. Over the socket, memtier ran 1.5 to 1.7
+times faster than over loopback TCP. With one connection and no pipelining, a round
+trip dropped from 20.7 µs to 12.3 µs.
+
+Test: test/barchdsockettest.py (TestBarchdSocket). It checks:
+- `--bind PATH --port 0` serves on the socket;
+- `--bind PATH` alone does too;
+- port 0 with an address is refused;
+- a path with port 14000 is refused.
+
+On the old binary it fails at the first case with "bad port '0'". The socket goes in
+the temp directory, because a build tree path can be longer than a socket path
+allows.
+
+Windows Python's socket module has no AF_UNIX, so redis-py can't use the socket
+there. The test talks RESP itself, over winsock through ctypes. If socket(AF_UNIX)
+fails, it skips the first two cases and still checks the refusals.
+
+Checked: TestBarchdSocket, TestBarchd, TestDataDirLock and TestHalfCloseStop pass,
+and all 174 `short` tests pass.
+
+Under wine 9.0, with a local win32 cross build:
+- barchd.exe takes `--port 0` with a C:/ path, and refuses the two bad forms.
+- wine has no AF_UNIX. socket(AF_UNIX) fails with WSAEAFNOSUPPORT (10047), in
+  barchd.exe and in a small probe. So barchd.exe can't listen on a socket under wine,
+  and the test runs only cases 3 and 4 there. Both pass.
+- The local build needed a shim for `stat64i32`. MSYS2's OpenSSL 4.1.1 calls it, and
+  Ubuntu's mingw-w64 11 lacks it. The shim stayed in the scratch build, not the tree.
+
+Not checked: the socket cases on real Windows. Windows 10 1803 and later has
+AF_UNIX, so the Windows CI run is where they get exercised.
+
+## 972. An io_uring RESP stack beside asio [04-12-2026]
+
+TODO 1024. Asked: a new pool and context for the RESP sessions that works like
+asio but drives the sockets with io_uring. Memtier numbers before and after. The
+ASIO_HAS_IO_URING define had given nothing.
+
+What was built:
+- src/rpc/uring_io.h and src/rpc/uring_io.cpp, namespace `barch::uring`.
+  - One `context` is one ring and one thread. The ring is made on that thread
+    with SINGLE_ISSUER, DEFER_TASKRUN and a larger CQ. Without those flags it
+    falls back to a plain ring.
+  - Reads are one multishot receive per socket into a ring of 256 provided 16 KB
+    buffers. The data is copied out at once and the buffer goes back.
+  - Sockets sit in a sparse table of 4096 registered files.
+  - Other threads hand work over with `post()`. An eventfd wakes the ring only
+    when its thread sleeps.
+  - Timers are a multimap the loop checks before it waits.
+  - `socket` and `timer` have the parts of asio's API a session uses.
+    `async_read_some` returns what is pending, up to the buffer given. Handlers
+    never run inline from the call that starts them, as with asio.
+  - What has come in waits per socket. Past 1 MB the receive is cancelled, and
+    it is armed again below 512 KB, so a client that isn't read stops on TCP's
+    window, as it does with asio.
+  - Sends use MSG_NOSIGNAL. `async_write` sends again after a short send.
+- The guard is `BARCH_URING`, set on Linux when `<liburing.h>` is there. The build
+  already fetches liburing, so CMake did not change. Windows doesn't compile it.
+- src/rpc/asio_resp_session.h: `resp_session<uring::socket>` works. A trait picks
+  the timer type. `post_home` and `write_all` replace the 6 `asio::post` calls and
+  the 3 `asio::async_write` calls.
+- src/rpc/server.cpp: its own `uring_pool` with one context per thread, sized by
+  `resp_pool_factor`, as asio's is. A TCP or Unix socket connection is accepted by
+  asio, its fd is released, and it goes to a uring context. TLS stays on asio.
+  Sessions are counted, listed and collected the same way.
+- It is off by default. `BARCH_IO_URING=1` in the environment turns it on. If a
+  ring can't be made, barchd logs why and stays on asio.
+
+What the tests found:
+- With `BARCH_IO_URING=1` all 343 tests pass, and with it off too.
+- TestOutputBackpressure failed every time with uring on. The cause wasn't uring.
+  It was the parser. `redis_parser::add_data` only dropped the requests it had run
+  when a read ended between requests. A uring read hands over exactly 32768 bytes
+  whenever more than that is waiting. The test's requests are 1024 bytes each, so
+  every read ended at the same place inside a request, and the buffer grew by every
+  byte sent: 37 MB of 40 MB. asio's reads vary in size, so one landed between
+  requests now and then, and that hid it. Now the parser remembers where the
+  request it is part way into starts. It drops what comes before that, and moves
+  the offsets of the items it has already read. test/resppipelinetest.cpp has a
+  case for it: 1024 byte requests in 32768 byte reads that each end 500 bytes into
+  a request. On the old parser it held all 4,096,000 bytes. Now it stays under
+  128 KB, and the random-chunk replays still come out byte for byte.
+- TestQueueBatch failed once in an earlier full run, and then passed 3 times on its
+  own and in both later full runs. It looks flaky and has nothing to do with this.
+- The kernel headers define `BLOCK_SIZE`, which broke moodycamel. uring_io.h
+  includes asio_includes.h first and undefines it after `<liburing.h>`.
+
+The numbers. memtier, 373 shards, 6 threads × 16 connections, 64 byte values,
+10M keys, then 10 s of 1:10 SET:GET over loopback TCP:
+
+| run | fill ops/s | mix ops/s | mix avg ms | mix p99 ms |
+|-----|-----------:|----------:|-----------:|-----------:|
+| before, pipeline 50 (first run) | 5.98M | 8.02M | 0.589 | 1.231 |
+| uring on, pipeline 50 | 5.56M | 7.34M | 0.643 | 1.111 |
+| uring off, pipeline 50 | 5.16M | 6.97M | 0.678 | 1.167 |
+| before, pipeline 1 (first run) | 524k | 520k | 0.185 | 0.303 |
+| uring on, pipeline 1 | 457k | 471k | 0.204 | 0.327 |
+| uring off, pipeline 1 | 449k | 460k | 0.209 | 0.343 |
+
+The machine slowed between the first runs and the later ones, and each run of a
+sequence comes out about 5% slower than the one before it. Swapping the order
+swaps the winner. At pipeline 50, old binary then new gave 7.46M and 6.99M, and
+new then old gave 7.39M and 7.01M. With asio first and uring second, uring came
+out 1.5% behind (6.89M against 6.99M). So the parser change costs nothing, and on
+this box over loopback, uring and epoll are within the noise of each other. The
+win for uring at pipeline 50 in the first pairing (+5%) is the run order. RSS is
+about 20 MB more with uring: the provided buffers and the pending data.
+
+Over a Unix socket, run later the same day with the same settings and binary. The
+runs went uring, asio, asio, uring, so the slowdown between runs counts against
+both sides alike:
+
+| run | mix ops/s, 1st | mix ops/s, 2nd | mix p99 ms | mix p99.9 ms |
+|-----|---------------:|---------------:|-----------:|-------------:|
+| uring on, pipeline 50 | 9.02M | 9.07M | 0.93-1.07 | 1.8-2.1 |
+| uring off, pipeline 50 | 9.06M | 9.12M | 0.93-0.97 | 1.7-2.2 |
+| uring on, pipeline 1 | 824k | 831k | 0.183 | 0.23-0.24 |
+| uring off, pipeline 1 | 804k | 802k | 0.191-0.199 | 0.26-0.47 |
+
+At pipeline 50 they are within 1%. At pipeline 1 uring is about 3% ahead, in both
+orders, with a tighter tail, and its fill was 2-7% faster. That is where each
+request costs its own receive and send. A Unix socket came out about 1.25x TCP at
+pipeline 50 and about 1.75x at pipeline 1. The TCP runs were earlier and the machine
+was in a different state then, so those ratios are rough. The script was memtier's
+`-S` against `barchd --bind <path> --port 0`.
+
+Not done: zero-copy sends, sending replies in batches, and ring-per-thread accept.
+Nothing here showed the read side was the bottleneck, so those weren't tried. Not
+checked: TLS (it stays on asio) and a real network, where loopback's costs aren't
+there.
+
+## 973. io_uring is the default RESP stack [04-12-2026]
+
+TODO 1025. Asked: make io_uring the default, to check some things.
+
+What changed: `start_uring()` in src/rpc/server.cpp. TCP and Unix socket sessions
+now go to the io_uring pool unless `BARCH_IO_URING=0` is set. Any other value, or
+none, leaves it on. TLS still stays on asio. A kernel or sandbox without io_uring
+still keeps asio, and the log line says so without naming the variable, since it's
+no longer needed.
+
+Checked:
+- With no variable, barchd logs "io_uring resp pool size" and SET/GET work. With
+  `BARCH_IO_URING=0` there is no such line and the sessions are on asio.
+- Full suite with no variable set: the first run had 342 of 343. TestRandom failed
+  after 62 s with the lua harness's "server not started in time": valkey with the
+  module didn't answer port 7777 within 60 s. It passed 3 times on its own in 0.3 s,
+  and the next full run was 343 of 343. That harness has given up on a slow valkey
+  start before (DONE 392), so it looks like the same flake. One failure isn't enough
+  to rule out io_uring.
+
+This is a switch for trying it out. DONE 972 found io_uring and asio within the
+noise over TCP and about 3% apart at pipeline 1 over a Unix socket.
+
+## 974. Optimize 1:10 W:R GET hot path from perf profile [04-12-2026]
+
+TODO 1026. `perf record` on `barchd` with `BARCH_IO_URING=1` (`SHARDS=373`,
+`ordered_keys=no`, 10M keys, 1:10 W:R, pipeline 50, 6 threads × 16 clients)
+showed `barch::uring::*` at ~0.5% of CPU, while `get_page_data` (11.6%) +
+`const_leaf` (11.1%) + `run_get_batch` / `sharded_store::search` / `peek_run` /
+`read_whole_request` accounted for >30% of CPU.
+
+Applied five targeted changes:
+1. `src/hash_arena.h`: inlined `base_hash_arena::get_page_data`'s non-CoW fast
+   path (`page_data + r.address()`) and moved CoW + throwing bounds checks to an
+   out-of-line `get_page_data_slow`.
+2. `src/shard.cpp`: cached `const art::leaf* l = n.cl()` once inside `visible()`.
+3. `src/sharded_store.h` / `src/sharded_store.cpp`: added `search_leaf` (plain
+   function pointer callback, resolves `const_leaf()` once).
+4. `src/rpc/redis_parser.h` / `src/rpc/redis_parser.cpp`: added `has_get_start()`,
+   `peek_get_run(keys, ends, most)`, and `consume_get_run(end_pos, count)` so
+   `run_get_batch` parses each `GET` once instead of 2–3 times.
+5. `src/rpc/asio_resp_session.h` & `src/barch_apis.h`: added stage-1 leaf
+   prefetch (`prefetch_search(..., 1)`) in `run_get_batch`, switched to
+   `search_leaf`, and batched `calls_recv`, `statistics::local_calls`, and
+   `get_cmd->calls` (`note_command_calls`) once per batch.
+
+All 10 targeted tests passed (`TestRespPipeline`, `TestReadChain`,
+`TestBatchState`, `TestHybrid`, `TestCompression`, plus setup fixtures). On
+`BARCH_IO_URING=1 SHARDS=373` 1:10 W:R, tail latency dropped noticeably with
+stage-1 leaf prefetch (`s373_no`: 8.04M ops/s, p50 0.567 ms, p99 1.047 ms,
+p99.9 1.703 ms vs 1.263 ms / 2.287 ms without stage-1; `s373_yes`: 7.89M ops/s,
+p99 1.039 ms, p99.9 1.583 ms vs 1.151 ms / 2.223 ms without stage-1).
+

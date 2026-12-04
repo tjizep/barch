@@ -3792,7 +3792,10 @@ void barch::shard::prefetch_search(value_type unfiltered_key, unsigned stage) co
  * the source beneath, as it would have the moment before it lapsed.
  */
 static art::node_ptr visible(const art::node_ptr& n) {
-    if (n.null() || n.cl()->is_tomb() || n.cl()->expired())
+    if (n.null())
+        return nullptr;
+    const art::leaf* l = n.cl();
+    if (l->is_tomb() || l->expired())
         return nullptr;
     return n;
 }

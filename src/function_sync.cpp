@@ -2015,9 +2015,13 @@ std::string do_sync_repo(const barch::repo_conf& r, const std::string& pin) {
     err = bind_library_spaces(r);
     if (!err.empty())
         return fail("depends: " + err);
-    err = apply_http(r, pkg);
-    if (!err.empty())
-        return fail("package.luau: " + err);
+    /*
+     * HTTP starts after the after hook - TODO 1046. The hook often migrates,
+     * and a request served before it finishes finds the old schema or none.
+     * A failed hook still starts HTTP, so a broken migration does not also
+     * take the server down, and the hook's error is the one reported.
+     */
+    std::string hook_err;
     if (pkg.after) {
         std::string new_head;
         (void) git_head(r.dir, new_head);
@@ -2027,15 +2031,18 @@ std::string do_sync_repo(const barch::repo_conf& r, const std::string& pin) {
             first = !state_of(r.name).after_ran;
         }
         if (!had_checkout || new_head != old_head || first) {
-            err = run_hook(r, *pkg.after, "after", old_head, new_head, hooks);
-            if (!err.empty())
-                return fail(err);
-            if (!r.user.empty()) {
+            hook_err = run_hook(r, *pkg.after, "after", old_head, new_head, hooks);
+            if (hook_err.empty() && !r.user.empty()) {
                 std::lock_guard<std::mutex> g(state_mu);
                 state_of(r.name).after_ran = true;
             }
         }
     }
+    err = apply_http(r, pkg);
+    if (!hook_err.empty())
+        return fail(hook_err);
+    if (!err.empty())
+        return fail("package.luau: " + err);
     note_package(r.name, "applied", hooks);
     return {};
 }

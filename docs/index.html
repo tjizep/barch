@@ -3761,8 +3761,8 @@ end
     <li><b><code>depends</code></b> clones and syncs dependent repositories and stores pinned <code>kind = "dependency"</code> libraries in the <code>repository</code> space before loading this package's own files.</li>
     <li><b><code>load</code></b> imports the listed repository subdirectories into their target key spaces as stored functions and keys (<code>as = "keys"</code>) or into the chunked file store (<code>as = "fs"</code> under <code>fs_root</code>).</li>
     <li><b>Library pin sets</b> bind the package's spaces to the active commit SHAs of its pinned libraries, so <code>require("@lib")</code> resolves to the exact version this package declared.</li>
-    <li><b><code>http</code></b> starts or updates the key space's HTTP and WebSocket server.</li>
     <li><b><code>hooks.after</code></b> runs on the first sync in a process and whenever the checkout moves to a new commit.</li>
+    <li><b><code>http</code></b> starts or updates the key space's HTTP and WebSocket server. It comes after the hook, so a migration in <code>hooks.after</code> finishes before the first request. A failed hook still starts it, and the sync reports the hook's error. Don't call the package's own HTTP port from <code>hooks.after</code>: on the first sync in a process it isn't up yet.</li>
   </ol>
 </li>
 <li><b>Application packages vs library packages.</b>
@@ -4002,55 +4002,64 @@ redis-cli -p 14000 lent:LOADKEYS /path/to/barchex/lent</pre>
 <span class="k">local</span> m = <span class="k">require</span>(<span class="s">"lent.MIGRATE"</span>)
 <span class="k">local</span> lent = <span class="k">require</span>(<span class="s">"lent.CLIENT"</span>)
 
-<span class="k">local</span> commands = {}
-
-<span class="k">function</span> commands.create(c, payload)
-    <span class="k">local</span> body = simdjson.parse(payload)
-    <span class="k">local</span> u = c.User:upsert(<span class="s">"email"</span>, {
-        email = body.email,
-        name = body.user_name <span class="k">or</span> body.email,
-    })
-    <span class="k">local</span> row = c.Task:create({
-        title = body.title,
-        priority = body.priority <span class="k">or</span> <span class="n">1</span>,
-        owner = u,
-    })
-    <span class="k">return</span> simdjson.encode(row)
+<span class="c">-- Globals are what require hands back, so tasks_api.luau calls these directly.</span>
+<span class="k">function</span> migrate()
+    <span class="k">local</span> spec = schema.app()
+    <span class="k">while</span> <span class="k">true</span> <span class="k">do</span>
+        <span class="k">local</span> report = m.migrate(spec)
+        <span class="k">if</span> report.done <span class="k">then</span> <span class="k">return</span> tostring(report.version) <span class="k">end</span>
+    <span class="k">end</span>
 <span class="k">end</span>
 
-<span class="k">function</span> commands.list(c, status)
-    <span class="k">local</span> rows = c.Task:query()
-        :where(<span class="s">"status == ?"</span>, status <span class="k">or</span> <span class="s">"open"</span>)
-        :order(<span class="s">"priority"</span>, <span class="s">"desc"</span>)
-        :limit(<span class="n">50</span>)
-        :all()
-    <span class="k">return</span> simdjson.encode({ tasks = rows })
+<span class="k">function</span> create(payload)
+    <span class="k">return</span> lent.tx(<span class="k">function</span>(c)
+        <span class="k">local</span> body = simdjson.parse(payload)
+        <span class="k">local</span> u = c.User:upsert(<span class="s">"email"</span>, {
+            email = body.email,
+            name = body.user_name <span class="k">or</span> body.email,
+        })
+        <span class="k">local</span> row = c.Task:create({
+            title = body.title,
+            priority = body.priority <span class="k">or</span> <span class="n">1</span>,
+            owner = u,
+        })
+        <span class="k">return</span> simdjson.encode(row)
+    <span class="k">end</span>)
 <span class="k">end</span>
 
+<span class="k">function</span> list(status)
+    <span class="k">return</span> lent.tx(<span class="k">function</span>(c)
+        <span class="k">local</span> rows = c.Task:query()
+            :where(<span class="s">"status == ?"</span>, status <span class="k">or</span> <span class="s">"open"</span>)
+            :order(<span class="s">"priority"</span>, <span class="s">"desc"</span>)
+            :limit(<span class="n">50</span>)
+            :all()
+        <span class="k">return</span> simdjson.encode({ tasks = rows })
+    <span class="k">end</span>)
+<span class="k">end</span>
+
+<span class="c">-- RESP entry point and startup hook: tasks:CALLF TASKS list open</span>
 <span class="k">function</span> call(op, ...)
     <span class="k">local</span> args = { ... }
-    <span class="k">if</span> op == <span class="s">"migrate"</span> <span class="k">or</span> args[<span class="n">3</span>] == <span class="s">"migrate"</span> <span class="k">then</span>
-        <span class="k">local</span> spec = schema.app()
-        <span class="k">while</span> <span class="k">true</span> <span class="k">do</span>
-            <span class="k">local</span> report = m.migrate(spec)
-            <span class="k">if</span> report.done <span class="k">then</span> <span class="k">return</span> tostring(report.version) <span class="k">end</span>
-        <span class="k">end</span>
-    <span class="k">end</span>
-    <span class="k">return</span> lent.tx(<span class="k">function</span>(c)
-        <span class="k">return</span> commands[op](c, table.unpack(args))
-    <span class="k">end</span>)
+    <span class="k">if</span> op == <span class="s">"migrate"</span> <span class="k">or</span> args[<span class="n">3</span>] == <span class="s">"migrate"</span> <span class="k">then</span> <span class="k">return</span> migrate() <span class="k">end</span>
+    <span class="k">if</span> op == <span class="s">"create"</span> <span class="k">then</span> <span class="k">return</span> create(args[<span class="n">1</span>]) <span class="k">end</span>
+    <span class="k">if</span> op == <span class="s">"list"</span> <span class="k">then</span> <span class="k">return</span> list(args[<span class="n">1</span>]) <span class="k">end</span>
+    error(<span class="s">"TASKS: unknown op "</span> .. tostring(op))
 <span class="k">end</span></pre></div>
 <div class="pane"><pre><span class="c">-- luau/tasks_api.luau: HTTP resource exposing GET /tasks and POST /tasks</span>
+<span class="c">-- The luau folder loads as function keys, so this is "space.NAME", not a "tasks:/" file path.</span>
+<span class="k">local</span> tasks = <span class="k">require</span>(<span class="s">"tasks.TASKS"</span>)
+
 <span class="k">function</span> call() <span class="k">return</span> <span class="s">"tasks_api"</span> <span class="k">end</span>
 
 <span class="k">function</span> create_task(req, res)
     res.code = <span class="n">201</span>
-    res.body = barch.call(<span class="s">"CALLF"</span>, <span class="s">"TASKS"</span>, <span class="s">"create"</span>, req.body)
+    res.body = tasks.create(req.body)
 <span class="k">end</span>
 
 <span class="k">function</span> list_tasks(req, res, params, query)
     res.code = <span class="n">200</span>
-    res.body = barch.call(<span class="s">"CALLF"</span>, <span class="s">"TASKS"</span>, <span class="s">"list"</span>, query.status <span class="k">or</span> <span class="s">"open"</span>)
+    res.body = tasks.list(query.status <span class="k">or</span> <span class="s">"open"</span>)
 <span class="k">end</span>
 
 <span class="k">function</span> service()

@@ -4263,3 +4263,5 @@
 1042. [Done] RUNBARCHD.md points to the Windows download [05-12-2026] Nr 990 716f6b1
 1043. [Done] README.md intro points to the release downloads [05-12-2026] Nr 991 716f6b1
 1044. [Done] win32/README.md lists the Windows downloads [05-12-2026] Nr 992 716f6b1
+1045. [Done] REST task example uses require, not CALLF [05-12-2026] Nr 993 4eb5473
+1046. [Done] A package's HTTP server starts after its after hook [05-12-2026] Nr 994 4eb5473

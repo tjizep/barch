@@ -49334,3 +49334,59 @@ with _barch.pyd and barch.py. It also says each zip has a copy of this README.
 
 Checked against windows.yml. The zip names match. Both zips include
 win32/README.md as README.md, so the README sentence holds.
+
+## 993. REST task example uses require, not CALLF [05-12-2026]
+
+TODO 1045. The tasks_api.luau handlers in the docs example ran
+`barch.call("CALLF", "TASKS", ...)`. They now call
+`tasks.create(...)` and `tasks.list(...)` on `require("tasks.TASKS")`.
+
+A `tasks:/...` path was not usable. package.luau loads the luau folder
+as function keys, and a colon require reads the file store. The dot form
+names the same code as a function key. It also runs at the top level of
+the file, which a colon require can't.
+
+tasks.luau changed to fit. `create`, `list` and `migrate` are now globals,
+since require hands back a chunk's globals. Each wraps its own `lent.tx`.
+`call` still serves RESP and the startup hook, and now raises on an
+unknown op instead of calling nil.
+
+Checked on barchd with lent loaded and the app installed from a local git
+copy. Two POSTs gave 201 with the new rows. GET and
+`tasks:CALLF TASKS list open` gave the same list, priority 5 first.
+`TASKS bogus` gave `TASKS: unknown op bogus`. The docs code matches the
+files run, apart from comments.
+
+Seen in passing: HTTP answers before the `after` migrate hook finishes.
+Requests in that gap get "this space has no schema; run MIGRATE first".
+
+## 994. A package's HTTP server starts after its after hook [05-12-2026]
+
+TODO 1046. The sync in src/function_sync.cpp started HTTP, then ran the
+`after` hook. A request in between ran new code on old data. Seen in the
+REST task example (DONE 993): POSTs got lent's "this space has no schema;
+run MIGRATE first" until the hook's migrate finished.
+
+The sync now runs the after hook first, then starts or updates HTTP. A
+failed hook still starts HTTP and the sync returns the hook's error, so a
+broken migration doesn't also stop the server. On a first start this is
+moot: a failed `-g` sync makes barchd exit, as it did before. It matters on
+a later sync that moves the server.
+
+The open question was whether a failed hook should start HTTP. Decided yes,
+for the reason above.
+
+Test: packagetest's after hook now requests its own /hello and saves the
+result. It must read "refused" on the first start and after a restart. On
+the old code it read "served v1", so the step failed. With the fix
+TestPackage, TestSyncRace, TestPackageDepends, TestPackageLibrary,
+TestPackageLibraryStress, TestFunctionSync, TestHttpLuau, TestHttpSpace
+and TestHttpReload pass.
+
+By hand on the task example: the first POST after HTTP came up got 201. A
+hook naming a missing function still logged "serving HTTP" before the
+error.
+
+Behaviour change: a hook that calls its own HTTP port no longer reaches it
+on the first sync in a process. The install order in docs/index.html now
+lists hooks.after before http and says so.

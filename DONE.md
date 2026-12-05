@@ -49390,3 +49390,32 @@ error.
 Behaviour change: a hook that calls its own HTTP port no longer reaches it
 on the first sync in a process. The install order in docs/index.html now
 lists hooks.after before http and says so.
+
+## 995. TestRangeDepends builds its second-source precondition instead of waiting for it [05-12-2026]
+
+TODO 1048. The TSan CI run failed TestRangeDepends on "with the deleted keys in
+other shards than the dependant has them ([5, 5, 5], [5, 5, 5])". A release
+build gives ([5, 5, 5], [3, 3, 3]).
+
+What was found: after RELEASE both spaces rebalance. The dependant is free
+again, and the new source `rdsr2` spreads its keys. The test polled for up to
+WAIT until the two layouts of the deleted keys differed (added for TODO 861).
+Both layouts were moving, so under TSan they could stay equal for the whole
+wait. A longer wait would only move the race.
+
+The fix builds the layout. A throwaway range-sharded space `rdpin` DEPENDS ON
+`rdsr2` before `rdsr2` gets any keys. A source with a dependant doesn't
+rebalance, and an empty route table sends every key to shard 0, so all of
+`rdsr2` sits in shard 0 for good. The dependant can't have the deleted keys in
+shard 0: its shard 0 holds all 3000 of its j keys, far more than any other
+shard, so the sweep only sheds from it. The test now checks that the pinned
+source has every key in shard 0, and that the dependant's deleted keys are
+elsewhere and not in shard 0. The poll and its WAIT are gone from this section.
+
+The difference from the plan: the second source no longer has boundaries "that
+sit elsewhere". It has none at all, so DEPENDS moves every dependant key,
+tombstones included, into shard 0. That still makes the tombstones move, which
+is what the section tests, and the read-through check after it is unchanged.
+
+Verified: release build passes (([0, 0, 0], [3, 3, 3])). TSan build passes 3
+of 3 under setarch -R with the same layouts. Changed: test/rangedependstest.py.

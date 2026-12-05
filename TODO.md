@@ -4265,3 +4265,10 @@
 1044. [Done] win32/README.md lists the Windows downloads [05-12-2026] Nr 992 716f6b1
 1045. [Done] REST task example uses require, not CALLF [05-12-2026] Nr 993 4eb5473
 1046. [Done] A package's HTTP server starts after its after hook [05-12-2026] Nr 994 4eb5473
+1047. Windows CI failed TestPackage on 9cab3e1 (TODO 1046's test). The after
+   hook's http.request to the not-yet-open HTTP port isn't refused at once on
+   Windows. The hook ran into its deadline ("FUNCTION timeout"), and the
+   failed first sync made barchd exit. Settled by a probe with no network:
+   the hook asks `HTTP STATUS`, which says "stopped" until HTTP starts. It
+   must still fail on the old order, and pass on Linux and under wine.
+1048. [Done] TestRangeDepends pins its second source instead of waiting [05-12-2026] Nr 995 5ca6536

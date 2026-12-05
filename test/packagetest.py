@@ -121,12 +121,14 @@ end
 write("code/page.luau", page("v1"))
 write("code/beforehook.luau", HOOK % {"name": "before", "more": ""})
 # a sync from inside a hook would wait for the sync running the hook
-# the after hook asks the package's own HTTP port, which must not be up yet
+# the after hook asks whether its space serves HTTP yet, which it must not.
+# HTTP STATUS and not a request to the port: on Windows a connect to a closed
+# local port is retried for seconds, past the hook's deadline - TODO 1047
 write("code/afterhook.luau", HOOK % {"name": "after", "more": """
     local ok, e = pcall(barch.call, "FUNCTIONS", "SYNC")
     barch.call("SET", "hooks:resync", tostring(e))
-    local res = http.request("http://127.0.0.1:%d/hello"):timeout(10000):get()
-    barch.call("SET", "hooks:http", res.ok and ("served " .. res.body) or "refused")""" % HTTP_PORT})
+    local st = barch.call("HTTP", "STATUS")
+    barch.call("SET", "hooks:http", type(st) == "table" and "running" or tostring(st))"""})
 write("more/thing.txt", "a value")
 write("site/index.html", "<p>hi</p>")
 commit("v1")
@@ -227,7 +229,7 @@ try:
         assert r.execute_command("pkga:GET", "hooks:after:args").decode() == \
             "%s||%s|a" % (REPO, head())
         assert b"wait for itself" in r.execute_command("pkga:GET", "hooks:resync")
-        assert r.execute_command("pkga:GET", "hooks:http") == b"refused", \
+        assert r.execute_command("pkga:GET", "hooks:http") == b"stopped", \
             r.execute_command("pkga:GET", "hooks:http")
         st = status(r)
         assert "package=applied" in st and "hooks=after=ok" in st and "user=default" in st, st
@@ -244,7 +246,7 @@ try:
         r = client()
         assert http() == "v1"
         assert count(r, "after") == 2 and count(r, "before") == 0
-        assert r.execute_command("pkga:GET", "hooks:http") == b"refused", \
+        assert r.execute_command("pkga:GET", "hooks:http") == b"stopped", \
             r.execute_command("pkga:GET", "hooks:http")
         # loaded from its files with the count it was saved with
         assert live("pkga", "shards") == "3" and live("pkgb", "shards") == "2"

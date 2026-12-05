@@ -223,18 +223,22 @@ try:
 
     # onto a source whose boundaries sit elsewhere: the dependant's tombstones move to
     # fit them with everything else, and still hide their keys, as on a hash pair
+    # The second source is pinned before it has keys: a space that depends on it holds
+    # its table, and an empty table routes every key to shard 0. Waiting for its
+    # rebalance to move the deleted keys away from the dependant's shard was a race
+    # both rebalancers could win, and under TSan it lost - TODO 861, 1048.
+    # The dependant can't have the deleted keys in shard 0. Its shard 0 holds its
+    # 3000 j keys, far more than any other shard, so it only ever sheds.
     s2 = space("rdsr2", True)
+    pin = space("rdpin", True)
+    check(answer("KSPACE", "DEPENDS", pin, "ON", s2) in (True, "OK"), "a pin DEPENDS on the second source")
     LOW = ["c%05d" % i for i in range(4000)]
     put(s2, LOW + KEYS, "s2")
-    check(spread(s2, LOW[0], KEYS[-1]), "a second source spread its keys over its shards")
-    # spread() sees only the ends in place. The middle can still be moving, and
-    # read too early it sat where the dependant has the deleted keys - TODO 861
-    deadline = time.time() + WAIT
-    while time.time() < deadline and layout(s2, GONE[::10]) == layout(d, GONE[::10]):
-        time.sleep(0.2)
+    there = layout(s2, (LOW + KEYS)[::250])
+    check(set(there) == {0}, "the pinned source keeps every key in shard 0 (%s)" % sorted(set(there)))
     there, here = layout(s2, GONE[::10]), layout(d, GONE[::10])
-    check(there != here, "with the deleted keys in other shards than the dependant has them (%s, %s)"
-          % (there[:3], here[:3]))
+    check(there != here and 0 not in here,
+          "with the deleted keys in other shards than the dependant has them (%s, %s)" % (there[:3], here[:3]))
     check(answer("KSPACE", "DEPENDS", d, "ON", s2) in (True, "OK"), "DEPENDS on it answers OK")
     want = {k: "s2" for k in LOW + KEYS}
     want.update(mine)

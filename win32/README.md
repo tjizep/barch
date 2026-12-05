@@ -9,6 +9,14 @@ This folder builds barch for 64-bit Windows:
 
 The Valkey module isn't built, because Valkey doesn't run on Windows.
 
+You don't have to build them. Each
+[release](https://github.com/tjizep/barch/releases) has both:
+
+- `windows-amd64-<version>.zip` holds `barchd.exe`.
+- `barch-py-windows-x86_64.zip` holds `_barch.pyd` and `barch.py`.
+
+Each zip also has a copy of this README.
+
 ## Running it
 
 ```

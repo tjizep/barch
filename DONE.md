@@ -49213,3 +49213,124 @@ TODO 1036. win32/README.md now says two things.
 
 The README also ships in the Windows release zips as README.md, so users see
 the first point.
+
+## 985. RUNBARCHD.md on the AVX-512 kernels [05-12-2026]
+
+TODO 1037. RUNBARCHD.md ships in the Linux barchd archives as README.md. It
+now says near the top that barchd needs AVX2, and that AVX2 is the floor. The
+NumKong code behind Luau's `nk` library has AVX-512, AMX and AVX-VNNI kernels
+too, picks the best one for the CPU at start, and on an AVX-512 CPU runs as
+fast as a build made for that machine (DONE 982). The wording matches
+win32/README.md (DONE 984). The "Illegal instruction" entry under "If it
+won't start" still gives the AVX2 requirement for anyone who goes straight
+there.
+
+## 986. README.md on the AVX-512 kernels [05-12-2026]
+
+TODO 1038. README.md now says it in three places.
+
+- Windows: after the AVX2 requirement, the same paragraph as win32/README.md
+  and RUNBARCHD.md. AVX2 is the floor. NumKong's AVX-512, AMX and AVX-VNNI
+  kernels are picked at start when the CPU has them, and an AVX-512 CPU runs
+  as fast as a build made for it.
+- Linux: one short paragraph before the RUNBARCHD.md link. The Linux builds
+  need AVX2 too, and NumKong still uses its AVX-512 kernels.
+- The BARCH_MARCH note under "Building on Linux": the AVX-512 kernels are
+  built in at any -march level and picked when the CPU has AVX-512. That
+  follows from cmake/numkong_probes.cmake, which turns on every kernel the
+  compiler can emit, whatever -march is (DONE 982, DONE 983).
+
+## 987. Docs site on CPUs and the AVX-512 kernels [05-12-2026]
+
+TODO 1039. docs/index.html had nothing on CPUs, -march or the release
+downloads. It has no page for the Luau `nk` library either, so the only
+place that fits is "Build from source".
+
+A new note sits after the `--parallel` note there. It says a source build
+uses -march=native and its binaries only run on similar CPUs. It says
+`-DBARCH_MARCH=x86-64-v3` builds for any AVX2 CPU and that the release
+downloads use it, with `x86-64-v2` for older CPUs. Then it says the `nk`
+library keeps its AVX-512, AMX and AVX-VNNI kernels at any setting and picks
+one by CPU at start, so an AVX2 build is as fast as a native one on an
+AVX-512 machine (DONE 982, DONE 983).
+
+It's a note, not a warning, per docs/DOCUMENTATION-STANDARD.md. The page
+still parses.
+
+Left alone: the "Platform constraint" warning next to it says BARCH runs on
+Linux only. That has been out of date since the Windows port.
+
+## 988. Docs site platform warning covers Windows [05-12-2026]
+
+TODO 1040. The "Platform constraint" warning in docs/index.html (Build from
+source) said BARCH runs on Linux only. It now also says:
+
+- It runs on 64-bit Windows 10 version 1803 or later, with an AVX2 CPU.
+- The Windows build makes barchd.exe and the Python module, not the Valkey
+  module, because Valkey does not run on Windows.
+- It needs GCC from MSYS2. MSVC is not supported.
+- The steps are in win32/README.md.
+
+All of it comes from win32/README.md. "currently" was dropped. The Linux and
+Valkey sentences are unchanged. The page still parses.
+
+## 989. Docs site lists the release downloads, Windows included [05-12-2026]
+
+TODO 1041. docs/index.html had no downloads section. Its only mention was
+"The release downloads use that setting" in the CPU note under "Build from
+source".
+
+A "Release downloads" note now sits just before the CPU note, so that
+sentence refers back to it. It links the GitHub releases page and lists:
+
+- Linux, for Ubuntu 22.04, Ubuntu 24.04, Fedora and Arch:
+  barchd-<distro>-x86_64.tar.gz, barch-py-<distro>-x86_64.tar.gz and
+  barch-valkey-module-<distro>-x86_64.tar.gz.
+- Windows: windows-amd64-<version>.zip with barchd.exe, and
+  barch-py-windows-x86_64.zip with the module for python.org's 64-bit
+  Python 3.12. It also says there is no Valkey module for Windows.
+
+It says each archive has a README and that all of them need AVX2.
+
+Checked against the workflows. The tar names in ubuntu22/24, fedora and arch
+.yml match, and every archive includes a README.md. The zip names and
+contents match windows.yml. The page still parses.
+
+## 990. RUNBARCHD.md points to the Windows download [05-12-2026]
+
+TODO 1042. RUNBARCHD.md is the README in the Linux barchd archives. It said
+nothing about Windows.
+
+A paragraph after the archive-name paragraph now says the same release has
+windows-amd64-<version>.zip, holding barchd.exe and a README on running it,
+and that it needs 64-bit Windows 10 version 1803 or later. The AVX2
+paragraph after it already covers both builds.
+
+The zip name and contents match windows.yml (barchd.exe and win32/README.md).
+The Python zip isn't mentioned, because this file is about barchd only.
+
+## 991. README.md intro points to the release downloads [05-12-2026]
+
+TODO 1043. README.md's intro named only the old demo Docker image
+(teejip/barch:v0.4.2.6b) as a way to get barch. The Linux and Windows
+downloads were only in "Installation and Running", further down.
+
+Two lines now sit before the Docker line. They say each release has prebuilt
+x86_64 downloads for Linux and Windows, link the releases page, and link the
+"Installation and Running" heading. GitHub makes that heading's anchor
+#installation-and-running.
+
+The Docker line stays. It still says what it said before.
+
+## 992. win32/README.md lists the Windows downloads [05-12-2026]
+
+TODO 1044. win32/README.md said what the folder builds, but not that each
+release has those files prebuilt.
+
+A short part after the opening list now says you don't have to build them.
+It links the releases page and lists the two zips:
+windows-amd64-<version>.zip with barchd.exe, and barch-py-windows-x86_64.zip
+with _barch.pyd and barch.py. It also says each zip has a copy of this README.
+
+Checked against windows.yml. The zip names match. Both zips include
+win32/README.md as README.md, so the README sentence holds.

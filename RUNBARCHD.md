@@ -6,6 +6,16 @@ speaks RESP, so any Redis or Valkey client can use it. It needs no Valkey.
 The archive name says which distribution built it: ubuntu22, ubuntu24, fedora
 or arch. Use the one that matches your system. It may run on later versions.
 
+For Windows, the same release has `windows-amd64-<version>.zip`. It holds
+`barchd.exe` and a README on running it. It needs 64-bit Windows 10 version
+1803 or later.
+
+It needs a CPU with AVX2 (Intel Haswell or AMD Excavator, 2013 or later). That
+is the floor, not the ceiling. The NumKong vector and matrix code behind
+Luau's `nk` library also has AVX-512 kernels, and some for newer Intel CPUs
+(AMX, AVX-VNNI). It checks the CPU at start and uses the best kernel the CPU
+has. On an AVX-512 CPU it runs as fast as a build made for that machine.
+
 ## 1. Unpack
 
 ```

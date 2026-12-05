@@ -4252,3 +4252,14 @@
 1035. [Done] NumKong's ISA probes in the win32 build [05-12-2026] Nr 983 49a7484
 
 1036. [Done] win32 README on the AVX-512 kernels [05-12-2026] Nr 984 49a7484
+
+1037. [Done] RUNBARCHD.md on the AVX-512 kernels [05-12-2026] Nr 985 716f6b1
+
+1038. [Done] README.md on the AVX-512 kernels [05-12-2026] Nr 986 716f6b1
+
+1039. [Done] Docs site on CPUs and the AVX-512 kernels [05-12-2026] Nr 987 716f6b1
+1040. [Done] Docs site platform warning covers Windows [05-12-2026] Nr 988 716f6b1
+1041. [Done] Docs site lists the release downloads, Windows included [05-12-2026] Nr 989 716f6b1
+1042. [Done] RUNBARCHD.md points to the Windows download [05-12-2026] Nr 990 716f6b1
+1043. [Done] README.md intro points to the release downloads [05-12-2026] Nr 991 716f6b1
+1044. [Done] win32/README.md lists the Windows downloads [05-12-2026] Nr 992 716f6b1

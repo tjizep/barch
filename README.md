@@ -10,6 +10,8 @@
 
 Additionally, it has an embedded server+client for python which can reduce read latency to micro-seconds.
 It implements the Z* (OrderedSet), H* (HashSet) and key value API's available in redis.
+Each [release](https://github.com/tjizep/barch/releases) has prebuilt x86_64 downloads for Linux and Windows.
+See [Installation and Running](#installation-and-running).
 A demo ubuntu 22.04 docker image is available at teejip/barch:v0.4.2.6b
 
 ### Docs 
@@ -70,6 +72,11 @@ The exe needs Windows 10 version 1803 or later and a CPU with AVX2, and nothing
 else installed. Installing functions from git with `-g` also needs `git.exe` on
 the `PATH`. The Valkey module is Linux only.
 
+AVX2 is the floor, not the ceiling. The NumKong vector and matrix code behind
+Luau's `nk` library also has AVX-512 kernels, and some for newer Intel CPUs
+(AMX, AVX-VNNI). It checks the CPU at start and uses the best kernel the CPU
+has. On an AVX-512 CPU it runs as fast as a build made for that machine.
+
 See [barch for Windows](win32/README.md) for the Python module, building it
 yourself with MSYS2, and how Windows differs from Linux.
 
@@ -88,6 +95,9 @@ Unpack barchd and start it:
 tar -xzvf barchd-ubuntu24-x86_64.tar.gz
 ./barchd --port 14000 --dir ~/barch-data
 ```
+
+The Linux builds need a CPU with AVX2 as well. As on Windows, NumKong still
+uses its AVX-512 kernels when the CPU has them.
 
 See [running barchd](RUNBARCHD.md) for the libraries it needs, settings and
 stopping it.
@@ -145,7 +155,8 @@ Checkout and build on Linux with gcc 10 or above...
      The build uses `-march=native`, so the binaries only run on CPUs like
      the one that built them. To build for other machines, set
      `BARCH_MARCH`. The releases use `-DBARCH_MARCH=x86-64-v3`, which needs
-     AVX2. Use `x86-64-v2` for older CPUs.
+     AVX2. Use `x86-64-v2` for older CPUs. NumKong's AVX-512 kernels are
+     built in at any of these levels, and picked when the CPU has AVX-512.
      
    - Test: `ctest`
    - start `valkey-server valkey.conf --loadmodule {src code location}/build/_barch.so`

@@ -29,6 +29,11 @@ Linux. The tests stop it this way (see `test/scale.py`).
 The exe is self-contained. It needs Windows 10 version 1803 or later, and a CPU
 with AVX2 (Intel Haswell or AMD Excavator, 2013 or later).
 
+AVX2 is the floor, not the ceiling. The NumKong vector and matrix code behind
+Luau's `nk` library also has AVX-512 kernels, and some for newer Intel CPUs
+(AMX, AVX-VNNI). It checks the CPU at start and uses the best kernel the CPU
+has. On an AVX-512 CPU it runs as fast as a `native` build.
+
 ## Using the Python module
 
 Put `_barch.pyd` and `barch.py` in the same folder, and put that folder on
@@ -197,6 +202,13 @@ barchd.exe and `_barch.pyd`.
   instead of killing it. And pipes get 1 MB of buffer instead of Windows'
   4 KB, because many tests only read barchd's output after it exits, and
   Linux's 64 KB pipes are what that relies on.
+- NumKong compiles a kernel only when `-march` allows it, so `x86-64-v3`
+  would drop every AVX-512 kernel. `cmake/numkong_probes.cmake`, shared with
+  the Linux build, turns on each one the compiler can emit. Configure prints
+  the list. Windows only keeps the stack 16-byte aligned, and MinGW GCC has
+  been known to emit aligned 32- and 64-byte stack moves anyway (GCC bug
+  54412), which crash. GCC 13 emits only unaligned ones here. After a
+  toolchain change, run the scan in DONE 983 again.
 
 When you bump a dependency version in the top-level CMakeLists.txt, bump it in
 `win32/CMakeLists.txt` too.

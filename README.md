@@ -75,6 +75,25 @@ yourself with MSYS2, and how Windows differs from Linux.
 
 ## Linux
 
+Each [release](https://github.com/tjizep/barch/releases) has Linux builds for
+Ubuntu 22.04, Ubuntu 24.04, Fedora and Arch, all x86_64:
+
+- `barchd-<distro>-x86_64.tar.gz` holds `barchd`, the standalone server.
+- `barch-py-<distro>-x86_64.tar.gz` holds the Python module.
+- `barch-valkey-module-<distro>-x86_64.tar.gz` holds the Valkey module.
+
+Unpack barchd and start it:
+
+```
+tar -xzvf barchd-ubuntu24-x86_64.tar.gz
+./barchd --port 14000 --dir ~/barch-data
+```
+
+See [running barchd](RUNBARCHD.md) for the libraries it needs, settings and
+stopping it.
+
+### Building on Linux
+
 Checkout and build on Linux with gcc 10 or above...
 
 1. Install python development tools
@@ -122,6 +141,11 @@ Checkout and build on Linux with gcc 10 or above...
      memory than that needs will have the build killed with no error
      from the compiler to explain it. Ninja picks its own limit, so
      this only bites the Makefile generator.
+
+     The build uses `-march=native`, so the binaries only run on CPUs like
+     the one that built them. To build for other machines, set
+     `BARCH_MARCH`. The releases use `-DBARCH_MARCH=x86-64-v3`, which needs
+     AVX2. Use `x86-64-v2` for older CPUs.
      
    - Test: `ctest`
    - start `valkey-server valkey.conf --loadmodule {src code location}/build/_barch.so`

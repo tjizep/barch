@@ -263,6 +263,10 @@ target_compile_definitions(numkong_dispatch PUBLIC NK_DYNAMIC_DISPATCH=1
         # functions on both sides; on Linux the visibility attribute is used instead
         "NK_DYNAMIC=")
 target_compile_options(numkong_dispatch PRIVATE -w)
+# -march=x86-64-v3 would drop every AVX-512 kernel; this turns on each one the
+# compiler can emit, and the dispatcher checks the CPU at run time - TODO 1035
+include(${BARCH_ROOT}/cmake/numkong_probes.cmake)
+barch_numkong_probes(numkong_dispatch ${numkong_SOURCE_DIR})
 
 FetchContent_Declare(
         simdjson

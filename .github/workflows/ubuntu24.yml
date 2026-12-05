@@ -20,6 +20,7 @@ jobs:
           cmake -B build \
              -DTEST_OD=ON \
              -DADD_WASM=ON \
+             -DBARCH_MARCH=x86-64-v3 \
              -DCMAKE_CXX_FLAGS=' -Wall -Wextra '
           # --parallel with no number becomes `gmake -j`, which to GNU make
           # means no limit: every ready source starts at once. That is 58
@@ -58,6 +59,18 @@ jobs:
           cp build/setup.py release_py_dist/
           cp RUNPY.md release_py_dist/README.md
           tar -czvf barch-py-ubuntu24-x86_64.tar.gz -C release_py_dist _barch.so setup.py barch.py README.md
+          # the standalone server, built above for the tests
+          mkdir -p release_barchd_dist
+          cp build/barchd release_barchd_dist/
+          cp RUNBARCHD.md release_barchd_dist/README.md
+          tar -czvf barchd-ubuntu24-x86_64.tar.gz -C release_barchd_dist barchd README.md
+      - name: Publish barchd-ubuntu24-x86_64.tar.gz Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: barchd-ubuntu24-x86_64.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish barch-py-ubuntu24-x86_64.tar.gz Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')

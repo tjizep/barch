@@ -85,8 +85,14 @@ set(CMAKE_CPP_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(USE_AVX_INSTRUCTIONS ON)
 
-#remove -Werror because fmtlib -fanalyzer 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -march=native -Wanalyzer-malloc-leak -Wanalyzer-double-free -Wall -Wextra -Wsign-compare -Wundef -Wno-format-zero-length -Wpointer-arith -Wno-missing-braces -Wno-missing-field-initializers -Wno-missing-attributes")
+# The -march value. native suits a local build. A binary that ships, such as a
+# release tarball, runs on whatever CPU the user has, so the release workflows set
+# x86-64-v3 (AVX2, Haswell and later). x86-64-v2 suits older CPUs. win32/ has
+# the same option - TODO 1032.
+set(BARCH_MARCH "native" CACHE STRING "-march for the build")
+
+#remove -Werror because fmtlib -fanalyzer
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -march=${BARCH_MARCH} -Wanalyzer-malloc-leak -Wanalyzer-double-free -Wall -Wextra -Wsign-compare -Wundef -Wno-format-zero-length -Wpointer-arith -Wno-missing-braces -Wno-missing-field-initializers -Wno-missing-attributes")
 
 # A sanitized build, for running the short test set against - see TODO 206 and
 # ci/README.md. -DSANITIZE=thread is the one that has earned its keep: it found
@@ -692,20 +698,22 @@ if (ADD_LUAU)
     # of the same sources - c/numkong.c plus every c/dispatch_*.c, runtime
     # dispatch on (NK_DYNAMIC_DISPATCH=1) so the kernels probe the CPU they
     # run on rather than the one that built them. Their per-function
-    # `#pragma GCC target` attributes carry the ISA flags, so no march
-    # surgery here. Kept separate from the INTERFACE target because only C
-    # files go in it; consumers link both. See TODO 390.
+    # `#pragma GCC target` attributes carry the ISA flags. Which kernels get
+    # compiled at all is set below - TODO 1034. Kept separate from the
+    # INTERFACE target because only C files go in it; consumers link both.
+    # See TODO 390.
     if (NOT TARGET numkong_dispatch)
         file(GLOB _numkong_dispatch_srcs "${numkong_SOURCE_DIR}/c/numkong.c"
                 "${numkong_SOURCE_DIR}/c/dispatch_*.c")
         add_library(numkong_dispatch STATIC ${_numkong_dispatch_srcs})
         target_include_directories(numkong_dispatch PUBLIC ${numkong_SOURCE_DIR}/include)
         target_compile_definitions(numkong_dispatch PUBLIC NK_DYNAMIC_DISPATCH=1)
-        # The kernels gate on __AVX2__/__AVX512*__ at compile time and carry
-        # per-function `#pragma GCC target` attributes for the codegen, so the
-        # TU needs the baseline ISA macros of the build host. barch already
-        # builds at -march=native, and this stays consistent with that.
-        target_compile_options(numkong_dispatch PRIVATE -march=native)
+        # The kernels gate on -march, so x86-64-v3 would drop every AVX-512
+        # one. barch_numkong_probes turns on each one the compiler can emit;
+        # the dispatcher checks the CPU at run time - TODO 1034.
+        target_compile_options(numkong_dispatch PRIVATE -march=${BARCH_MARCH})
+        include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/numkong_probes.cmake)
+        barch_numkong_probes(numkong_dispatch ${numkong_SOURCE_DIR})
         set_target_properties(numkong_dispatch PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
             target_compile_definitions(numkong_dispatch PUBLIC NK_NATIVE_BF16=0)

@@ -48953,3 +48953,263 @@ Reverted. Lock tests, TSan and the full suite were not run, since nothing is lef
 
 The lesson for A/B work: run the control on the code under test, not on a build that
 carries other changes. The env switch turned the walk off but left its locking.
+
+## 979. barchd ships in the Linux releases [05-12-2026]
+
+The four Linux workflows (ubuntu22, ubuntu24, fedora, arch) already built barchd,
+because about 90 tests start one. Only the Python and Valkey modules went into the
+release. Windows already shipped barchd.exe.
+
+What changed:
+
+- Each Linux workflow now packs `barchd-<distro>-x86_64.tar.gz` with `barchd` and
+  `RUNBARCHD.md` as its `README.md`. A new step publishes it on a tag, the same way
+  as the other two archives.
+- `RUNBARCHD.md` is new. It covers unpacking, checking libraries with `ldd`,
+  `--port`, `--dir`, `--bind`, connecting with redis-cli, stopping, `-c` and
+  `BARCH_<NAME>` settings, and three start errors.
+- `README.md` has a Linux releases section next to the Windows one.
+
+Checked locally: packed the release barchd the same way, unpacked it, ran the
+README steps. SET and GET work. A second barchd on the same `--dir` exits 1 with
+"is held by another barch process". A missing `--dir` exits with "cannot work in
+... No such file or directory", so the README tells you to create it. SIGTERM saves:
+the key was back after a restart. The workflows parse as YAML. They have not run in
+CI yet; the first tag will show it.
+
+Found on the way, not fixed: the Linux build uses `-march=native`. The release
+binaries carry the CPU features of the GitHub runner, so they can die with an
+illegal instruction on older CPUs. This hits `_barch.so` and `liblbarch.so` too.
+Windows avoids it with `BARCH_MARCH` (default `x86-64-v3`). The README names the
+symptom and says to build from source.
+
+Runtime libraries differ by distro. Ubuntu links the system OpenSSL; Fedora and Arch
+build OpenSSL statically. The MySQL and PostgreSQL clients are linked only when the
+build machine has them, so `ldd` is the honest check.
+
+## 980. BARCH_MARCH for the Linux build, x86-64-v3 in the releases [05-12-2026]
+
+The Linux build hard-coded `-march=native` (found in DONE 979). Release binaries
+carried the CPU features of the GitHub runner.
+
+What changed:
+
+- `CMakeLists.txt` has a `BARCH_MARCH` cache string, default `native`. It drives
+  the global C++ flags and NumKong's dispatch library, which were the only two
+  places that set `-march`. win32/ already had the same option.
+- The four Linux workflows (ubuntu22, ubuntu24, fedora, arch) configure with
+  `-DBARCH_MARCH=x86-64-v3`. Their tests now run on the same build they ship.
+- `README.md` names the option under the Linux build. `RUNBARCHD.md` says the
+  release needs AVX2.
+
+Checked with a Release build at x86-64-v3, configured offline against a copy of
+cmake-build-release's `_deps` (bwrap --unshare-net, FETCHCONTENT_FULLY_DISCONNECTED),
+so nothing was downloaded. barchd, `_barch.so` and `liblbarch.so` built. The short
+set passed, 174 of 174, with `BARCH_VEC_ISA=avx2` to force the non-AVX-512 vector
+kernels.
+
+What the prediction got wrong: "no AVX-512 in it" is false, and that's fine. The
+native build has about 138k zmm instructions per binary; the v3 build has about
+78k, in 64 functions. All of them sit behind a runtime CPU check: barch_vec's
+`isa_avx512` kernels (chosen in `pick()` by `__builtin_cpu_supports`), OpenSSL's
+assembly, and simdjson's icelake implementation. None of them is outside those.
+
+The cost: NumKong's dispatch library gates kernels on compile-time `__AVX512*__`
+macros, so at v3 its AVX-512 kernels are compiled out, even on a CPU that has
+AVX-512. Release builds lose those; local native builds keep them. Not measured.
+
+A first try put no space between `-march=${BARCH_MARCH}` and `-Wanalyzer-malloc-leak`.
+fmt failed with "bad value 'x86-64-v3-Wanalyzer-malloc-leak'". Fixed.
+
+Not run here: a v3 binary on a CPU without AVX-512, and the CI jobs themselves.
+
+## 981. What x86-64-v3 costs NumKong, measured [05-12-2026]
+
+DONE 980 left this unmeasured. At v3, NumKong's dispatch library holds only
+serial and haswell kernels. At native on this Ryzen 9 7940HS (Zen 4) it also holds
+skylake, icelake and genoa ones (209, 98 and 40 symbols).
+
+Method: a C++ benchmark that makes the same calls as src/foreign/nk_luau.cpp
+(dot, euclidean, angular, reduce_moments; and matmul as matrix_matmul does it,
+copy B, pack, dots_packed). Built twice, at -march=native against
+cmake-build-release's libnumkong_dispatch.a and at x86-64-v3 against the v3
+build's. Pinned to core 4, best of 7 per run, three runs of each, alternated.
+Medians below; the spread across runs was a few percent. Kernel time only: a
+call from Luau adds its own overhead on top, which is the same for both.
+
+v3 time over native time (above 1 means v3 is slower):
+
+| call | f64 | f32 | f16 | bf16 |
+| --- | --- | --- | --- | --- |
+| dot, n=1536 | 1.15 | 1.77 | 1.85 | 3.52 |
+| euclidean, n=1536 | 2.11 | 1.77 | 1.70 | 3.10 |
+| angular, n=1536 | 1.23 | 1.67 | 1.63 | 2.71 |
+| moments, n=1536 | 1.06 | 1.36 | 1.87 | 3.41 |
+| dot, n=128 | 1.04 | 1.29 | 1.27 | 2.37 |
+| matmul 64x1024, k=1536 | 1.05 | 0.66 | 1.06 | 1.93 |
+
+So:
+
+- bf16 pays the most: 2-3.5x on vectors, 1.9x on matmul. Zen 4 has AVX-512 BF16
+  (the genoa kernels) and v3 has nothing like it.
+- f32 and f16 vectors are 1.3-1.9x slower. f64 is mostly within 15%, except
+  euclidean at 2.1x.
+- f32 matmul is 1.5x *faster* at v3. perf shows native runs
+  nk_dots_packed_f32_skylake and v3 runs nk_dots_packed_f32_haswell. On Zen 4 the
+  AVX-512 f32 GEMM is the slower of the two. That's NumKong's choice, not
+  barch's. An Intel CPU with full-width AVX-512 may show the opposite.
+- f64 and f16 matmul differ by 5-6%.
+
+Not measured: Intel CPUs, and the whole path through barchd and Luau.
+
+## 982. NumKong's AVX-512 kernels back in the x86-64-v3 build [05-12-2026]
+
+TODO 1034. DONE 981 showed that x86-64-v3 compiled out every AVX-512 kernel
+in numkong_dispatch. NumKong ran 1.3-3.5x slower on an AVX-512 CPU.
+
+### Why they were gone
+
+Each kernel has its own `#pragma GCC target`, so the compiler can emit it at
+any -march. The kernel is only compiled when its `NK_TARGET_<ISA>` gate is on.
+types.h turns a gate on from the `__AVX512*__` macros, and -march=x86-64-v3
+defines none of them.
+
+### The fix
+
+CMakeLists.txt does what NumKong's own portable build does. For each x86
+ISA it compiles NumKong's probe source with that ISA's flags. When the probe
+compiles, it adds `NK_TARGET_<ISA>=1`, PRIVATE to numkong_dispatch. The list
+of ISAs, flags and probe files is read from NumKong's
+`cmake/nk_x86_isa_probes.cmake`, so a NumKong bump brings new ISAs in with no
+second list to edit. Only passing gates are set. A failing gate stays
+automatic, so the GCC < 12 `NK_TARGET_SAPPHIREAMX=0` doesn't clash. Its probe
+needs -mavx512fp16 and fails there anyway. It only runs on x86_64 and only
+when the probe file exists. Configure prints the ISAs it found.
+
+With GCC 13 the probes pass for haswell, skylake, icelake, genoa, sapphire,
+sapphireamx, graniteamx, turin, alder and sierra. diamond (AVX10.2) fails.
+
+### Kernels in libnumkong_dispatch.a (nm, t and T)
+
+| ISA | v3 before | v3 now | native (Zen 4) |
+| --- | --- | --- | --- |
+| serial | 409 | 409 | 409 |
+| haswell | 285 | 285 | 285 |
+| skylake | 0 | 209 | 209 |
+| icelake | 0 | 98 | 98 |
+| genoa | 0 | 40 | 40 |
+| sapphire | 0 | 12 | 0 |
+| sapphireamx | 0 | 65 | 0 |
+| graniteamx | 0 | 16 | 0 |
+| turin | 0 | 5 | 0 |
+| alder | 0 | 49 | 0 |
+| sierra | 0 | 38 | 0 |
+
+The v3 library is now a superset of the native one. It also has Intel kernels
+that a native build on Zen 4 never had.
+
+### Speed
+
+The same benchmark as DONE 981, three alternating rounds on core 4, best of
+each. The figures are v3/native time ratios:
+
+| call | f64 | f32 | f16 | bf16 |
+| --- | --- | --- | --- | --- |
+| dot, n=1536 | 1.01 | 1.04 | 1.05 | 1.01 |
+| euclidean, n=1536 | 1.02 | 1.00 | 1.02 | 0.96 |
+| angular, n=1536 | 1.01 | 1.01 | 1.02 | 0.99 |
+| moments, n=1536 | 1.00 | 1.00 | 1.02 | 1.00 |
+| dot, n=128 | 1.00 | 1.02 | 1.01 | 0.95 |
+| matmul 64x1024, k=1536 | 1.00 | 1.00 | 1.00 | 1.00 |
+
+Everything is within noise of native. The f32 matmul that was 0.66 in DONE
+981 is back to 1.00. v3 now picks nk_dots_packed_f32_skylake like native,
+which is the slower kernel on Zen 4. That's NumKong's choice.
+
+### Safety
+
+- objdump of the v3 library shows zmm registers, k masks, xmm16-31, VNNI,
+  BF16, FP16, AMX tile and VP2INTERSECT instructions only in functions
+  named `_skylake`, `_icelake`, `_genoa`, `_sapphire`, `_sapphireamx`,
+  `_graniteamx`, `_turin`, `_alder` and `_sierra`, and one `_alder.part.0`
+  split. The `_haswell` hits were `vcvtps2ph`, which is F16C and part of v3.
+  serial, haswell and the dispatch code have none.
+- The dispatcher (capabilities.h) picks a kernel from CPUID bits per ISA and
+  asks Linux for AMX tile state with arch_prctl before it uses AMX.
+- It does not check XCR0. A VM that reports AVX-512 in CPUID but has not
+  enabled zmm state would get SIGILL. A native build on such a host has the
+  same problem, so this is not new. It's upstream's.
+
+### Tests
+
+The scratch v3 tree (offline, Ninja Release, -DBARCH_MARCH=x86-64-v3):
+TestNkLuau and the TestVec* tests pass. The short set passes 174/174 with
+BARCH_VEC_ISA=avx2.
+
+Not tested: a CPU without AVX-512, which would show the dispatcher falling
+back to haswell kernels. There is no SDE here. Not measured: Intel CPUs.
+
+## 983. NumKong's ISA probes in the win32 build [05-12-2026]
+
+TODO 1035. The win32 build has defaulted to -march=x86-64-v3 since it was
+written, so its numkong_dispatch had no AVX-512 kernels either (DONE 981).
+
+### The change
+
+The probe loop from DONE 982 moved out of CMakeLists.txt into
+`cmake/numkong_probes.cmake` as `barch_numkong_probes(target source_dir)`.
+CMakeLists.txt and win32/CMakeLists.txt both include it and call it on
+numkong_dispatch, so there is one copy. Inside a function,
+CMAKE_REQUIRED_FLAGS is local, so the save and restore are gone. It returns
+early off x86_64 (CMAKE_SYSTEM_PROCESSOR x86_64, AMD64 or amd64, which covers
+the cross toolchain and native MSYS2). It warns and returns if NumKong ever
+drops nk_x86_isa_probes.cmake.
+
+### Cross build
+
+Built from win32/ with Ubuntu's mingw-w64 GCC 13 posix, offline in bwrap,
+on a copy of an earlier session's _deps. OpenSSL from current MSYS2 needs
+the local `stat64i32` shim (CMAKE_CXX_STANDARD_LIBRARIES), which is a quirk of
+the local kit and not of this change.
+
+- The probes pass for the same ten ISAs as on Linux.
+- The kernel counts in libnumkong_dispatch.a match the Linux v3 build exactly:
+  serial 409, haswell 285, skylake 209, icelake 98, genoa 40, sapphire 12,
+  sapphireamx 65, graniteamx 16, turin 5, alder 49, sierra 38.
+
+### Stack alignment
+
+The risk was GCC bug 54412: Win64 only promises a 16-byte stack, and GCC
+can emit aligned 32/64-byte spills there. objdump of the Windows library
+shows no aligned ymm/zmm access to (%rsp) or (%rbp) at all. Every wide stack
+access is vmovdqu*, vmovups or vmovupd, which don't fault on alignment. No
+function realigns rsp, and none needs to. This only covers this compiler. A
+different MinGW GCC could choose differently. Re-run the scan in this entry
+after a toolchain change.
+
+### Under wine (Zen 4)
+
+- TestNkLuau and TestSimdjsonLuau pass through win32/run_tests.py against
+  the new barchd.exe and _barch.pyd.
+- A small program linked to the Windows library shows the dispatcher sees
+  haswell, skylake and genoa. It picks skylake for f32 and f64 dot and
+  dots_packed, and genoa for bf16. nk_dot_bf16 of 64 ones by 64 twos gives
+  128.
+
+Not tested: real Windows, and a CPU without AVX-512 (the haswell fallback).
+
+## 984. win32 README on the AVX-512 kernels [05-12-2026]
+
+TODO 1036. win32/README.md now says two things.
+
+- Under "Running it", after the AVX2 requirement: AVX2 is the floor. The
+  NumKong code behind Luau's `nk` library has AVX-512, AMX and AVX-VNNI
+  kernels too, picks the best one for the CPU at start, and on an AVX-512 CPU
+  runs as fast as a native build (DONE 982, DONE 983).
+- Under "How the port is put together": NumKong's kernels follow -march, so
+  `cmake/numkong_probes.cmake` turns them on. Configure prints the list. GCC
+  bug 54412 is the Windows stack alignment risk. GCC 13 emits only unaligned
+  wide stack moves. Re-run the scan in DONE 983 after a toolchain change.
+
+The README also ships in the Windows release zips as README.md, so users see
+the first point.

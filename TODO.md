@@ -4240,3 +4240,15 @@
 1029. [Done] ART prefetch for pipelined SETs: built, slower, reverted [04-12-2026] Nr 977 930eb0e
 
 1030. [Done] Reader spin before a writer sleeps: no gain on HEAD, reverted [04-12-2026] Nr 978 930eb0e
+
+1031. [Done] barchd ships in the Linux releases with RUNBARCHD.md [05-12-2026] Nr 979 49a7484
+
+1032. [Done] BARCH_MARCH for the Linux build, x86-64-v3 in the releases [05-12-2026] Nr 980 49a7484
+
+1033. [Done] NumKong at x86-64-v3 against native, measured [05-12-2026] Nr 981 49a7484
+
+1034. [Done] NumKong's AVX-512 kernels back in the x86-64-v3 build [05-12-2026] Nr 982 49a7484
+
+1035. [Done] NumKong's ISA probes in the win32 build [05-12-2026] Nr 983 49a7484
+
+1036. [Done] win32 README on the AVX-512 kernels [05-12-2026] Nr 984 49a7484

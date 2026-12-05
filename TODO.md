@@ -4234,3 +4234,9 @@
 1026. [Done] Optimize 1:10 W:R GET hot path from perf profile [04-12-2026] Nr 974 65fd740
 
 1027. [Done] TestTxList's listed_now let a handshake timeout through [04-12-2026] Nr 975 c21114b
+
+1028. [Done] io_uring socket buffers, receive buffer size, RECV_ZC: tried, reverted [04-12-2026] Nr 976 930eb0e
+
+1029. [Done] ART prefetch for pipelined SETs: built, slower, reverted [04-12-2026] Nr 977 930eb0e
+
+1030. [Done] Reader spin before a writer sleeps: no gain on HEAD, reverted [04-12-2026] Nr 978 930eb0e

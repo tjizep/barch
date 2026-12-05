@@ -48835,3 +48835,121 @@ never answers. The old code escaped with "TimeoutError Timeout reading from sock
 The new one retried every try and ended with its own AssertionError. TestTxList passed
 3 runs on io_uring and 3 on asio (BARCH_IO_URING=0). Linux can't force the Windows
 thread pick, so the CI run is the real check.
+
+## 976. Socket buffers, bigger receive buffers and RECV_ZC for io_uring: tried, reverted [04-12-2026]
+
+Asked: set SO_SNDBUF and SO_RCVBUF to about 2 MB on io_uring sessions, try
+IORING_OP_RECV_ZC, and later, from a list aimed at 256 KB frames, 32 or 64 KB
+provided buffers.
+
+What was done, then reverted on request:
+- server.cpp set both buffers to 2 MB on each io_uring socket, TCP and Unix. ss showed
+  rb4194304 and tb4194304 on a live connection (the kernel doubles the value). A set
+  SO_RCVBUF also turns off TCP autotuning, which here goes to 32 MB (tcp_rmem).
+- uring_io.cpp took a BARCH_URING_RECV_KB knob for the provided buffer size (16 KB).
+Neither was benchmarked. The user reverted them first, because the premise was off:
+50 pipelined 64 byte values are about 3.2 KB, not 320 KB. On the wire that is about
+2.3 KB of GETs and 3.5 KB of replies per connection per round trip. One 16 KB buffer
+holds a whole batch, and the default socket buffers (rmem_default 208 KB) never fill.
+So neither change could help the 64 byte benchmark.
+
+RECV_ZC can't be used on this machine. A probe (liburing 2.11, kernel 7.1) found the
+opcode supported, but io_uring_register_ifq fails with EPERM without CAP_NET_ADMIN.
+Even as root there is no queue to register: lo has no hardware queue, and the only NIC
+is mt7921e Wi-Fi, which ethtool says has no TCP data split. It only works for TCP
+that arrives from a NIC with header split and flow steering, so loopback and Unix
+socket traffic never gets it.
+
+A second list, for small values, was checked against uring_io.cpp. All of it was
+already there:
+- one send per batch: the session coalesces replies into one buffer and send_op
+  sends it with one IORING_OP_SEND, resubmitting only a short write. No SEND_ZC.
+- submissions batched: get_sqe only queues. The loop sends them all with one
+  io_uring_submit_and_get_events or submit_and_wait per pass, across every connection
+  on that ring.
+- SINGLE_ISSUER and DEFER_TASKRUN, multishot receive into a ring of 256 x 16 KB
+  provided buffers, IOSQE_FIXED_FILE through registered files, TCP_NODELAY on accept.
+Not taken:
+- SQPOLL: the kernel refuses it together with DEFER_TASKRUN, and it burns a core per
+  ring (4 rings here) spinning, which barchd's shard work needs.
+- CQE32: it makes each completion 32 bytes for ops that need more room (zcrx,
+  NVMe passthrough). Receives and sends don't, so it only doubles CQ memory.
+
+The full test suite run for the 2 MB change was stopped part way, since the change
+was reverted. barchd was rebuilt from the reverted source.
+
+## 977. Prefetch the ART for pipelined SETs: built, measured, reverted [04-12-2026]
+
+TODO 1029. An ordered fill runs well below an unordered one, and perf puts about 20%
+of it in resolve_read_node and basic_resolve, mostly the miss on each node's type
+byte. The idea was to walk a run of pipelined SETs down their trees together, one
+level a pass, so the misses overlap.
+
+What was built:
+
+- `art::prefetch_cursor`, `art::prefetch_start` and `art::prefetch_step`. Each step
+  reads the node the last step prefetched, finds the child for the key's next byte
+  and prefetches it: a node with write intent, a leaf for reading.
+- `node::child_address`, which gives a child's address without reading the child.
+- `abstract_shard::prefetch_tree`, which filters the key and starts the walk.
+- In `prefetch_set_run`, each shard of the run is read locked once and held until
+  every walk is done, since the walks hold addresses into the trees.
+- treewalktest: for 30000 held keys of every shape (long shared prefixes, binary,
+  numbers) the walk ends on the key's own leaf. For missing keys it stops and finds
+  nothing. It failed on all 30000 with the prefix step taken out.
+
+The fill (10M 64 byte keys, 373 shards, 6 threads x 16 connections, pipeline 50,
+ordered, no hybrid), same build, the walk switched off and on by an env var:
+
+| | ops/s | context switches | CPU s |
+|---|---|---|---|
+| walk off | 3.49M | 56K | 22.6 |
+| walk on | 2.88M | 509K | 24.8 |
+
+16% slower. Two things cost it:
+
+1. The read locks. A writer that finds a reader sleeps on the lock's condition
+   variable. Holding up to 16 shard read locks through the walk put writers on the
+   other io threads to sleep, and a sleeping writer stalls every connection on its
+   thread. Context switches went up 9 times.
+2. The walk itself. prefetch_set_run rose to 7.7% of the profile. resolve_read_node
+   in the insert fell by about 4 points, but the top levels were in cache already,
+   and the walk pays the full resolve for every level, so only the last one or two
+   levels saved anything.
+
+With the writer spinning for readers before it sleeps (below), the walk still lost:
+3.40M on against 3.58M off. So the walk costs more than it saves, and it was
+reverted. The diff is kept in the session scratchpad, which a reboot clears.
+
+What looked like a second finding was wrong. On the walk build, a bounded spin in
+`take_unique_for` (cpu_pause on readers_drained before the condition variable wait)
+seemed to lift the unordered fill 12% and cut context switches from 170K to 12K. That
+build held every shard's read lock until the end of the run, unordered shards too,
+which is what put the writers to sleep. HEAD locks and unlocks per key, and with it
+the unordered fill already runs at 5.9M with 11K context switches, spin or not.
+DONE 978 has the numbers. For the same reason the "machine ran slower" note was wrong:
+the 5.4M control ran on the walk build.
+
+## 978. A spin for readers before a writer sleeps: not worth it, reverted [04-12-2026]
+
+TODO 1030. DONE 977 measured a bounded spin in `take_unique_for` on readers_drained,
+before the condition variable wait, as a 12% gain on the unordered fill. Added it for
+real, with the count overridable for the A/B, and measured on HEAD's code.
+
+Fill, 10M 64 byte keys, 373 shards, 6 threads x 16 connections, pipeline 50:
+
+| spins | unordered ops/s (2 runs) | context switches | ordered ops/s |
+|---|---|---|---|
+| 0 | 5.94M / 5.91M | 11K / 12K | 3.63M |
+| 256 | 5.75M / 5.87M | 12K / 13K | 3.61M |
+| 1024 | 5.93M / 5.86M | 13K / 13K | - |
+| 2048 | 5.86M / 5.89M | 12K / 12K | 3.65M |
+
+No difference. The 170K context switches in DONE 977 came from the walk build, which
+held every shard's read lock until the end of the SET run. HEAD's prefetch_set_run
+holds one shard's lock for one key's prefetch, too briefly for writers to find it
+often. Writers rarely wait on readers in this load, so there is nothing to spin for.
+Reverted. Lock tests, TSan and the full suite were not run, since nothing is left.
+
+The lesson for A/B work: run the control on the code under test, not on a build that
+carries other changes. The env switch turned the walk off but left its locking.

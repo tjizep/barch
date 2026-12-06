@@ -6,13 +6,6 @@
 [![Fedora CI](https://github.com/tjizep/barch/actions/workflows/fedora.yml/badge.svg)](https://github.com/tjizep/barch/actions/workflows/fedora.yml)
 [![coverage](https://tjizep.github.io/barch/coverage.svg)](https://github.com/tjizep/barch/actions/workflows/ubuntu24-coverage.yml)
 
-`BARCH` is a low-memory, dynamically configurable, constant access time ordered cache similar to [valkey](https://valkey.io/) and redis
-
-Additionally, it has an embedded server+client for python which can reduce read latency to micro-seconds.
-It implements the Z* (OrderedSet), H* (HashSet) and key value API's available in redis.
-Each [release](https://github.com/tjizep/barch/releases) has prebuilt x86_64 downloads for Linux and Windows.
-See [Installation and Running](#installation-and-running).
-A demo ubuntu 22.04 docker image is available at teejip/barch:v0.4.2.6b
 
 ### Docs 
 *[Documentation for API's](https://tjizep.github.io/barch)*

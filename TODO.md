@@ -4272,3 +4272,7 @@
    the hook asks `HTTP STATUS`, which says "stopped" until HTTP starts. It
    must still fail on the old order, and pass on Linux and under wine.
 1048. [Done] TestRangeDepends pins its second source instead of waiting [05-12-2026] Nr 995 5ca6536
+1049. [Done] Docs site states the HTTP ssl option's rules [06-12-2026] Nr 996 4174695
+1050. [Done] HTTP STATUS says ssl=TLS for a cert with no proto [06-12-2026] Nr 998 4174695
+
+1051. [Done] Add "What BARCH is" and "How it can be used" summary to README.md [06-12-2026] Nr 997 4174695

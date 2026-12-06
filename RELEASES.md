@@ -73,7 +73,8 @@
 9. Many data races found by TSan in the tree, the allocator, the statistics and the latches.
 10. A GCC 13 miscompile under TSan in the AVX-512 i16 compare.
 11. Tests use no sleeps or timing thresholds. Configure pins its dependencies.
-
+12. HTTP Server startup race/sequence violation.
+    
 # Release v0.5.7b 2026-05-09
 
 ## New Features

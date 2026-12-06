@@ -2981,6 +2981,10 @@ else()
             add_test(NAME TestHttpHarden
                     COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/httphardentest.py
                     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+            # HTTPS, and STATUS reporting it with no ssl.proto - TODO 1050
+            add_test(NAME TestHttps
+                    COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/httpstest.py
+                    WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
             # a service() table that raises as it is read - TODO 871
             add_test(NAME TestServiceRead
                     COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/servicereadtest.py

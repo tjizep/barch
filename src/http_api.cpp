@@ -70,6 +70,17 @@ std::string lower_copy(std::string s) {
     return s;
 }
 
+/**
+ * The ssl= line of HTTP START and HTTP STATUS. A cert turns TLS on; proto only
+ * names it. STATUS used to read proto alone and said off for a TLS listener
+ * with no proto - TODO 1050.
+ */
+std::string ssl_line(const std::string& cert, const std::string& proto) {
+    if (cert.empty())
+        return "ssl=off";
+    return "ssl=" + (proto.empty() ? std::string("TLS") : proto);
+}
+
 bool is_http_kind(const barch::foreign::http_route& r) {
     if (r.kind == "http")
         return true;
@@ -2110,7 +2121,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
 
     reply.push_back("port=" + std::to_string(port));
     reply.push_back("bind=" + bind);
-    reply.push_back(std::string("ssl=") + (ssl_cert.empty() ? "off" : (ssl_proto.empty() ? "TLS" : ssl_proto)));
+    reply.push_back(ssl_line(ssl_cert, ssl_proto));
     for (const auto& r : server->routes) {
         std::string line = r.name + " " + r.route;
         for (size_t i = 0; i < r.methods.size(); ++i) {
@@ -2154,7 +2165,7 @@ int status_space_http(caller& call, const barch::key_space_ptr& space) {
     call.start_array();
     call.push_string("port=" + std::to_string(server->port));
     call.push_string("bind=" + server->bind);
-    call.push_string(std::string("ssl=") + (server->ssl_proto.empty() ? "off" : server->ssl_proto));
+    call.push_string(ssl_line(server->ssl_cert, server->ssl_proto));
     call.push_string("vms=" + std::to_string(pool_size));
     call.push_string("executing=" + std::to_string(executing));
     call.push_string("idle=" + std::to_string(idle));

@@ -49419,3 +49419,74 @@ is what the section tests, and the read-through check after it is unchanged.
 
 Verified: release build passes (([0, 0, 0], [3, 3, 3])). TSan build passes 3
 of 3 under setarch -R with the same layouts. Changed: test/rangedependstest.py.
+
+## 996. The HTTP `ssl` option row on the docs site states its rules [06-12-2026]
+
+TODO 1049. The `ssl` row in the `kind = "http"` table of docs/index.html said
+only what `cert` and `key` accept. A user could not tell from it how to set up
+HTTPS, or why `HTTP START` refused a setup.
+
+What was found, from src/http_api.cpp and src/foreign/crow_luau.cpp:
+
+- `cert` and `key` take a path, inline PEM, or a zero-argument function
+  returning a string. The row already said this.
+- An inline `cert` is loaded with its `key` as an inline buffer. A file `cert`
+  is loaded with `key` as a path. Mixing the two forms fails.
+- With no `key`, a file `cert` must also hold the private key.
+- `proto` is a label. Without `cert`, `HTTP START` fails with
+  `ssl.proto set but ssl.cert is empty`.
+- The first declaration that sets each field wins for the whole listener.
+- Builds without OpenSSL refuse `ssl` with `HTTP ssl is not built`.
+- A load failure stops `HTTP START` with `HTTP ssl: ` and the OpenSSL error.
+
+The row now states each of these.
+
+The difference from the plan: the docs were already there. The first look
+only searched docs/*.md and missed index.html. The check also turned up a bug:
+`HTTP STATUS` builds its `ssl=` line from `proto` alone (http_api.cpp:2157).
+With `cert` set and no `proto`, it reports `ssl=off` while TLS runs. `HTTP
+START` reports `TLS` for the same setup. The docs leave STATUS's `ssl` line
+undescribed until that is fixed.
+
+Changed: docs/index.html.
+
+## 997. Add "What BARCH is" and "How it can be used" summary to README.md [06-12-2026]
+
+TODO 1051. Added concise "What BARCH is" and "How it can be used" sections to
+`README.md` directly after the documentation link, summarizing the hybrid
+ART+hash engine, RESP2/RESP3 compatibility, parallel shard restarts,
+transactions, Luau services/Git sync, CDC/foreign sources, and embedded/Valkey
+module modes.
+
+Changed: README.md.
+
+
+## 998. HTTP STATUS reports ssl=TLS for a listener with a cert and no proto [06-12-2026]
+
+TODO 1050. `HTTP STATUS` built its `ssl=` line from `ssl.proto` alone. A
+listener with `ssl.cert` and no `proto` ran HTTPS, but STATUS said `ssl=off`.
+`HTTP START` read the cert first and said `TLS` for the same listener.
+
+What was found: the bug was as described, and only in STATUS. Both loading
+paths had it, cert files and inline PEM. A cert with a `proto` showed the
+proto in both replies, so only the no-proto case differed.
+
+The fix: one function, `ssl_line(cert, proto)` in src/http_api.cpp, builds
+the line for START and STATUS. No cert gives `ssl=off`, a cert gives
+`ssl=<proto>`, and `TLS` when there is no proto.
+
+The test: test/httpstest.py, registered as TestHttps. It starts the listener
+four ways: plain, cert files, cert files with a proto, and inline PEM. Each
+time it checks that START and STATUS give the same `ssl=` line, and it fetches
+a page over HTTPS. This is the first test that serves HTTPS at all. It skips
+when there is no openssl to make a certificate. On the old code it failed in
+the two no-proto cases (STATUS said `ssl=off`), and the HTTPS fetches passed.
+With the fix it passes. TestHttpLuau, TestHttpSpace, TestHttpReload,
+TestHttpHarden, TestHttpPark, TestWebsocket, TestPackage and TestService still
+pass. Release build only.
+
+Crow logs "Could not start adaptor: stream truncated" once per HTTPS fetch.
+The test client closes without a TLS close_notify, and the fetch still
+succeeds.
+
+Changed: src/http_api.cpp, test/httpstest.py, CMakeLists.txt.

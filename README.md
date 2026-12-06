@@ -17,6 +17,17 @@ A demo ubuntu 22.04 docker image is available at teejip/barch:v0.4.2.6b
 ### Docs 
 *[Documentation for API's](https://tjizep.github.io/barch)*
 
+### What BARCH is
+
+BARCH is a sharded, in-memory key-value and ordered data server that speaks RESP2 and RESP3, so existing Redis clients and `redis-cli` work out of the box. Keys live in a hybrid adaptive radix trie (ART) and hash index, giving constant-time point lookups alongside sorted `RANGE` queries, exact `COUNT` without scanning values, secondary indexes, and non-blocking `KEYS`. Data persists to sharded files that load in parallel on startup for fast warm restarts, with optional per-space append-only logging (AOF), memory-mapped arenas, and zstd dictionary compression.
+
+### How it can be used
+
+- **Standalone cache and data server (`barchd`):** Run a single-binary server with serializable and pessimistic transactions (`BEGINTX`/`COMMITTX`, `MULTI`/`EXEC`, key and range locks), built-in file (`FS`) and transactional graph (`GRAPH`) stores, and optional Raft replication for multi-node clusters.
+- **Programmable backend with Luau:** Store sandboxed Luau functions (with `--!native` AOT compilation, `simdjson`, and SIMD vector/matrix libraries) to expose custom RESP commands, HTTP and WebSocket routes, durable queues, and cron jobs—synced directly from a Git repository.
+- **Database cache and CDC target:** Keep keyspaces current from Postgres, RDS, or Aurora via Debezium CDC, or configure coalesced read-through foreign sources to fill cache misses without stampedes.
+- **Embedded in-process store:** Use the Python module for sub-microsecond local reads (standalone or synced with a remote `barchd`), or load BARCH as a Valkey module on Linux.
+
 ### Advantages of the embedded L1 server
 
 - far lower read latency (sub micro-second instead of milli-seconds)

@@ -131,9 +131,10 @@ try:
 
     run("plain", "", "ssl=off", False)
     # the case TODO 1050 is about: TLS runs, and no proto names it
-    run("cert files", 'ssl = { cert = "%s", key = "%s" },' % (cert, key), "ssl=TLS", True)
+    # long strings, so a Windows path keeps its backslashes - TODO 1052
+    run("cert files", 'ssl = { cert = [[%s]], key = [[%s]] },' % (cert, key), "ssl=TLS", True)
     run("cert files and proto",
-        'ssl = { cert = "%s", key = "%s", proto = "TLSv1.3" },' % (cert, key),
+        'ssl = { cert = [[%s]], key = [[%s]], proto = "TLSv1.3" },' % (cert, key),
         "ssl=TLSv1.3", True)
     # inline PEM takes the other loading path; STATUS must agree there too
     pem_cert, pem_key = open(cert).read(), open(key).read()

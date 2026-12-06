@@ -83,11 +83,15 @@ SPACE = "poppark_" + str(int(time.time()))
 
 class Raw:
     """one connection, each reply read whole, so a reply too many shows"""
+    # connections not yet closed. The server should hold one session for each
+    open = 0
 
     def __init__(self):
         # the deadline only stops a broken server hanging the test
         self.s = socket.create_connection(("127.0.0.1", PORT), timeout=120)
         self.buf = b""
+        self.closed = False
+        Raw.open += 1
         self.ask("USE", SPACE)
 
     def send(self, *args):
@@ -131,6 +135,9 @@ class Raw:
         return bool(self.buf) or bool(select.select([self.s], [], [], 0)[0])
 
     def close(self):
+        if not self.closed:
+            self.closed = True
+            Raw.open -= 1
         self.s.close()
 
 
@@ -178,6 +185,16 @@ def settle():
 
 def blocked():
     return int(admin.execute_command("INFO", "CLIENTS")["blocked_clients"])
+
+
+def sessions():
+    """open RESP sessions; one drops once its session is destroyed"""
+    return int(admin.execute_command("INFO", "SERVER")["redis_sessions"])
+
+
+def wanted():
+    """the sessions this test still has open: each open Raw, and admin's one"""
+    return Raw.open + 1
 
 
 def wait_blocked(n):
@@ -376,10 +393,17 @@ try:
         c.send("BLPOP", "g1", "0")
         c.close()
     release()
-    # the bound only decides how long a failure takes to show
+    # blocked() reads base + 1 before the closed clients are handled at all, so
+    # it can't say when they're done - a late one made it 2 under TSan, TODO
+    # 1052. A session's gauge drops in its destructor, after its blocks are
+    # erased. So wait until only this test's open connections have sessions.
+    # A count taken before the case is no good: sessions closed in earlier
+    # cases go at any time. The bound only decides how long a failure takes
+    # to show
     end = time.time() + 10
-    while time.time() < end and blocked() != base + 1:
+    while time.time() < end and sessions() != wanted():
         time.sleep(0.01)
+    check(sessions() == wanted(), "the closed clients are gone (%d, want %d)" % (sessions(), wanted()))
     got = blocked()
     check(got == base + 1, "only the open waiter is still blocked (%d, want %d)" % (got, base + 1))
     admin.execute_command("LPUSH", "x1", "v")

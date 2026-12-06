@@ -49490,3 +49490,34 @@ The test client closes without a TLS close_notify, and the fetch still
 succeeds.
 
 Changed: src/http_api.cpp, test/httpstest.py, CMakeLists.txt.
+
+## 999. CI fixes: Windows TestHttps path quoting, TSan TestPopPark close race [06-12-2026]
+
+CI on 155f487 failed two tests.
+
+Windows TestHttps. httpstest.py put the cert and key paths into Luau
+`"..."` strings. A Windows path such as `D:\a\...` has backslashes, and
+Luau read them as escapes. HTTP START got a mangled path and could not open
+the file. The test now uses long strings `[[...]]`, which take backslashes
+as they are. Not run on Windows here; Linux release passes.
+
+TSan TestPopPark, "a client that blocks and closes at once". The wait
+looped until `blocked_clients` read base + 1. It reads that before the 32
+closing clients are handled at all, so the wait ended at once, and a late
+one under TSan made it 2. The plan was to take `redis_sessions` before the
+case and wait for it to drop by 32. That failed 7 of 10 runs on release
+(18 vs 21): sessions closed in earlier cases are destroyed lazily by the
+collector, at any time, so the count fell below the baseline. The fix
+counts the test's own connections instead. Raw keeps a count of open
+instances, and the case waits until `redis_sessions` equals that count
+plus admin's one connection, then checks it, then checks
+`blocked_clients`. A session's gauge drops in its destructor, after its
+blocks are erased, so the second check can no longer see a closing
+client. The 10 s bound only caps how long a failure takes to show.
+
+Release: TestPopPark 10 of 10, TestHttps passes. TSan tree: TestPopPark
+5 of 5 (test change only; barchd not rebuilt).
+
+The coverage job failure on 2caa741 was the badge push step, not a test.
+
+Changed: test/httpstest.py, test/popparktest.py.

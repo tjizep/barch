@@ -4276,3 +4276,4 @@
 1050. [Done] HTTP STATUS says ssl=TLS for a cert with no proto [06-12-2026] Nr 998 4174695
 
 1051. [Done] Add "What BARCH is" and "How it can be used" summary to README.md [06-12-2026] Nr 997 4174695
+1052. [Done] CI fixes: Windows TestHttps path quoting, TSan TestPopPark close race [06-12-2026] Nr 999 0b4fa5d

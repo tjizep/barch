@@ -631,8 +631,8 @@ try:
     # Keep-alive latency - TODO 234.
     #
     # Crow does not set TCP_NODELAY and its response leaves as two writes, so
-    # without the patch in cmake/crow_tcp_nodelay.cmake every request after the
-    # first on a connection waits ~40ms for a delayed ACK. That is invisible to
+    # without the TCP_NODELAY commit on our Crow fork's barch branch (TODO 1054)
+    # every request after the first on a connection waits ~40ms for a delayed ACK. That is invisible to
     # every other test here, because each one opens its own connection and the
     # first request on a connection is fast. Real clients keep the connection.
     print("keep-alive requests do not wait on a delayed ACK", flush=True)
@@ -656,7 +656,7 @@ try:
     # way. Generous on purpose: this is a latency floor, not a benchmark
     assert _worst < 20.0, (
         "a keep-alive request took %.1fms - TCP_NODELAY is not set on the accepted "
-        "socket, see cmake/crow_tcp_nodelay.cmake" % _worst)
+        "socket, see TODO 234 and the barch branch of tjizep/Crow" % _worst)
 
     # Templated routes - TODO 222.
     print("HTTP templated routes bind path segments and the query", flush=True)

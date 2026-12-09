@@ -602,7 +602,7 @@ shard changes one node's copy.
   below).
 - *logged*: changes a node's settings or what it derives from the data, not keys
   (TODO 669). The command goes in the space's log and every member runs it:
-  `KSOPTIONS`, `KSPACE OPTION SET`, `TRAIN`, `DICTIONARY SET`, `COMPRESS`,
+  `KSOPTIONS`, `KSPACE OPTION SET`, `DICTIONARY SET`, `COMPRESS`,
   `DECOMPRESS`, `INDEX CREATE`, `BUILD` and `DROP`, `SETF` and `REMF` (TODO 667),
   `KSPACE DEPENDS`, `RELEASE` and `DROP` (TODO 670), `BEGIN`, `COMMIT` and
   `ROLLBACK` (TODO 677), and `FOREIGN FAKE SET`, `DEL`, `FAIL`, `DELAY` and `RESET`
@@ -614,7 +614,9 @@ shard changes one node's copy.
   GET`, `INDEX LIST`, `CHAINS` and `FIND`, and `FUNCTIONS STATUS`, `COMMANDS`,
   `CRON`, `QUEUES` and `LIBRARIES`, and `FOREIGN FAKE QUERIES` and `PARTS`, which
   report on the node. A server command answers on any member: it needs no leader,
-  even when its categories say data (TODO 685). `ACL SETUSER` and `DEL` and `KSPACE
+  even when its categories say data (TODO 685). `TRAIN` is the exception: it runs
+  where it's sent, and only the leader takes it (TODO 1055, see below).
+  A follower answers `NOTLEADER`. `ACL SETUSER` and `DEL` and `KSPACE
   ACL` go in the cluster group's log (TODO 676, see Users below).
 - *local*: anything not in the table. A replicated space rejects it with `ERR <CMD>
   changes this node's copy only, so a space replicated with Raft refuses it`. No
@@ -691,8 +693,15 @@ commands again. Each is safe to run twice: a second `INDEX CREATE` answers that 
 index exists, `TRAIN` on a trained space answers 0, and the options, `COMPRESS` and
 `DECOMPRESS` end where they already are. A new logged command has to be safe this way.
 
-Training is deterministic, so every member trains the same dictionary from the same
-`TRAIN` calls. `COMPRESS` uses each member's own dictionary, which is the same one.
+Only the leader trains a dictionary (TODO 1055). It samples cold values in the
+background and takes `TRAIN`'s samples. A member that doesn't lead the space's first
+group takes no samples, and refuses `TRAIN` with `NOTLEADER`. When the leader's
+dictionary is done, it goes in the log as an entry of its own, and every member stores
+it as the entry applies, as for `DICTIONARY SET`. A refusal there is the same on every
+member. Before this, each member trained on its own cold values and stored what it got
+in its own copy. No two agreed, and a logged `DICTIONARY SET` failed on the members
+that held another. A `TRAIN` entry in a log from before then does nothing.
+`COMPRESS` uses each member's own dictionary, which is the same one.
 
 A member that copies a space from another node, from a snapshot or for a rebuild,
 gets the data but not the index paths. After the copy it builds each index again,
@@ -1288,8 +1297,8 @@ node leading its group runs it, through the log as the job's user
 
 **Once per entry.** A member that restarts applies its log again from its last
 snapshot, over files that may be ahead of it. Records are absolute, so that's fine for
-them, and the step 2a commands happen to be safe to repeat, except `TRAIN`, which adds
-samples. A function's increment isn't. So each command entry's run writes a meta key,
+them, and the step 2a commands happen to be safe to repeat. A function's increment
+isn't. So each command entry's run writes a meta key,
 `raft.ran`, holding the group's number and the entry's index, and an entry at or below
 it is skipped. That only works if the files hold all of a run or none of it:
 - a run counts as a cross-shard write (`note_cross_shard_write`), so no shard saves on
@@ -1297,10 +1306,11 @@ it is skipped. That only works if the files hold all of a run or none of it:
 - a whole space freeze that finds a run under way (`key_space::log_run`) lets its
   shards go and waits for it. A run that starts after the freeze took the shards
   can't write until it lets go.
-- a run that saves the space itself doesn't wait for itself: `TRAIN` keeps the
-  trained dictionary durably with a whole save, from inside its run. That save holds
-  part of the run, which is harmless for `TRAIN`, since running it again on a
-  trained space does nothing. A new logged command that saves has to be the same.
+- a run that saves the space itself doesn't wait for itself: a dictionary entry
+  (TODO 1055) or `DICTIONARY SET` keeps the dictionary durably with a whole save,
+  from inside its run. That save holds part of the run, which is harmless for them,
+  since storing the same dictionary again does nothing. A new logged command that
+  saves has to be the same.
 
 The first version held a lock across the run and had the freeze take it before the
 shards. Under load that waited on itself until NuRaft's request timeout: callers had
@@ -1418,8 +1428,8 @@ groups' own entries (`TestClusterSplitLog` saw three members with three digests)
   read. A batch whose writes are all in one group this node doesn't lead goes through
   that group's leader the same way;
 - a cached miss (TODO 685) is logged in the group that owns its key;
-- commands that change settings or derived state (`KSOPTIONS`, `TRAIN`, `COMPRESS`,
-  `DECOMPRESS`, `DICTIONARY SET`, `INDEX`, `KSPACE OPTION SET`, `DEPENDS`, `RELEASE`,
+- commands that change settings or derived state (`KSOPTIONS`, `COMPRESS`,
+  `DECOMPRESS`, `DICTIONARY SET` and the leader's trained dictionary, `INDEX`, `KSPACE OPTION SET`, `DEPENDS`, `RELEASE`,
   `DROP`) stay logged in the first group: they write no keys of the others;
 - `BEGIN`, `COMMIT`, `ROLLBACK`, `LOAD`, `RETRIEVE` and queues act on the whole space,
   and a split space has no one point in its log that every group shares. They go group

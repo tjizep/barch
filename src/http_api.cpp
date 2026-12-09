@@ -2101,6 +2101,16 @@ std::string start_space_http(const barch::key_space_ptr& space,
         if (!server->fail.empty())
             up = false;
     }
+    /*
+     * The probe and the sleeps order nothing. The port opens before run() has
+     * built Crow's server and its io contexts, and HTTP STOP reads both. Crow's
+     * start handshake takes a mutex on both sides, so after it a STOP sees what
+     * run() built. The bound only decides how long a failure takes to show -
+     * TODO 1053.
+     */
+    if (up && server->fail.empty() &&
+        server->app->wait_for_server_start(std::chrono::seconds(30)) == std::cv_status::timeout)
+        up = false;
     if (!up || !server->fail.empty()) {
         try {
             server->app->stop();

@@ -107,12 +107,38 @@ namespace {
             reply = std::move(done);
             return true;
         }
+        /*
+         * A dictionary the leader trained, stored by every member - TODO 1055. A
+         * refusal is an answer, not a failed entry: every member refuses the same.
+         */
+        if (words.at(0) == ::dictionary::log_word) {
+            auto done = std::make_shared<rpc_reply>();
+            std::string why;
+            if (words.size() != 2)
+                done->errors.emplace_back("ERR a dictionary entry with no dictionary");
+            else if (::dictionary::set(ks, art::value_type{words[1]}, why))
+                done->results.emplace_back(std::string("OK"));
+            else
+                done->errors.emplace_back("ERR " + why);
+            reply = std::move(done);
+            return true;
+        }
         std::string name = words.at(0);
         if (const auto colon = name.find_last_of(':'); colon != std::string::npos && colon + 1 < name.size())
             name = name.substr(colon + 1);
         std::string upper = name;
         for (auto& c : upper) c = (char) std::toupper((unsigned char) c);
         auto r = std::make_shared<rpc_reply>();
+        /*
+         * TRAIN went to the log before TODO 1055, and each member trained on its
+         * own. Now the leader trains and logs the dictionary, so an old entry does
+         * nothing here.
+         */
+        if (upper == "TRAIN" && name == words.at(0)) {
+            r->results.emplace_back((int64_t) 0);
+            reply = std::move(r);
+            return true;
+        }
         auto fi = barch::barch_functions->find(upper);
         if (fi != barch::barch_functions->end() && name.find('.') == std::string::npos) {
             r->code = sc.call(words, fi->second.call);

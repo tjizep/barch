@@ -6,6 +6,7 @@
 #include "composite.h"
 #include "sharded_store.h"
 #include "meta_keys.h"
+#include "cluster_hooks.h"
 
 #include <cerrno>
 #include <cstring>
@@ -240,6 +241,14 @@ void dictionary_compressor::clear() {
     count_dicts();
     sample_sizes.clear();
     training_samples.clear();
+}
+
+void dictionary_compressor::drop_samples() {
+    sample_sizes.clear();
+    sample_sizes.shrink_to_fit();
+    training_samples.clear();
+    training_samples.shrink_to_fit();
+    pending.clear();
 }
 
 dictionary_compressor::buffer_type dictionary_compressor::get_dictionary() {
@@ -593,6 +602,55 @@ static dictionary_compressor::buffer_type from_files(const dictionary_space& spa
     return d;
 }
 
+/*
+ * A Raft space's dictionary is trained by its leader alone, and reaches every
+ * member through the log - TODO 1055. Each member used to train on its own values
+ * and store what it got in its own copy, so no two members agreed, and a logged
+ * DICTIONARY SET was refused on the ones that held another.
+ *
+ * The leader of the space's first group, which is where the entry goes.
+ */
+static bool leads(const dictionary_space& space) {
+    const auto groups = space->raft_groups();
+    return !groups.empty() && groups[0]->leader();
+}
+
+static std::string not_leader(const dictionary_space& space) {
+    const auto groups = space->raft_groups();
+    if (groups.empty())
+        return "TRYAGAIN this space's raft group isn't bound here yet";
+    return groups[0]->not_leader();
+}
+
+/*
+ * The trained dictionary into the space's log. Every member stores it as the entry
+ * applies, this one too. A refusal there - another leader's got in first, or the
+ * files need another - is the same on every member, so the trained one goes. One
+ * that didn't commit is kept and tried again on the next tick.
+ */
+static void log_pending(const dictionary_space& space, dictionary_compressor& main,
+                        const dictionary_compressor::buffer_type& want) {
+    const std::string name = space->get_name();
+    if (!leads(space))
+        return;
+    barch::cluster::reply_ptr reply;
+    std::string why;
+    if (!barch::cluster::log_server_command(space, {dictionary::log_word, std::string(want.begin(), want.end())},
+                                            reply, why)) {
+        barch::err({"a dictionary trained for space", name, "is not in the log yet:", why});
+        return;
+    }
+    const std::string refused = reply ? reply->error() : std::string();
+    if (!refused.empty()) {
+        barch::err({"the log refused the dictionary trained for space", name, "-", refused});
+        std::lock_guard l(get_dc_mut());
+        if (main.pending == want)
+            main.pending.clear();
+        return;
+    }
+    barch::log({"space", name, "trained a dictionary and logged it, id", dictionary_compressor::id_of(want)});
+}
+
 namespace dictionary {
 
     art::value_type decompress(const std::string& space, const art::value_type& data) {
@@ -633,7 +691,11 @@ namespace dictionary {
         }
         // still training: this feeds it a sample and answers empty, which every
         // caller treats as "leave this value alone". A dictionary that's done waits
-        // in `pending` until it's stored in the space - see persist_pending
+        // in `pending` until it's stored in the space - see persist_pending. A
+        // follower in a Raft space takes none: its dictionary comes from the log -
+        // TODO 1055
+        if (!main.sampling.load(std::memory_order_acquire))
+            return {};
         std::lock_guard l(get_dc_mut());
         if (!main.is_dictionary_ready() && main.pending.empty()) {
             dictionary_compressor::buffer_type trained;
@@ -649,6 +711,11 @@ namespace dictionary {
 
     size_t train(const dictionary_space& space, art::value_type data) {
         const std::string name = space->get_name();
+        // a Raft space's dictionary is its leader's to train - TODO 1055
+        if (space->has_raft() && !leads(space)) {
+            ++statistics::exceptions_raised;
+            throw std::runtime_error(not_leader(space));
+        }
         {
             std::lock_guard l(get_dc_mut());
             auto& dc = get_main(name);
@@ -866,6 +933,10 @@ namespace dictionary {
             want = main.pending;
         }
         std::string err;
+        if (space->has_raft()) {
+            log_pending(space, main, want);
+            return;
+        }
         if (!store_durably(space, want, err)) {
             // kept, and tried again on the next tick
             barch::err({"a dictionary trained for space", name, "is not in use yet:", err});
@@ -874,6 +945,15 @@ namespace dictionary {
         take(name, want);
         barch::log({"space", name, "trained a dictionary and stored it, id",
                     dictionary_compressor::id_of(want)});
+    }
+
+    void set_sampling(const std::string& space, bool on) {
+        auto& main = get_main(space);
+        if (main.sampling.exchange(on, std::memory_order_acq_rel) == on || on)
+            return;
+        // samples taken while it led go: only the leader's count - TODO 1055
+        std::lock_guard l(get_dc_mut());
+        main.drop_samples();
     }
 
     uint32_t stamp(const std::string& space) {

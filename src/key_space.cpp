@@ -1608,7 +1608,8 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         auto mm = barch::get_max_module_memory();
         if (mm == 0)
             return false;
-        return statistics::memory_for_limit() >= (uint64_t) (mm * barch::get_pre_evict_thresh());
+        // the sweep's own count, so the two agree - TODO 1056
+        return statistics::memory_for_eviction() >= (uint64_t) (mm * barch::get_pre_evict_thresh());
     }
 
     size_t key_space::place(const aof::record& r, placed& how) {
@@ -2050,6 +2051,15 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             barch::err({"exception evicting files:", e.what()});
         }
 
+        // in a Raft space only the leader samples and trains - TODO 1055
+        if (!exiting) {
+            bool sample = !has_raft();
+            if (!sample) {
+                const auto groups = raft_groups();
+                sample = !groups.empty() && groups[0]->leader();
+            }
+            dictionary::set_sampling(get_name(), sample);
+        }
         // a dictionary trained under a shard's latch is stored here,
         // where none is held, and only then used - TODO 527. Not while
         // the process exits, like the saves below: storing one saves
@@ -2534,6 +2544,9 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             any = any || shard_raft[i] != nullptr;
         }
         raft_on.store(any);
+        // no samples until the tick finds this node leads it - TODO 1055
+        if (any)
+            dictionary::set_sampling(get_name(), false);
         return true;
     }
 

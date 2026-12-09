@@ -253,8 +253,10 @@ def index_lines(c):
 
 # one sample per logged command or subcommand - TODO 669: the commands to run on the
 # leader, in order, then what each member answers for itself afterwards, which has to
-# be the same everywhere. The leader's DICTIONARY GET is set back as it is, which
-# every member takes since each trained the same one
+# be the same everywhere. TRAIN isn't logged since TODO 1055: the leader trains and
+# logs the dictionary, so it's here for what every member answers after it. The
+# leader's DICTIONARY GET is set back as it is, which every member takes since each
+# has that one
 LOGGED = [
     ("KSOPTIONS", [["KSOPTIONS", "SET", "UNORDERED"], ["KSOPTIONS", "SET", "ORDERED"]],
      lambda n: n.client(SPACE).execute_command("KSPACE", "OPTION", "GET", "ORDERED")),
@@ -439,6 +441,16 @@ try:
             if not same:
                 print("    answers: %s" % [str(g)[:80] for g in got])
         check(same, "%s ran on every member" % name)
+
+    print("only the leader trains a dictionary - TODO 1055")
+    # TRAIN runs where it's sent now, not from the log. A follower that took it
+    # would train a dictionary of its own
+    follower = next(n for n in nodes if n is not leader_of(nodes, SPACE))
+    try:
+        got = raw(follower).execute_command("TRAIN", TRAINING[0])
+        check(False, "TRAIN on a follower is refused (it answered %s)" % got)
+    except redis.ResponseError as e:
+        check(retryable(e), "TRAIN on a follower is refused (%s)" % e)
 
     # every write reaches every member, one way or another - TODO 688 took the last
     # local entry (bare KSPACE, a syntax error) out of the table

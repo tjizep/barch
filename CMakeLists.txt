@@ -381,8 +381,10 @@ if (BARCH_CLUSTER)
             nuraft
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             SOURCE_SUBDIR fetch-only
-            URL "https://github.com/eBay/NuRaft/archive/refs/tags/v3.0.0.tar.gz"
-            URL_HASH SHA256=073c3b321efec9ce6b2bc487c283e493a1b2dd41082c5e9ac0b8f00f9b73832d
+            # the barch branch of the fork: v3.0.0 plus barch's race fixes, one
+            # commit each (TODO 615, 623, 675, 1020) - TODO 1054
+            URL "https://github.com/tjizep/NuRaft/archive/651c3e8872ee3944c79c6f280f2055073896d419.tar.gz"
+            URL_HASH SHA256=712cae2a6b753da6e81f9907c58a4cf3a2409820c12d8a0d959f51957a7035e4
     )
     FetchContent_Declare(
             libgossip
@@ -402,99 +404,6 @@ if (BARCH_CLUSTER)
             URL_HASH SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
     )
     FetchContent_MakeAvailable(nuraft libgossip nlohmann_json)
-
-    # NuRaft v3.0.0's flip_learner_flag changes the cluster configuration without
-    # the server's lock, which every other configuration change takes, and TSan
-    # caught it racing a peer's response on config_changing_ - TODO 615. One line,
-    # applied to the fetched source; a NuRaft that doesn't have that line stops the
-    # configure rather than going unpatched.
-    set(_nuraft_cmd ${nuraft_SOURCE_DIR}/src/handle_user_cmd.cxx)
-    file(READ ${_nuraft_cmd} _nuraft_src)
-    string(FIND "${_nuraft_src}" "barch: TODO 615" _nuraft_patched)
-    if (_nuraft_patched EQUAL -1)
-        set(_flip "raft_server::flip_learner_flag(int32 srv_id, bool to)\n{\n")
-        string(FIND "${_nuraft_src}" "${_flip}" _flip_at)
-        if (_flip_at EQUAL -1)
-            message(FATAL_ERROR "NuRaft's flip_learner_flag isn't where TODO 615's fix expects it")
-        endif ()
-        string(REPLACE "${_flip}" "${_flip}    recur_lock(lock_); // barch: TODO 615\n" _nuraft_src "${_nuraft_src}")
-        file(WRITE ${_nuraft_cmd} "${_nuraft_src}")
-    endif ()
-
-    # NuRaft v3.0.0's handle_cli_req_callback reads a commit's result code under
-    # commit_ret_elems_lock_, then three more times after letting go of it, and the
-    # commit thread can set it in between once the client has stopped waiting. TSan
-    # caught it - TODO 623. The value read under the lock is the one used. As above,
-    # a NuRaft that doesn't have this code stops the configure.
-    function(_barch_nuraft_replace _old _new)
-        string(FIND "${_nuraft_src}" "${_old}" _at)
-        if (_at EQUAL -1)
-            message(FATAL_ERROR "NuRaft's handle_cli_req_callback isn't what TODO 623's fix expects")
-        endif ()
-        string(REPLACE "${_old}" "${_new}" _nuraft_src "${_nuraft_src}")
-        set(_nuraft_src "${_nuraft_src}" PARENT_SCOPE)
-    endfunction()
-    set(_nuraft_req ${nuraft_SOURCE_DIR}/src/handle_client_request.cxx)
-    file(READ ${_nuraft_req} _nuraft_src)
-    string(FIND "${_nuraft_src}" "barch: TODO 623" _nuraft_patched)
-    if (_nuraft_patched EQUAL -1)
-        _barch_nuraft_replace([=[    ptr<buffer> ret_value = nullptr;
-    {   auto_lock(commit_ret_elems_lock_);
-        idx = elem->idx_;]=] [=[    ptr<buffer> ret_value = nullptr;
-    cmd_result_code result_code = cmd_result_code::TIMEOUT; // barch: TODO 623
-    {   auto_lock(commit_ret_elems_lock_);
-        idx = elem->idx_;
-        result_code = elem->result_code_;]=])
-        _barch_nuraft_replace([=[    if (elem->result_code_ == cmd_result_code::OK) {
-        p_dv( "[OK] commit_ret_cv]=] [=[    if (result_code == cmd_result_code::OK) {
-        p_dv( "[OK] commit_ret_cv]=])
-        _barch_nuraft_replace([=[idx, elapsed_us, ret_value.get(), elem->result_code_ );]=]
-                [=[idx, elapsed_us, ret_value.get(), result_code );]=])
-        _barch_nuraft_replace([=[    resp->set_result_code(elem->result_code_);
-
-    return resp;]=] [=[    resp->set_result_code(result_code);
-
-    return resp;]=])
-        file(WRITE ${_nuraft_req} "${_nuraft_src}")
-    endif ()
-
-    # NuRaft v3.0.0's shutdown cancels the timers (cancel_schedulers) without the
-    # server's lock, while an append arriving on an asio worker restarts the election
-    # timer under it, and both reach the same asio timer. TSan caught it when a group
-    # stopped for a rebuild - TODO 675. Shutdown sets stopping_ under the lock before it
-    # cancels anything, so a restart that checks it under the lock either finishes
-    # first or does nothing. As above, a NuRaft without this code stops the configure.
-    set(_nuraft_timeout ${nuraft_SOURCE_DIR}/src/handle_timeout.cxx)
-    file(READ ${_nuraft_timeout} _nuraft_src)
-    string(FIND "${_nuraft_src}" "barch: TODO 675" _nuraft_patched)
-    if (_nuraft_patched EQUAL -1)
-        set(_restart "void raft_server::restart_election_timer() {\n    // don't start the election timer while this server is still catching up the logs\n    // or this server is the leader\n    recur_lock(lock_);\n")
-        string(FIND "${_nuraft_src}" "${_restart}" _restart_at)
-        if (_restart_at EQUAL -1)
-            message(FATAL_ERROR "NuRaft's restart_election_timer isn't what TODO 675's fix expects")
-        endif ()
-        string(REPLACE "${_restart}" "${_restart}    if (stopping_) return; // barch: TODO 675\n" _nuraft_src "${_nuraft_src}")
-        file(WRITE ${_nuraft_timeout} "${_nuraft_src}")
-    endif ()
-
-    # NuRaft v3.0.0's shutdown checks and resets srv_to_join_ and srv_to_leave_ with
-    # no lock. An asio worker that reads a newer term in an append response calls
-    # become_follower, which resets srv_to_join_ under the server's lock. TSan caught
-    # the two at once on a SIGTERM - TODO 1020. Shutdown takes the lock around that
-    # block. It already takes it above to set stopping_, and peer::shutdown waits on
-    # nothing. As above, a NuRaft without this code stops the configure.
-    set(_nuraft_server ${nuraft_SOURCE_DIR}/src/raft_server.cxx)
-    file(READ ${_nuraft_server} _nuraft_src)
-    string(FIND "${_nuraft_src}" "barch: TODO 1020" _nuraft_patched)
-    if (_nuraft_patched EQUAL -1)
-        set(_join "    // Server to join/leave.\n    if (srv_to_join_) {\n        reset_srv_to_join();\n    }\n    if (srv_to_leave_) {\n        reset_srv_to_leave();\n    }\n")
-        string(FIND "${_nuraft_src}" "${_join}" _join_at)
-        if (_join_at EQUAL -1)
-            message(FATAL_ERROR "NuRaft's shutdown isn't what TODO 1020's fix expects")
-        endif ()
-        string(REPLACE "${_join}" "    {   recur_lock(lock_); // barch: TODO 1020\n${_join}    }\n" _nuraft_src "${_nuraft_src}")
-        file(WRITE ${_nuraft_server} "${_nuraft_src}")
-    endif ()
 
     # what libgossip's CMakeLists would generate, and json.hpp where it includes it from
     set(_cluster_gen ${CMAKE_BINARY_DIR}/cluster_gen)
@@ -776,9 +685,11 @@ if (ADD_LUAU)
     if (USE_ASIO)
         FetchContent_Declare(
                 crow
-                GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
-                GIT_TAG v1.2.1.2
-                GIT_SHALLOW TRUE
+                # the barch branch of the fork: v1.2.1.2 plus TCP_NODELAY on accept
+                # (TODO 234), a deferred end() that keeps its connection (TODO 911)
+                # and no SO_REUSEADDR on Windows (TODO 599) - TODO 1054
+                GIT_REPOSITORY https://github.com/tjizep/Crow.git
+                GIT_TAG 9da2cf56ad56d7c59f978e1c7d4e896640f955c6
         )
         if (POLICY CMP0169)
             cmake_policy(SET CMP0169 OLD)
@@ -787,31 +698,11 @@ if (ADD_LUAU)
         if (NOT crow_POPULATED)
             FetchContent_Populate(crow)
         endif ()
-        # Crow does not set TCP_NODELAY on a connection it accepts, and its response
-        # goes out as two writes, so every keep-alive request after the first costs
-        # 40ms waiting for a delayed ACK. Run every configure rather than as a
-        # PATCH_COMMAND, because a PATCH_COMMAND only runs when the content is
-        # populated and an existing build directory would keep the unpatched copy.
-        # The script is idempotent and fails loudly if Crow has moved. See TODO 234.
+        # HTTP STOP writes shutting_down_ while the acceptor thread reads it - TODO 1053
         execute_process(
                 COMMAND ${CMAKE_COMMAND}
                         -DCROW_HTTP_SERVER_H=${crow_SOURCE_DIR}/include/crow/http_server.h
-                        -P ${CMAKE_SOURCE_DIR}/cmake/crow_tcp_nodelay.cmake
-                RESULT_VARIABLE _crow_patch_rc
-                OUTPUT_VARIABLE _crow_patch_out
-                ERROR_VARIABLE _crow_patch_err)
-        if (NOT _crow_patch_rc EQUAL 0)
-            message(FATAL_ERROR "could not patch Crow: ${_crow_patch_err}")
-        endif ()
-        if (_crow_patch_out)
-            message(STATUS "${_crow_patch_out}")
-        endif ()
-        # a response ended after its handler returned can free its own connection
-        # inside end() - TODO 911
-        execute_process(
-                COMMAND ${CMAKE_COMMAND}
-                        -DCROW_HTTP_RESPONSE_H=${crow_SOURCE_DIR}/include/crow/http_response.h
-                        -P ${CMAKE_SOURCE_DIR}/cmake/crow_deferred_end.cmake
+                        -P ${CMAKE_SOURCE_DIR}/cmake/crow_atomic_shutdown.cmake
                 RESULT_VARIABLE _crow_patch_rc
                 OUTPUT_VARIABLE _crow_patch_out
                 ERROR_VARIABLE _crow_patch_err)
@@ -2227,6 +2118,14 @@ else()
         add_test(NAME TestFunctionEviction
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/functionevicttest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        # the same under zstd, where the LRU bits are on before eviction is, so the
+        # sweep has to come back for the keys it gave a second chance. It stopped
+        # short while a writer held its batch of the memory count - TODO 1056
+        add_test(NAME TestFunctionEvictionZstd
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/functionevicttest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestFunctionEvictionZstd PROPERTIES
+                ENVIRONMENT "BARCH_COMPRESSION=zstd")
 
         # a stored file is never half evicted - TODO 302. Same shape as the test
         # above and for the same reason: it drops maxmemory far enough that the

@@ -40,6 +40,8 @@ public:
     bool add_sample(art::value_type data, buffer_type& trained);
     // clear current training data and start training again
     void clear();
+    /** the samples taken so far go, and a trained dictionary not yet stored - TODO 1055 */
+    void drop_samples();
     // Decompresses data using the trained dictionary. Throws when it can't: an
     // empty answer used to be taken for the value - TODO 518
     art::value_type decompress(art::value_type compressed_data);
@@ -106,6 +108,12 @@ public:
     uint64_t built_from{0};
     // `blocked` is non-empty, readable without the mutex for the hot paths
     std::atomic<bool> is_blocked{false};
+    /*
+     * Whether this node takes samples for the space - TODO 1055. False on a member
+     * of a Raft space that doesn't lead it. Each member sampled its own values and
+     * trained its own dictionary, so no two agreed. The space's tick sets it.
+     */
+    std::atomic<bool> sampling{true};
     // id_of() the dictionary in use, 0 while there isn't one
     [[nodiscard]] uint32_t id() const { return current_id.load(std::memory_order_acquire); }
 private:
@@ -181,6 +189,11 @@ namespace dictionary {
     };
     /** the meta key the dictionary is kept under */
     constexpr const char* meta_name = "dict";
+    /**
+     * The log word for a dictionary the leader of a Raft space trained - TODO 1055.
+     * Every member stores it as the entry applies. Two literals, so \x01 stays one byte.
+     */
+    constexpr const char* log_word = "\x01" "DICTSET";
 
     art::value_type decompress(const std::string& space, const art::value_type& data);
     // compresses data if ready, may return empty if it could not compress or if dictionary is ready
@@ -189,7 +202,9 @@ namespace dictionary {
     /**
      * Train this space's encoder on given data. When it has enough, the dictionary
      * is stored in the space and used before this returns. Answers what's still
-     * needed, 0 once there's a dictionary.
+     * needed, 0 once there's a dictionary. In a Raft space only the leader trains,
+     * and the dictionary goes through the log; a follower throws its not-leader
+     * answer - TODO 1055.
      */
     size_t train(const dictionary_space& space, art::value_type data);
     /**
@@ -204,6 +219,11 @@ namespace dictionary {
      * again is fine.
      */
     bool set(const dictionary_space& space, art::value_type data, std::string& err);
+    /**
+     * Whether this node takes samples for the space: not when it's a member of a
+     * Raft space that doesn't lead it - TODO 1055. The space's tick calls it.
+     */
+    void set_sampling(const std::string& space, bool on);
 
     /**
      * Read the space's dictionary from its meta key, with no latch held: as the
@@ -243,7 +263,9 @@ namespace dictionary {
     bool has_pending(const std::string& space);
     /**
      * Store a dictionary that finished training while a latch was held, and start
-     * using it. Called with no latch held - the space's maintenance tick.
+     * using it. Called with no latch held - the space's maintenance tick. In a Raft
+     * space the leader puts it in the log instead, and every member stores it as the
+     * entry applies - TODO 1055.
      */
     void persist_pending(const dictionary_space& space);
 

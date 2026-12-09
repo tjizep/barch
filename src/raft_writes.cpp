@@ -71,6 +71,9 @@ namespace barch::raft_writes {
                 // this node's web server for the space; a follower's sends what
                 // writes to the leader's - TODO 687
                 "HTTP",
+                // the leader trains and logs the dictionary as an entry of its own;
+                // a follower answers NOTLEADER - TODO 1055
+                "TRAIN",
             };
             return s;
         }
@@ -78,7 +81,7 @@ namespace barch::raft_writes {
         // are decided per subcommand in of()
         const std::set<std::string>& logged() {
             static const std::set<std::string> s{
-                "KSOPTIONS", "TRAIN", "COMPRESS", "DECOMPRESS",
+                "KSOPTIONS", "COMPRESS", "DECOMPRESS",
                 // stored functions: every member installs them, with what an install
                 // does besides the write (caches, AOT, cron, queues, RELOAD) - TODO 667
                 "SETF", "REMF",

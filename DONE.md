@@ -49521,3 +49521,108 @@ Release: TestPopPark 10 of 10, TestHttps passes. TSan tree: TestPopPark
 The coverage job failure on 2caa741 was the badge push step, not a test.
 
 Changed: test/httpstest.py, test/popparktest.py.
+
+## 1000. Two races on HTTP STOP under TSan: Crow's shutdown flag, and start without a handshake [07-12-2026]
+
+A full TSan run failed TestFileStore, TestHttpLuau, TestHttps and
+TestFilesSpace with one data race. None of them are in CI's short set, so
+CI never saw it.
+
+First race, in Crow. HTTP STOP calls Server::stop(), which sets the plain
+`bool shutting_down_`. The acceptor thread reads it in do_accept(). The fix
+is cmake/crow_atomic_shutdown.cmake, which turns the flag into
+`std::atomic<bool>`. It has the same shape as crow_tcp_nodelay.cmake: it
+runs every configure, does nothing a second time, and fails the configure if
+the declaration has moved. Both CMakeLists.txt and win32/CMakeLists.txt run
+it. Three of the four tests went clean with only this.
+
+Second race, in barch, found once the first was gone. TestHttps still had 8
+reports. start_space_http started Crow's run() on a thread, then waited with
+a port probe and 20 ms sleeps. TSan called that "as if synchronized via
+sleep": nothing ordered it. The port opens before run() builds Crow's server_
+and io context pool, and STOP reads both. A STOP soon after START could walk
+the pool while run() was still filling it. That is a real bug, not only a
+report. TestHttps hit it because its plain case stops right after START and
+STATUS. The fix calls Crow's own wait_for_server_start() once the probe
+succeeds. That handshake takes a mutex on both sides, and Server::run()
+signals only after the pool is built. The 30 s bound only decides how long a
+failure takes to show. A timeout counts as a failed start.
+
+Results:
+- TSan: TestFileStore, TestHttpLuau, TestHttps, TestFilesSpace,
+  TestHttpSpace, TestHttpHarden, TestHttpReload, TestHttpPark and
+  TestWebsocket passed 3 of 3 runs, with no reports.
+- Release (reconfigured, patch applied): those tests plus TestPackage and
+  TestService pass.
+- Windows: not built. The script patches a copy of the Windows Crow tree,
+  which already carries the SO_REUSEADDR patch, cleanly.
+
+The rest of the full TSan run (8 failures) is not about these races:
+- libtsan "cannot allocate memory in static TLS block" when _barch.so is
+  loaded into valkey-server or a Python import without the runtime
+  preloaded: TestBarchSimpleClusterRPC, TestBarchPull, TestBarchPullSource,
+  TestRangeShardConvert, and likely TestIndexHash's children.
+- TSan's speed or allocator: TestBarchLruRecency (recency ratio),
+  TestLuauMemLimit (used_memory_malloc 0), TestSpaceHandles (FUNCTION
+  timeout).
+
+Changed: cmake/crow_atomic_shutdown.cmake (new), CMakeLists.txt,
+win32/CMakeLists.txt, src/http_api.cpp.
+
+## 1001. A Raft space's zstd dictionary is trained by its leader only, and logged [08-12-2026]
+
+TODO 1055. TestClusterWrites failed with BARCH_COMPRESSION=zstd. Its TRAIN
+sample left the members with different dictionaries, and the DICTIONARY SET
+sample after it failed on two of three members.
+
+Found. There were two causes, as the TODO entry said. First, the background
+compression pass calls dictionary::compress on cold values. With no dictionary
+yet, each call fed the value to that member's own training buffer. Which values
+are cold depends on each member's LRU and timing, so each member trained on
+different data. Second, persist_pending stored the result with a local
+meta::set, and nothing went through Raft. A logged DICTIONARY SET then hit
+"this space already has a different dictionary" on any member that held its
+own. The TRAIN command was logged, so every member also took TRAIN's samples on
+top of its own background ones.
+
+The user chose option A: only the leader trains.
+
+What changed:
+- dictionary_compressor has a `sampling` flag per space. compress() takes no
+  sample while it's off. attach_raft turns it off. The space's tick turns it on
+  only where this node leads the space's first group. Turning it off drops the
+  samples taken so far and any pending dictionary, so only the leader's count.
+- persist_pending in a Raft space no longer stores locally. The leader puts the
+  dictionary in the log with log_server_command, under the server word
+  "\x01" "DICTSET" (two literals, since D is a hex digit). run_logged stores it
+  with dictionary::set on every member. A refusal comes back as an error reply,
+  not a failed entry, so it is the same everywhere and does not rebuild the
+  space. On a refusal the leader drops its pending dictionary. A commit that
+  fails is kept and tried on the next tick.
+- TRAIN moved from logged to server in raft_writes.cpp. It runs where it's sent.
+  train() throws the group's not-leader answer on a follower. On the leader it
+  samples, and when done persist_pending logs the dictionary before TRAIN
+  answers, so every member has it once the leader's index is applied. A TRAIN
+  entry in an old log does nothing in run_logged. Running it would sample on
+  every member again, and on the leader it would commit from inside an apply.
+- clusterwritestest.py: the LOGGED comment explains why TRAIN stays there, and
+  a new check sends TRAIN to a follower and expects NOTLEADER or TRYAGAIN.
+- docs/CLUSTERING.md and docs/index.html: TRAIN is out of the logged lists, and
+  the training paragraph and "Once per entry" notes describe the leader flow.
+
+What the test proves. The old binary passed the new follower check too. A
+logged command sent to a follower already answered NOTLEADER, so that check is
+a guard for the new design only, not proof of the fix. The proof is
+TestClusterWrites under zstd. It failed on the old binary and passes on the new
+one. Without compression it passed on both, since compress() returns at once and
+nothing samples in the background.
+
+Results (TSan RelWithDebInfo, cluster on, scratch tree):
+- TestClusterWrites under zstd: failed before, passes now. Plain: passes.
+- ctest -L cluster: 77 of 77.
+- BARCH_COMPRESSION=zstd BARCH_USE_AFTER_FREE_CHECK=on BARCH_TEST_SCALE=0.05
+  ctest -L short: 236 of 236. Before the fix it was 235 of 236.
+- No ThreadSanitizer reports in any run.
+
+Not run: release build and the wine Windows build. Nothing here is platform
+specific.

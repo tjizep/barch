@@ -1,6 +1,9 @@
 #include "statistics.h"
 #include "constants.h"
 #include "aof_log.h"
+#include <algorithm>
+#include <mutex>
+#include <vector>
 /**
  * size stats
  */
@@ -35,22 +38,60 @@ alignas(Alignment) std::atomic<uint64_t> statistics::max_spin = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::max_leaf_size = 0;
 alignas(Alignment) std::atomic<int64_t> statistics::logical_handed_in = 0;
 namespace {
-    // what this thread allocated and freed that logical_handed_in doesn't have yet
+    /*
+     * What this thread allocated and freed that logical_handed_in doesn't have
+     * yet. Only the owner writes it. Others read it, so it's atomic, and every
+     * batch is on a list - TODO 1056.
+     */
+    struct logical_batch;
+    struct batch_list {
+        std::mutex lock;
+        std::vector<logical_batch*> live;
+    };
+    // never freed: a thread can end after the statics are gone
+    batch_list& batches() {
+        static auto* l = new batch_list();
+        return *l;
+    }
     struct logical_batch {
-        int64_t pending = 0;
+        std::atomic<int64_t> pending = 0;
+        logical_batch() {
+            std::lock_guard g(batches().lock);
+            batches().live.push_back(this);
+        }
         ~logical_batch() {
-            statistics::logical_handed_in.fetch_add(pending, std::memory_order_relaxed);
+            std::lock_guard g(batches().lock);
+            auto& live = batches().live;
+            live.erase(std::remove(live.begin(), live.end(), this), live.end());
+            statistics::logical_handed_in.fetch_add(pending.load(std::memory_order_relaxed),
+                                                    std::memory_order_relaxed);
         }
     };
     thread_local logical_batch batch;
 }
 void statistics::add_logical(int64_t bytes) {
     auto& b = batch;
-    b.pending += bytes;
-    if (b.pending >= logical_batch_bytes || b.pending <= -logical_batch_bytes) {
-        logical_handed_in.fetch_add(b.pending, std::memory_order_relaxed);
-        b.pending = 0;
+    const int64_t p = b.pending.load(std::memory_order_relaxed) + bytes;
+    if (p >= logical_batch_bytes || p <= -logical_batch_bytes) {
+        // handed in before it's zeroed, and released, so a settled read that
+        // sees the 0 sees the total with it. It may count the batch twice for a
+        // moment, never miss it.
+        logical_handed_in.fetch_add(p, std::memory_order_relaxed);
+        b.pending.store(0, std::memory_order_release);
+    } else {
+        b.pending.store(p, std::memory_order_relaxed);
     }
+}
+uint64_t statistics::logical_allocated_settled() {
+    // the batches first, then the total: see add_logical
+    int64_t v = 0;
+    {
+        std::lock_guard g(batches().lock);
+        for (auto* b : batches().live)
+            v += b->pending.load(std::memory_order_acquire);
+    }
+    v += logical_handed_in.load(std::memory_order_relaxed);
+    return v < 0 ? 0 : (uint64_t) v;
 }
 alignas(Alignment) std::atomic<uint64_t> statistics::connection_buffer_bytes = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::bytes_in_free_lists = 0;

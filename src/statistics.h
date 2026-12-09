@@ -203,6 +203,12 @@ namespace statistics {
         return v < 0 ? 0 : (uint64_t) v;
     }
     /**
+     * logical_allocated plus every thread's batch: exact, not off by a batch per
+     * thread. It takes a lock and walks the threads, so it's for the eviction
+     * sweeps, not the write path - TODO 1056.
+     */
+    uint64_t logical_allocated_settled();
+    /**
      * reply bytes waiting for clients and request bytes waiting in their parsers,
      * across every connection - TODO 493. Each session adds and takes away its own
      * share as its queues change, and takes out what's left when it goes, so with
@@ -220,6 +226,18 @@ namespace statistics {
      */
     inline uint64_t memory_for_limit() {
         return logical_allocated()
+             + connection_buffer_bytes.load(std::memory_order_relaxed)
+             + luau_bytes.load(std::memory_order_relaxed)
+             + wasm_bytes.load(std::memory_order_relaxed);
+    }
+    /**
+     * memory_for_limit with the settled data count - TODO 1056. A sweep checks
+     * this before each page. With the batched count, a writer holding up to 16 KB
+     * stopped the sweep that far early. That's nothing against a real maxmemory,
+     * but a small one never got there.
+     */
+    inline uint64_t memory_for_eviction() {
+        return logical_allocated_settled()
              + connection_buffer_bytes.load(std::memory_order_relaxed)
              + luau_bytes.load(std::memory_order_relaxed)
              + wasm_bytes.load(std::memory_order_relaxed);

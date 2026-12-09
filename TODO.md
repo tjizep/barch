@@ -4277,3 +4277,71 @@
 
 1051. [Done] Add "What BARCH is" and "How it can be used" summary to README.md [06-12-2026] Nr 997 4174695
 1052. [Done] CI fixes: Windows TestHttps path quoting, TSan TestPopPark close race [06-12-2026] Nr 999 0b4fa5d
+1053. [Done] Two races on HTTP STOP under TSan: Crow shutdown flag, start handshake [07-12-2026] Nr 1000 e73f1b9
+1054. Standing check: forks of NuRaft and Crow. Both carry patches that the
+   configure applies by string replace: NuRaft four (TODO 615, 623, 675,
+   1020), Crow three in cmake/ plus the win32 ones. Plan: the user makes
+   forks with a `barch` branch cut from the pinned tags (NuRaft v3.0.0,
+   Crow v1.2.1.2). Each patch becomes one commit that names its TODO. The
+   Windows-only Crow change goes behind `#ifdef _WIN32`. CMakeLists.txt and
+   win32/CMakeLists.txt then pin the forks by commit hash and drop the
+   string-replace code. Race fixes also go upstream as PRs. Unknown: whether
+   one Crow tree can then serve both builds (see the separate win32 Crow).
+   Settled for this round when the build uses the forks, the TSan, release
+   and wine runs pass, and each fork commit notes its upstream state. Each
+   later round checks upstream for new releases, rebases the branches, and
+   drops commits upstream has taken. That round gets a new entry when this
+   one closes.
+   Progress 07-12-2026: forks exist at tjizep/NuRaft and tjizep/Crow. Their
+   tags point at the same commits as upstream, and the fork's NuRaft
+   tarball has the same SHA256. Both build files now fetch from the forks
+   at the old tags, and the string-replace patches still run.
+   Progress 07-12-2026, later: `barch` branches pushed. NuRaft 651c3e8 has
+   four commits on v3.0.0 (615, 623, 675, 1020). Crow 9da2cf56 has three
+   on v1.2.1.2 (234, 911, and 599 behind `#ifdef _WIN32` through
+   CROW_ACCEPTOR_REUSE_ADDR). Both build files pin those commits. NuRaft
+   has a new SHA256, and Crow dropped GIT_SHALLOW because a shallow clone
+   can't fetch by hash. The NuRaft patch code and the 234, 911 and 599
+   Crow patch code are gone, along with cmake/crow_tcp_nodelay.cmake and
+   cmake/crow_deferred_end.cmake. The TODO 1053 patch still runs on top.
+   It moves into the fork once 1053 settles. Checked: the four NuRaft
+   files and crow.h compile against the branches, and a scratch configure
+   fetched both pins and found every fix. Left: a full configure, the
+   TSan, release and wine runs, and the upstream PRs.
+   Progress 08-12-2026: a fresh tree like CI's cluster TSan job (TEST_OD,
+   ADD_WASM, BARCH_CLUSTER, SANITIZE=thread, RelWithDebInfo) configured on
+   the pins and built clean. `ctest -L cluster`: 77 of 77 passed. The short
+   set at CI's settings (BARCH_COMPRESSION=zstd, scale 0.05): 235 of 236
+   passed. No ThreadSanitizer report in either run. The one failure is
+   TestClusterWrites. Its TRAIN and DICTIONARY/SET checks get a different
+   dictionary from each member. It fails every time with
+   BARCH_COMPRESSION=zstd and passes without it, and it passed in the
+   cluster set. The NuRaft commits only add locks, so the pins are not the
+   likely cause. CI never runs that pair: the short TSan job has no
+   cluster. Left: the release and wine runs, and the upstream PRs.
+   Progress 08-12-2026, later: TODO 1055 fixed TestClusterWrites (DONE
+   1001). Release tree on the pins (TEST_OD, ADD_WASM, BARCH_CLUSTER),
+   full ctest with BARCH_COMPRESSION=zstd: 416 of 417. The one failure is
+   TestFunctionEviction, which fails the same way on the 07-12 build from
+   before the pins (TODO 1056), so it is not the forks. Windows
+   cross-build (Release, ADD_WASM, python module) fetched Crow 9da2cf56
+   and built clean. smoke_test.py passes under wine. run_tests.py under
+   wine: 255 passed, 89 skipped, 9 failed. Eight fail on "git" not found:
+   the local wine has no MinGit (TestBarchd, TestPackage, TestSyncRace,
+   TestPackageDepends, TestPackageLibrary, TestPackageLibraryStress,
+   TestFunctionSync, TestGitRepos). TestParkRaise sets BARCH_TEST_FAULT
+   from inside Python, which the msvcrt module from Ubuntu's MinGW does
+   not see (win32/README.md). Set before wine starts, it passes. The
+   Windows build has no NuRaft, so wine covers Crow only. Left: the
+   upstream PRs.
+1055. [Done] Raft space zstd dictionary: leader trains, logs it as one entry [08-12-2026] Nr 1001 e73f1b9
+1056. TestFunctionEviction fails every time with BARCH_COMPRESSION=zstd. After
+   CONFIG SET maxmemory 4096 on a one-shard space, 95 of 500 plain keys are
+   still there after 60 s, and the test stops at "plain keys outlived the
+   sweep". Without compression it passes in 0.5 s. The 07-12-2026 release
+   build fails the same way, so it predates TODO 1054 and 1055. CI misses
+   it: only the short set runs under zstd, and this test is not short.
+   Unknown: whether compressed values make the sweep think memory is
+   already under the limit, or keep it from choosing them. Settled when the
+   test passes under zstd, or the test says why zstd keeps keys and checks
+   that instead.

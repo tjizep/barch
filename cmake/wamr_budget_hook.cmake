@@ -11,9 +11,8 @@
 # trap is the same one WAMR raised before. The hook is a pointer rather than a function
 # barch defines, so WAMR still links on its own and an unset hook changes nothing.
 #
-# Applied as a script for the same reasons as crow_tcp_nodelay.cmake: idempotent, run
-# on every configure, and it fails the configure if the anchor isn't there rather than
-# building a server whose WASM calls can't be sliced or timed out.
+# Applied as a script so it is idempotent, runs on every configure, and fails the
+# configure if the anchor isn't there rather than building a server whose WASM calls can't be sliced or timed out.
 
 if (NOT DEFINED WAMR_INTERP_FAST_C)
     message(FATAL_ERROR "wamr_budget_hook: WAMR_INTERP_FAST_C is not set")

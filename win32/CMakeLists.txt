@@ -282,40 +282,19 @@ target_compile_options(simdjson_amalg PRIVATE -w)
 
 FetchContent_Declare(
         crow
-        GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
-        GIT_TAG v1.2.1.2
-        GIT_SHALLOW TRUE)
+        # the same fork commit as the Linux build; its barch branch holds the
+        # SO_REUSEADDR (TODO 599), TCP_NODELAY and deferred end() fixes - TODO 1054
+        GIT_REPOSITORY https://github.com/tjizep/Crow.git
+        GIT_TAG 9da2cf56ad56d7c59f978e1c7d4e896640f955c6)
 FetchContent_GetProperties(crow)
 if (NOT crow_POPULATED)
     FetchContent_Populate(crow)
 endif ()
-# Crow's acceptor takes asio's default, SO_REUSEADDR, which on Windows lets a
-# second process bind a port another is already listening on - two barchds would
-# split an HTTP transport's connections between them. Ask for no reuse instead,
-# so the second one's bind fails. Rewritten every configure, idempotent - TODO 599
-file(READ ${crow_SOURCE_DIR}/include/crow/http_server.h _crow_server)
-string(REPLACE "acceptor_(io_context_,endpoint),"
-        "acceptor_(io_context_,endpoint,false)," _crow_patched "${_crow_server}")
-if (NOT _crow_patched STREQUAL _crow_server)
-    file(WRITE ${crow_SOURCE_DIR}/include/crow/http_server.h "${_crow_patched}")
-    message(STATUS "crow: acceptor without SO_REUSEADDR for Windows")
-elseif (NOT _crow_server MATCHES "acceptor_\\(io_context_,endpoint,false\\),")
-    message(FATAL_ERROR "crow's http_server.h has moved; the SO_REUSEADDR patch no longer applies")
-endif ()
+# HTTP STOP writes shutting_down_ while the acceptor thread reads it - TODO 1053
 execute_process(
         COMMAND ${CMAKE_COMMAND}
                 -DCROW_HTTP_SERVER_H=${crow_SOURCE_DIR}/include/crow/http_server.h
-                -P ${BARCH_ROOT}/cmake/crow_tcp_nodelay.cmake
-        RESULT_VARIABLE _crow_patch_rc
-        ERROR_VARIABLE _crow_patch_err)
-if (NOT _crow_patch_rc EQUAL 0)
-    message(FATAL_ERROR "could not patch Crow: ${_crow_patch_err}")
-endif ()
-# a response ended after its handler returned frees its own connection - TODO 911
-execute_process(
-        COMMAND ${CMAKE_COMMAND}
-                -DCROW_HTTP_RESPONSE_H=${crow_SOURCE_DIR}/include/crow/http_response.h
-                -P ${BARCH_ROOT}/cmake/crow_deferred_end.cmake
+                -P ${BARCH_ROOT}/cmake/crow_atomic_shutdown.cmake
         RESULT_VARIABLE _crow_patch_rc
         ERROR_VARIABLE _crow_patch_err)
 if (NOT _crow_patch_rc EQUAL 0)

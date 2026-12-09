@@ -71,10 +71,25 @@ assert took > 0, "eviction never ran, so this test proved nothing"
 left = sum(1 for i in range(KEYS) if r.execute_command("EXISTS", "plain%d" % i))
 assert left < KEYS, f"the sweeper took nothing: {left} of {KEYS} plain keys left"
 
-# The sweep above stops once memory is back under half, so it may just miss the
-# function - TODO 529. So the ceiling goes as low as it will and the sweep runs until
-# no plain key is left: on one shard, an evictable function would have gone too.
+# The sweep stops once memory is back under the threshold. It must get there: the
+# data under maxmemory, counted exactly. bytes_addressable walks the shards, so it
+# doesn't depend on the count the sweep reads. That count used to leave out what a
+# writer hadn't handed in yet, up to 16 KB, and under zstd the sweep stopped with
+# 10 KB still held - TODO 1056.
 r.execute_command("CONFIG", "SET", "maxmemory", "4096")
+deadline = time.time() + 60
+data = stat("bytes_addressable")
+while time.time() < deadline and data >= 4096:
+    time.sleep(0.5)
+    data = stat("bytes_addressable")
+assert data < 4096, f"the sweep stopped with {data} bytes of data held over a 4096 byte maxmemory"
+
+# Under the threshold it may keep keys, so it may just miss the function - TODO 529.
+# Under zstd it does: the LRU bits are on before eviction is, and a key it gave a
+# second chance waits for a pass that never comes - TODO 1056. So the ceiling goes
+# to one byte, which nothing gets under, and the sweep runs until no plain key is
+# left: on one shard, an evictable function would have gone too.
+r.execute_command("CONFIG", "SET", "maxmemory", "1")
 deadline = time.time() + 60
 remaining = KEYS
 while time.time() < deadline:

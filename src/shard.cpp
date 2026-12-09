@@ -4166,7 +4166,7 @@ static uint64_t calc_mem_threshold() {
 void abstract_eviction(const std::function<void(const barch::leaf *l)> &fupdate,
                        const std::function<std::pair<heap::buffer<uint8_t>, size_t> ()> &src) {
 
-    if (!barch::eviction_core::under_pressure(statistics::memory_for_limit(), calc_mem_threshold())) return;
+    if (!barch::eviction_core::under_pressure(statistics::memory_for_eviction(), calc_mem_threshold())) return;
 
     auto page = src();
     page_iterator(page.first, page.second, [fupdate](const barch::leaf *l, uint32_t) {
@@ -4281,7 +4281,7 @@ void abstract_eviction(barch::shard *t,
 }
 
 void abstract_random_eviction(barch::shard *t, const std::function<bool(const barch::leaf *l)> &predicate) {
-    if (!barch::eviction_core::under_pressure(statistics::memory_for_limit(), calc_mem_threshold())) return;
+    if (!barch::eviction_core::under_pressure(statistics::memory_for_eviction(), calc_mem_threshold())) return;
     storage_release release(t->shared_from_this());
     auto &lc = t->get_leaves();
     // no pages, nothing to draw: [1, 0] was undefined - TODO 940
@@ -4295,7 +4295,7 @@ void abstract_random_eviction(barch::shard *t, const std::function<bool(const ba
 
 // used during sweep lru keys for the `stochastic` lru eviction
 void abstract_random_update(barch::shard *t, const std::function<void(const barch::leaf *l)> &updater) {
-    if (!barch::eviction_core::under_pressure(statistics::memory_for_limit(), calc_mem_threshold())) return;
+    if (!barch::eviction_core::under_pressure(statistics::memory_for_eviction(), calc_mem_threshold())) return;
     storage_release release(t->shared_from_this());
     auto &lc = t->get_leaves();
     // no pages, nothing to draw: [1, 0] was undefined - TODO 940
@@ -4324,7 +4324,7 @@ void run_evict_volatile_keys_random(barch::shard *t) {
  */
 void run_evict_volatile_ttl_keys(barch::shard *t) {
     if (!t->abstract_shard::opt_evict_volatile_ttl) return;
-    if (!barch::eviction_core::under_pressure(statistics::memory_for_limit(), calc_mem_threshold())) return;
+    if (!barch::eviction_core::under_pressure(statistics::memory_for_eviction(), calc_mem_threshold())) return;
     storage_release release(t->shared_from_this());
     auto &lc = t->get_leaves();
     const auto range = barch::eviction_core::page_range(lc.max_allocated_page_num());
@@ -4376,7 +4376,7 @@ void run_sweep_lru_keys(barch::shard *t) {
     // volatile-lru takes only keys with an expiry. It took any key - TODO 893
     const auto clock = clock_policy(t);
     if (!clock) return;
-    if (!barch::eviction_core::under_pressure(statistics::memory_for_limit(), calc_mem_threshold())) return;
+    if (!barch::eviction_core::under_pressure(statistics::memory_for_eviction(), calc_mem_threshold())) return;
     const auto p = *clock;
     storage_release release(t->shared_from_this());
     auto &lc = t->get_leaves();

@@ -50538,3 +50538,116 @@ TRYAGAIN, 0 anomalies. Elle: 20,132 operations, valid
 
 Not done: soak.yml was not run on GitHub with this change. That needs a
 push first.
+
+## 1018. Write a phased test plan in TEST-PLAN.md [10-12-2026]
+
+TODO 1072. Audited the existing workflows (`ubuntu24-asan.yml`,
+`ubuntu24-tsan.yml`, `ubuntu24-cluster.yml`, `soak.yml`, `antithesis.yml`) and
+`soak_testing/README.md`, then wrote `TEST-PLAN.md` at the repo root.
+
+It records current coverage, six concrete gaps, and a five-phase plan:
+1. UBSan in `CMakeLists.txt` and CI (`short` and `cluster` sets).
+2. Coverage-guided parser and format fuzzing with Clang libFuzzer (`RESP`,
+   `HTTP/WS`, on-disk readers, `glob`, `Luau`).
+3. Stateful differential fuzzing against reference models (ART/shards and
+   transactions).
+4. Multi-key transaction driver for Elle plus harder faults in `nemesis.py`
+   (2-vs-2 and asymmetric splits, overlapping faults, clock skew, disk faults).
+5. Torn-write crash-consistency fuzzing and Valkey differential testing.
+
+## 1019. Phase 1 of TEST-PLAN.md: add UBSan to CMakeLists.txt, fix findings, wire CI [10-12-2026]
+
+TODO 1073. Extended `SANITIZE` in `CMakeLists.txt` to accept `undefined` and
+`address,undefined`, preloading `libubsan.so.1` alongside `libasan` and
+`libstdc++.so.6` when combined. Verified on GCC 13 that `libubsan` exits 0 when
+`halt_on_error=0` even with `exitcode=66`, so `UBSAN_OPTIONS` sets
+`print_stacktrace=1:halt_on_error=1:exitcode=${SANITIZE_EXITCODE}` whenever
+`SANITIZE_EXITCODE` is non-zero.
+
+Built `barch` and `barchd` in `cmake-build-ubsan` with
+`-DTEST_OD=ON -DADD_WASM=ON -DBARCH_CLUSTER=ON -DSANITIZE=address,undefined`
+and ran `ctest -L short` (238 tests, including all 65 `cluster` tests) with
+`BARCH_COMPRESSION=zstd BARCH_USE_AFTER_FREE_CHECK=on BARCH_TEST_SCALE=0.05`.
+
+Findings and fixes:
+- `src/art/nodes.h`: `art::node_data` still required 8-byte alignment from
+  `partial_len_high` (`uint32_t`) and `descendants` (`uint64_t`), even though
+  `logical_allocator` places node allocations at arbitrary byte offsets (TODO
+  837). Switched those two fields to 1-byte-aligned typedefs and added explicit
+  `uint8_t tail_pad[6]{}` to preserve the exact 32-byte saved layout
+  (`static_assert(sizeof(node_data) == 32)` and `alignof(node_data) == 1`).
+- `src/art/nodes.h`: `art::leaf::set_value`, `set_key`, `set_shorter_value`,
+  `compare`, and `prefix` called `memcpy`/`memcmp` with `nullptr` when length
+  was 0 (first hit in `TestBarchPy` via `ZADD`). Guarded all zero-length calls.
+- `src/conversion.h`: `comparable_key` constructor and `operator=` called
+  `memcpy` with `nullptr` when copying a zero-length key (hit in `TestBarchPy`,
+  `TestChaos`, `TestZsetRace`, `TestClusterWrites`). Guarded both with length
+  checks.
+- `cmake/wamr/CMakeLists.txt`: extended the ASan fake-stack disable check to
+  cover `address,undefined` as well as `address`, and added
+  `-fno-sanitize=alignment` to `barch_wamr` C sources only (WAMR's fast
+  interpreter intentionally emits unaligned `void*` into its bytecode stream
+  via `STORE_PTR` on x86_64; hit in `TestWebsocket`, `TestWasmFunctions`,
+  `TestClusterWasmLog`). All of `barch` keeps alignment checks enabled.
+
+Verified: 230/238 passed on the first full run after the `nodes.h` fixes; all 7
+remaining UBSan failures (`TestBarchPy`, `TestWebsocket`, `TestChaos`,
+`TestZsetRace`, `TestWasmFunctions`, `TestClusterWrites`, `TestClusterWasmLog`)
+passed 12/12 on re-run after the `conversion.h` and WAMR fixes. (The 8th
+failure, `TestConfig`, only failed because `-DBARCH_CLUSTER=ON` registers
+`rpc_timeout_s`, which `ubuntu24-asan.yml` does not enable.)
+
+Updated `.github/workflows/ubuntu24-asan.yml` to build with
+`SANITIZE=address,undefined` and added a `cluster-asan-ubsan` job to
+`.github/workflows/ubuntu24-cluster.yml`. Not yet run on GitHub Actions.
+
+## 1020. Add rpc_timeout_s to test/configtest.py to fix CI [10-12-2026]
+
+TODO 1074. Checked the failed GitHub Actions runs on `d9ae201` (Ubuntu 24.04 CI,
+ASan, TSan, Windows, plus the other non-cluster workflows). Every one failed on
+`TestConfig` alone: `CONFIG GET *` returned `rpc_timeout_s` (registered in
+`src/configuration.cpp` by TODO 1063), which was missing from `EXPECTED` and
+`NEW_VALUE` in `test/configtest.py`.
+
+Added `"rpc_timeout_s"` to `EXPECTED` and `"rpc_timeout_s": "45"` to `NEW_VALUE`
+in `test/configtest.py`. Verified `ctest -R "^TestConfig$"` passes under
+`cmake-build-ubsan` (ASan + UBSan) in 0.62s.
+
+## 1021. Phase 2 of TEST-PLAN.md: add fuzz harness, five targets, and fix redis_parser OOB read [10-12-2026]
+
+TODO 1075. Added `option(FUZZ ...)` in `CMakeLists.txt` and five fuzz targets
+under `test/fuzz/` implementing `LLVMFuzzerTestOneInput`:
+- `fuzz_resp_request.cpp` (`src/rpc/redis_parser.cpp`): variable chunking,
+  pipelining, back-pressure drains, `peek_get_run`, `peek_set_run`.
+- `fuzz_resp_reply.cpp` (`src/resp_reply.cpp`): variable chunking with bounded
+  `limits`.
+- `fuzz_aof_record.cpp` (`src/aof_record.cpp`): raw decode, CRC32C-patched
+  decode, and encode/decode round-trip checks.
+- `fuzz_glob.cpp` (`src/glob.cpp`): differential fuzz comparing
+  `glob::stringmatchlen` against `glob::stringmatchlen_impl`.
+- `fuzz_queue_file.cpp` (`src/queue_file.cpp`): malformed/truncated ring queue
+  files via RAM-backed temp file.
+
+With Clang, each target links `-fsanitize=fuzzer` on top of `SANITIZE` (and
+`CMakeLists.txt` skips GCC-only `LD_PRELOAD` discovery under Clang since Clang
+links ASan/UBSan statically). With GCC, targets link
+`test/fuzz/fuzz_standalone_main.cpp` for corpus replay and mutation fuzzing.
+
+Found and fixed:
+- `src/rpc/redis_parser.cpp:99` (`buffer_get_valid_item`): ASan caught a
+  heap-buffer-overflow read within 1 second of running `fuzz_resp_request`.
+  `memchr(&item.bytes[i-2], '\r', end)` passed `end = rem + 1` instead of the
+  remaining byte count `rem - 1 - pos`, reading past `full_buffer` whenever a
+  bare `\r` appeared without a following `\n`. Fixed the loop bounds and saved
+  the reproducer at `test/fuzz/corpus/resp_request/bare_cr`.
+
+Verified locally under GCC 13 + `SANITIZE=address,undefined`:
+- `fuzz_resp_request`: 200,000 iterations clean + `bare_cr` replay clean.
+- `fuzz_resp_reply`, `fuzz_aof_record`, `fuzz_glob`: 50,000 iterations each
+  clean.
+- `fuzz_queue_file`: 10,000 iterations clean.
+- RESP regression tests (`TestRespClientLocal`, `TestRespClientLocalRESP3`,
+  `TestAsyncPipeline`, `TestRespProtoErrClose`): 9/9 passed.
+
+Added `.github/workflows/fuzz.yml` to run all five targets nightly with Clang
+libFuzzer + ASan + UBSan. Not yet run on GitHub Actions.

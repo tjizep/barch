@@ -475,6 +475,9 @@ namespace art {
         }
     };
 
+    typedef uint32_t unaligned_uint32_t __attribute__((aligned(1)));
+    typedef uint64_t unaligned_uint64_t __attribute__((aligned(1)));
+
     struct node_data {
         uint8_t type = 0;
         uint8_t pointer_size = 0;
@@ -489,12 +492,18 @@ namespace art {
          * and every allocation is zeroed (initialize_memory), so in a file
          * written before this the high part reads as 0 and the length as it
          * was. The layout is pinned below.
+         *
+         * Node allocations sit at any byte offset (see TODO 837), so the
+         * multi-byte fields use alignment 1 to keep node_data and encoded_data
+         * free of alignment assumptions - TODO 1073.
          */
         uint8_t partial_len_low = 0;
         uint8_t occupants = 0;
-        uint32_t partial_len_high = 0;
-        uint64_t descendants = 0;
+        unaligned_uint32_t partial_len_high = 0;
+        unaligned_uint64_t descendants = 0;
         unsigned char partial[max_prefix_llength]{};
+        // keeps the 32-byte saved layout now that alignof(node_data) is 1
+        uint8_t tail_pad[6]{};
 
         [[nodiscard]] unsigned prefix_len() const {
             return (unsigned) partial_len_low | ((unsigned) partial_len_high << 8);
@@ -507,6 +516,7 @@ namespace art {
     // the saved layout: these are where they were before TODO 473, and the high
     // part of the prefix length sits in what was padding
     static_assert(sizeof(node_data) == 32);
+    static_assert(alignof(node_data) == 1);
     static_assert(offsetof(node_data, partial_len_low) == 2);
     static_assert(offsetof(node_data, occupants) == 3);
     static_assert(offsetof(node_data, partial_len_high) == 4);
@@ -1082,7 +1092,9 @@ namespace art {
             if (v.size > val_len()) {
                 abort_with("set_shorter_value given a longer value");
             }
-            memcpy(val(), v.bytes, v.size);
+            if (v.size) {
+                memcpy(val(), v.bytes, v.size);
+            }
             set_val_len(v.size);
             set_compressed(compressed);
         }
@@ -1197,29 +1209,29 @@ namespace art {
 
         void set_key(const unsigned char *k, unsigned len) {
             auto l = std::min<unsigned>(len, key_len());
-            memcpy(key_bytes(), k, l);
+            if (l) memcpy(key_bytes(), k, l);
         }
 
         void set_key(value_type k) {
             auto l = std::min<unsigned>(k.size, key_len());
             auto ok = key_bytes();
-            memcpy(ok, k.bytes, l);
+            if (l) memcpy(ok, k.bytes, l);
             ok[l] = 0;
         }
 
         void set_value(const void *v, unsigned len) {
             auto l = std::min<unsigned>(len, val_len());
-            memcpy(val(), v, l);
+            if (l) memcpy(val(), v, l);
         }
 
         void set_value(const unsigned char *v, unsigned len) {
             auto l = std::min<unsigned>(len, val_len());
-            memcpy(val(), v, l);
+            if (l) memcpy(val(), v, l);
         }
 
         void set_value(const char *v, unsigned len) {
             auto l = std::min<unsigned>(len, val_len());
-            memcpy(val(), v, l);
+            if (l) memcpy(val(), v, l);
         }
 
         [[nodiscard]] ExpiryType expiry_ms() const {
@@ -1237,7 +1249,7 @@ namespace art {
 
         void set_value(value_type v) {
             auto l = std::min<unsigned>(v.size, val_len());
-            memcpy(val(), v.bytes, l);
+            if (l) memcpy(val(), v.bytes, l);
         }
 
         [[nodiscard]] const char *s() const {
@@ -1271,7 +1283,8 @@ namespace art {
         int compare(const unsigned char *key, unsigned key_len, unsigned unused(depth)) const {
             unsigned left_len = this->key_len();
             unsigned right_len = key_len;
-            int r = memcmp(this->key(), key, std::min<unsigned>(left_len, right_len));
+            unsigned n = std::min<unsigned>(left_len, right_len);
+            int r = n ? memcmp(this->key(), key, n) : 0;
             if (r == 0) {
                 if (left_len < right_len) return -1;
                 if (left_len > right_len) return 1;
@@ -1284,7 +1297,8 @@ namespace art {
             unsigned left_len = this->key_len();
             unsigned right_len = key_len;
             if (left_len < right_len) return -1;
-            int r = memcmp(this->key(), key, std::min<unsigned>(left_len, right_len));
+            unsigned n = std::min<unsigned>(left_len, right_len);
+            int r = n ? memcmp(this->key(), key, n) : 0;
             return r;
         }
 

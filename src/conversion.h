@@ -278,7 +278,9 @@ namespace conversion {
                 bytes = heap::allocate<uint8_t>(this->size + 1);
                 data = bytes;
             }
-            memcpy(data, val.bytes, this->size);
+            if (this->size) {
+                memcpy(data, val.bytes, this->size);
+            }
         }
 
         comparable_key(const comparable_key &r) {
@@ -309,7 +311,9 @@ namespace conversion {
                 data = storage;
                 data[size] = 0;
             }
-            memcpy(data, r.data, size);
+            if (size) {
+                memcpy(data, r.data, size);
+            }
 
             return *this;
         }

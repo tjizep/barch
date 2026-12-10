@@ -1,10 +1,12 @@
-name: Ubuntu 24.04 ASan (GCC 13)
+name: Ubuntu 24.04 ASan + UBSan (GCC 13)
 
-# The address sanitizer over the short test set, with compression on, and
-# nothing else. Same shape and same reasoning as the TSan job next door: the
+# Address and undefined behavior sanitizers over the short test set, with
+# compression on. Same shape and same reasoning as the TSan job next door: the
 # full suite is far too slow instrumented, so this runs the set that puts
 # several threads through the server at once and leaves the rest to the other
 # workflows.
+#
+# UBSan was added alongside ASan in TODO 1073 (Phase 1 of TEST-PLAN.md).
 #
 # Compression is on because that is what makes the set worth sanitizing. Since
 # DONE 301 a write stores what it was given and a background pass compresses
@@ -41,13 +43,13 @@ jobs:
       # in any run so far. If this job ever fails that way, the TSan job has the
       # one line to copy.
 
-      - name: Build with the address sanitizer
+      - name: Build with ASan and UBSan
         run: |
           set -xe
           cmake -B build-asan \
              -DTEST_OD=ON \
              -DADD_WASM=ON \
-             -DSANITIZE=address \
+             -DSANITIZE=address,undefined \
              -DCMAKE_BUILD_TYPE=RelWithDebInfo
           # only barch: ctest uses _barch.so, and lbarch is a second copy of the
           # same sources. --parallel 2 because an unlimited `-j` starts every
@@ -58,7 +60,7 @@ jobs:
           cmake --build build-asan --target barchd --parallel 2
           test -x build-asan/barchd
 
-      - name: Short set under ASan, with compression
+      - name: Short set under ASan + UBSan, with compression
         run: |
           set -xe
           # BARCH_TEST_SCALE shrinks the key counts so the set finishes - see

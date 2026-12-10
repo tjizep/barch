@@ -80,6 +80,8 @@ option(COVERAGE "Enable code coverage reporting" OFF)
 # NuRaft and libgossip, for the clustering work in docs/CLUSTERING.md. Off until
 # there's more than a spike to build - TODO 609
 option(BARCH_CLUSTER "Fetch NuRaft and libgossip and build the cluster spike test" OFF)
+# Coverage-guided fuzz targets under test/fuzz/ - TODO 1075, TEST-PLAN.md Phase 2
+option(FUZZ "Build fuzz targets under test/fuzz/" OFF)
 
 set(CMAKE_CPP_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -101,11 +103,14 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -march=${BARCH_MARCH} -Wanaly
 #
 # Use RelWithDebInfo with it. Release turns on -flto, and a sanitizer wants
 # frame pointers and readable stacks more than it wants the last of the inlining.
-set(SANITIZE "" CACHE STRING "Build with a sanitizer: thread, address, or empty")
-set_property(CACHE SANITIZE PROPERTY STRINGS "" thread address)
+set(SANITIZE "" CACHE STRING "Build with a sanitizer: thread, address, undefined, address,undefined, or empty")
+set_property(CACHE SANITIZE PROPERTY STRINGS "" thread address undefined "address,undefined")
 if (SANITIZE)
-    if (NOT SANITIZE STREQUAL "thread" AND NOT SANITIZE STREQUAL "address")
-        message(FATAL_ERROR "SANITIZE must be 'thread' or 'address', got '${SANITIZE}'")
+    if (NOT SANITIZE STREQUAL "thread"
+            AND NOT SANITIZE STREQUAL "address"
+            AND NOT SANITIZE STREQUAL "undefined"
+            AND NOT SANITIZE STREQUAL "address,undefined")
+        message(FATAL_ERROR "SANITIZE must be 'thread', 'address', 'undefined', or 'address,undefined', got '${SANITIZE}'")
     endif ()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=${SANITIZE} -fno-omit-frame-pointer -g")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=${SANITIZE} -fno-omit-frame-pointer -g")
@@ -189,28 +194,62 @@ if (SANITIZE)
     # -DSANITIZE_EXITCODE=0 to go back to reporting without failing, which is what
     # ASan still needs.
     set(SANITIZE_EXITCODE 66 CACHE STRING "Exit code a sanitizer finding produces: 0 reports, 66 fails")
+    set(_san_env "")
+    set(_san_preload_list "")
+
+    macro(_barch_find_san_lib _out_var)
+        set(${_out_var} "")
+        foreach (_lib ${ARGN})
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_lib}
+                    OUTPUT_VARIABLE _found OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if (EXISTS "${_found}")
+                set(${_out_var} "${_found}")
+                break()
+            endif ()
+        endforeach ()
+    endmacro()
+
     if (SANITIZE STREQUAL "thread")
-        set(_san_libs libtsan.so.2 libtsan.so.0 libtsan.so)
-        set(_san_env "TSAN_OPTIONS=halt_on_error=0 exitcode=${SANITIZE_EXITCODE} history_size=4 suppressions=${CMAKE_SOURCE_DIR}/ci/tsan.supp")
-    else ()
-        set(_san_libs libasan.so.8 libasan.so.6 libasan.so)
+        if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            _barch_find_san_lib(_tsan_rt libtsan.so.2 libtsan.so.0 libtsan.so)
+            if (NOT _tsan_rt)
+                message(FATAL_ERROR "no thread sanitizer runtime found to preload")
+            endif ()
+            list(APPEND _san_preload_list "${_tsan_rt}")
+        endif ()
+        list(APPEND _san_env "TSAN_OPTIONS=halt_on_error=0 exitcode=${SANITIZE_EXITCODE} history_size=4 suppressions=${CMAKE_SOURCE_DIR}/ci/tsan.supp")
+    endif ()
+
+    if (SANITIZE STREQUAL "address" OR SANITIZE STREQUAL "address,undefined")
+        if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            _barch_find_san_lib(_asan_rt libasan.so.8 libasan.so.6 libasan.so)
+            if (NOT _asan_rt)
+                message(FATAL_ERROR "no address sanitizer runtime found to preload")
+            endif ()
+            list(APPEND _san_preload_list "${_asan_rt}")
+        endif ()
         # python allocates plenty it never frees by design; leak checking here
         # reports the interpreter, not barch
-        set(_san_env "ASAN_OPTIONS=halt_on_error=0 exitcode=${SANITIZE_EXITCODE} detect_leaks=0")
+        list(APPEND _san_env "ASAN_OPTIONS=halt_on_error=0 exitcode=${SANITIZE_EXITCODE} detect_leaks=0")
     endif ()
-    set(SANITIZER_RUNTIME "")
-    foreach (_lib ${_san_libs})
-        execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_lib}
-                OUTPUT_VARIABLE _found OUTPUT_STRIP_TRAILING_WHITESPACE)
-        if (EXISTS "${_found}")
-            set(SANITIZER_RUNTIME "${_found}")
-            break()
+
+    if (SANITIZE STREQUAL "undefined" OR SANITIZE STREQUAL "address,undefined")
+        if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            _barch_find_san_lib(_ubsan_rt libubsan.so.1 libubsan.so)
+            if (NOT _ubsan_rt)
+                message(FATAL_ERROR "no undefined sanitizer runtime found to preload")
+            endif ()
+            list(APPEND _san_preload_list "${_ubsan_rt}")
         endif ()
-    endforeach ()
-    if (NOT SANITIZER_RUNTIME)
-        message(FATAL_ERROR "no ${SANITIZE} runtime found to preload - looked for ${_san_libs}")
+        # Unlike ASan and TSan, GCC's libubsan exits 0 when halt_on_error=0 even
+        # with exitcode set, so halt_on_error must follow SANITIZE_EXITCODE.
+        if (SANITIZE_EXITCODE EQUAL 0)
+            list(APPEND _san_env "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=0")
+        else ()
+            list(APPEND _san_env "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:exitcode=${SANITIZE_EXITCODE}")
+        endif ()
     endif ()
-    message("Sanitizer runtime: ${SANITIZER_RUNTIME}")
+
     # ASan also needs libstdc++ preloaded, ahead of when python dlopens
     # _barch.so - TODO 332.
     #
@@ -229,28 +268,24 @@ if (SANITIZE)
     #
     # TSan is left alone: it does not CHECK-fail here and its set is clean, so
     # there is nothing to fix and a change would only risk a working setup.
-    set(SANITIZER_PRELOAD "${SANITIZER_RUNTIME}")
-    if (SANITIZE STREQUAL "address")
+    if ((SANITIZE STREQUAL "address" OR SANITIZE STREQUAL "address,undefined")
+            AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so.6
                 OUTPUT_VARIABLE _stdcpp OUTPUT_STRIP_TRAILING_WHITESPACE)
         if (EXISTS "${_stdcpp}")
-            set(SANITIZER_PRELOAD "${SANITIZER_RUNTIME}:${_stdcpp}")
+            list(APPEND _san_preload_list "${_stdcpp}")
             message("Also preloading: ${_stdcpp}")
         else ()
             message(WARNING "no libstdc++.so.6 to preload - expect __cxa_throw CHECK failures")
         endif ()
     endif ()
-    # The C++ test binaries need the same as python, and used to run without it -
-    # TODO 513. Under TSan an instrumented binary died at start with "unexpected
-    # memory mapping" and never ran a check.
-    #
-    # Not the TestStarter (lua) tests: the valkey-server they start loads
-    # _barch.so with RTLD_DEEPBIND, which no sanitizer runtime accepts, so they
-    # can't pass in a sanitizer build either way. Without the preload valkey
-    # stops at once on "cannot allocate memory in static TLS block"; with it, it
-    # stops on RTLD_DEEPBIND and TestStarter waits out its whole timeout. So a
-    # sanitizer build doesn't register them at all - TODO 514.
-    set(SANITIZER_RUN setarch -R env "LD_PRELOAD=${SANITIZER_PRELOAD}" "${_san_env}")
+    string(JOIN ":" SANITIZER_PRELOAD ${_san_preload_list})
+    if (SANITIZER_PRELOAD)
+        message("Sanitizer preload: ${SANITIZER_PRELOAD}")
+        set(SANITIZER_RUN setarch -R env "LD_PRELOAD=${SANITIZER_PRELOAD}" ${_san_env})
+    else ()
+        set(SANITIZER_RUN setarch -R env ${_san_env})
+    endif ()
     set(PYTHON3_EXEC ${SANITIZER_RUN} ${CMAKE_BINARY_DIR}/venv/bin/python3)
 endif ()
 
@@ -4467,4 +4502,57 @@ if (BUILD_TESTING OR TEST_OD)
             math(EXPR _barch_port "${_barch_port} + 20")
         endif ()
     endforeach ()
+endif ()
+
+# Coverage-guided fuzz targets - TODO 1075 (TEST-PLAN.md Phase 2).
+# With Clang, each target links libFuzzer (-fsanitize=fuzzer) on top of whatever
+# SANITIZE is set (typically address,undefined). With GCC, it links a standalone
+# corpus/mutation runner (test/fuzz/fuzz_standalone_main.cpp).
+if (FUZZ)
+    function(_barch_add_fuzz_target name)
+        if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            add_executable(${name} ${ARGN})
+            target_compile_options(${name} PRIVATE -fsanitize=fuzzer)
+            target_link_options(${name} PRIVATE -fsanitize=fuzzer)
+        else ()
+            add_executable(${name} test/fuzz/fuzz_standalone_main.cpp ${ARGN})
+        endif ()
+        target_include_directories(${name} PRIVATE src)
+    endfunction()
+
+    _barch_add_fuzz_target(fuzz_resp_request
+            test/fuzz/fuzz_resp_request.cpp
+            src/rpc/redis_parser.cpp
+            src/sastam.cpp
+            src/statistics.cpp
+            src/logger.cpp
+            src/lzr_log.cpp)
+    target_link_libraries(fuzz_resp_request PRIVATE fmt::fmt)
+
+    _barch_add_fuzz_target(fuzz_resp_reply
+            test/fuzz/fuzz_resp_reply.cpp
+            src/resp_reply.cpp
+            src/sastam.cpp
+            src/logger.cpp
+            src/lzr_log.cpp)
+    target_link_libraries(fuzz_resp_reply PRIVATE fmt::fmt)
+
+    _barch_add_fuzz_target(fuzz_aof_record
+            test/fuzz/fuzz_aof_record.cpp
+            src/aof_record.cpp)
+
+    _barch_add_fuzz_target(fuzz_glob
+            test/fuzz/fuzz_glob.cpp
+            src/glob.cpp)
+
+    _barch_add_fuzz_target(fuzz_queue_file
+            test/fuzz/fuzz_queue_file.cpp
+            src/queue_file.cpp)
+
+    add_custom_target(fuzz_targets DEPENDS
+            fuzz_resp_request
+            fuzz_resp_reply
+            fuzz_aof_record
+            fuzz_glob
+            fuzz_queue_file)
 endif ()

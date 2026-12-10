@@ -66,7 +66,6 @@ namespace redis {
             return false;
         }
         ptrdiff_t rem = (ptrdiff_t)(buffer_size - buffer_start);
-        ptrdiff_t end = rem + 1;
         if (hint >= 0) {
             // payload length, including 0 for `$0\r\n\r\n`. wait for the
             // terminator at that offset; an earlier CRLF is data.
@@ -95,17 +94,18 @@ namespace redis {
         }
         item.size = 2;
 
-        for (ptrdiff_t i = 2; i < end; i++) {
-            const auto* d = (const uint8_t*) memchr(&item.bytes[i-2],'\r',end);
+        // '\r' must have room for a following '\n' inside [0, rem). TODO 1075.
+        for (ptrdiff_t pos = 0; pos + 1 < rem; ) {
+            const auto* d = (const uint8_t*) memchr(item.bytes + pos, '\r', (size_t)(rem - 1 - pos));
             if (d == nullptr) break;
-            i += (d - &item.bytes[i-2]);
-            if (item.bytes[i-2] == '\r' &&
-                item.bytes[i-1] == '\n') {
-                item.size = i;
-                buffer_start += i;
+            pos = d - item.bytes;
+            if (item.bytes[pos + 1] == '\n') {
+                item.size = pos + 2;
+                buffer_start += pos + 2;
                 ++parameters_processed;
                 return true;
             }
+            ++pos;
         }
 
         return false;

@@ -1,0 +1,65 @@
+name: Fuzz (Clang libFuzzer + ASan + UBSan)
+
+# Coverage-guided fuzzing of barch's parsers and on-disk readers - TODO 1075
+# (TEST-PLAN.md Phase 2). Runs nightly on main and on manual dispatch.
+#
+# Any crash, ASan/UBSan finding, or differential mismatch fails the job and
+# uploads the reproducer artifact.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        type: string
+        default: "60"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build fuzz targets with Clang
+        run: |
+          set -xe
+          cmake -B build-fuzz \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DFUZZ=ON \
+            -DSANITIZE=address,undefined
+          cmake --build build-fuzz --target fuzz_targets --parallel "$(nproc)"
+
+      - name: Run libFuzzer targets
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '60' }}
+          ASAN_OPTIONS: "halt_on_error=1:exitcode=66:detect_leaks=0"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+        run: |
+          set -xe
+          mkdir -p fuzz-artifacts
+          for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file; do
+            corpus="test/fuzz/corpus/${target#fuzz_}"
+            mkdir -p "$corpus"
+            echo "=== Fuzzing $target for ${FUZZ_SECONDS}s ==="
+            "./build-fuzz/$target" "$corpus" \
+              -max_total_time="$FUZZ_SECONDS" \
+              -max_len=4096 \
+              -print_final_stats=1 \
+              -artifact_prefix="fuzz-artifacts/${target}-"
+          done
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          path: fuzz-artifacts/
+          if-no-files-found: ignore

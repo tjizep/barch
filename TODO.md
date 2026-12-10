@@ -4357,3 +4357,11 @@
 1070. [Done] Run Elle in the soak workflow [10-12-2026] Nr 1016 e1e816c
 
 1071. [Done] Soak rounds run until the nemesis has done a set number of faults [10-12-2026] Nr 1017 2bec872
+
+1072. [Done] Write a phased test plan in TEST-PLAN.md [10-12-2026] Nr 1018 d9ae201
+
+1073. [Done] Phase 1 of TEST-PLAN.md: add UBSan to CMakeLists.txt, fix findings, wire CI [10-12-2026] Nr 1019 d9ae201
+
+1074. [Done] Add rpc_timeout_s to test/configtest.py to fix CI [10-12-2026] Nr 1020 d9ae201
+
+1075. [Done] Phase 2 of TEST-PLAN.md: add fuzz harness, five targets, and fix redis_parser OOB read [10-12-2026] Nr 1021 d9ae201

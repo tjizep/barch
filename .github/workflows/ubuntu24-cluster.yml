@@ -106,3 +106,39 @@ jobs:
           name: cluster-tsan-node-logs
           path: build-tsan/t/TestCluster*/*.log
           if-no-files-found: ignore
+
+  cluster-asan-ubsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with the cluster, ASan and UBSan
+        run: |
+          set -xe
+          cmake -B build-asan-ubsan \
+             -DTEST_OD=ON \
+             -DADD_WASM=ON \
+             -DBARCH_CLUSTER=ON \
+             -DSANITIZE=address,undefined \
+             -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          # --parallel 2, as in ubuntu24-asan.yml: instrumented units are
+          # large enough that more runs the runner out of memory
+          cmake --build build-asan-ubsan --target barch --parallel 2
+          cmake --build build-asan-ubsan --target barchd --parallel 2
+          test -x build-asan-ubsan/barchd
+
+      - name: Cluster tests under ASan + UBSan
+        run: |
+          set -xe
+          cd build-asan-ubsan
+          # only the tests in ci/focus_tests.txt for now - TODO 803. An empty list runs them all
+          FOCUS=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$GITHUB_WORKSPACE/ci/focus_tests.txt" 2>/dev/null | paste -sd'|')
+          ctest -L cluster --output-on-failure ${FOCUS:+-R "^($FOCUS)\$"}
+
+      - name: Keep the node logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-asan-ubsan-node-logs
+          path: build-asan-ubsan/t/TestCluster*/*.log
+          if-no-files-found: ignore

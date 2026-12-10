@@ -64,8 +64,16 @@ endif ()
 # stack boundary. ASan's fake stacks (use-after-return) move that local to the heap,
 # so every call on a fiber looked like an overflow. Keep WAMR's locals on the real
 # stack; the rest of barch keeps the use-after-return checks. TODO 821
-if (SANITIZE STREQUAL "address" AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:--param=asan-use-after-return=0>)
-elseif (SANITIZE STREQUAL "address")
-    target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:-fsanitize-address-use-after-return=never>)
+if (SANITIZE STREQUAL "address" OR SANITIZE STREQUAL "address,undefined")
+    if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:--param=asan-use-after-return=0>)
+    else ()
+        target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:-fsanitize-address-use-after-return=never>)
+    endif ()
+endif ()
+# WAMR's fast-interpreter loader intentionally writes unaligned pointers into
+# its bytecode stream (STORE_PTR on x86_64). Keep barch's own alignment checks
+# on and exempt only WAMR's C sources. TODO 1073
+if (SANITIZE STREQUAL "undefined" OR SANITIZE STREQUAL "address,undefined")
+    target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-sanitize=alignment>)
 endif ()

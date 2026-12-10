@@ -4355,3 +4355,5 @@
 1069. [Done] Run Elle on the soak histories; the EDN merged rounds' keys [10-12-2026] Nr 1015 e1e816c
 
 1070. [Done] Run Elle in the soak workflow [10-12-2026] Nr 1016 e1e816c
+
+1071. [Done] Soak rounds run until the nemesis has done a set number of faults [10-12-2026] Nr 1017 2bec872

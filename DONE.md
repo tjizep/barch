@@ -50494,3 +50494,47 @@ Proof:
   /var/tmp/barch-soak-elle8000.
 - soak.yml parses as YAML; the steps are in order. Not run on GitHub:
   that needs a push. actionlint is not installed.
+
+## 1017. Soak rounds run until the nemesis has done a set number of faults [10-12-2026]
+
+TODO 1071. Asked: "Yes, fix it" - make a round's length follow the faults,
+not the machine's speed.
+
+Why: the first GitHub run of soak.yml (run 48576750519) passed, and Elle
+said valid on 18,024 operations. But its rounds lasted 6-9 s and saw 1, 1
+and 2 faults, with 0 unknown outcomes and 0 TRYAGAIN. Each list driver
+stopped after LIST_OPS (2000) operations, and the fast runner got through
+them before the nemesis had done much. Locally the same rounds last 20-40 s.
+
+Change:
+
+- nemesis.py takes --count N. It stops once the Nth fault is healed, skips
+  the gap after it, heals every node and logs "stopped after N faults".
+  0, the default, keeps the old run-until-SIGTERM behaviour.
+- parallel_driver_lists: with LIST_STOP set to a path, it runs until that
+  file exists. Without it, it keeps the fixed LIST_OPS count, so the
+  Antithesis template is unchanged.
+- soak.sh: each round removes /tmp/lists.stop in the workload, starts the
+  drivers in the background with LIST_STOP, and runs the nemesis with
+  --count FAULTS_PER_ROUND (default 4). When the nemesis exits it makes the
+  stop file and waits on the drivers. A driver failure fails the round.
+  finish() makes the stop file too, so a failed run doesn't leave drivers
+  running. LIST_OPS is no longer used by the soak.
+- lib/nemesis_selftest.py (new) runs the nemesis against a fake docker with
+  zero holds and gaps. It must exit by itself after exactly --count 3
+  faults, each healed, then heal all nodes. soak.sh runs it before the
+  cluster starts. On the old code it failed (unrecognized --count, exit 2).
+- README: the round section and the settings describe FAULTS_PER_ROUND.
+
+No timing threshold anywhere: the drivers stop on a file, made only after
+the nemesis has finished.
+
+Found: local soak, seed 9000, 3 rounds, BUILD=1, with Elle
+(/var/tmp/barch-soak-count9000). Every round logged "stopped after 4
+faults", at 28.5 s, 26.0 s and 19.6 s. Each list driver did 1,600-3,000
+operations a round. listcheck: 20,132 operations, 5 unknown, 3 met
+TRYAGAIN, 0 anomalies. Elle: 20,132 operations, valid
+(strict-serializable).
+
+Not done: soak.yml was not run on GitHub with this change. That needs a
+push first.

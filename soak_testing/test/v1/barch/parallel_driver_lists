@@ -10,9 +10,12 @@ two reads disagree on, or an append that vanished all fail the check.
 
 Reads go to the leader only. A follower read is not meant to be linearizable.
 
-LIST_OPS sets the operation count (DRIVER_OPS by default). soak.sh raises it,
-so the lists see faults after the other drivers stop. LIST_PREFIX names this
-run's lists; run-template.sh gives each run a new one, so lists stay short.
+LIST_OPS sets the operation count (DRIVER_OPS by default). With LIST_STOP set
+to a path, the driver runs until that file exists instead. soak.sh makes the
+file once the nemesis has done its faults for the round, so a round's length
+follows the faults, not the machine's speed (TODO 1071). LIST_PREFIX names
+this run's lists; run-template.sh gives each run a new one, so lists stay
+short.
 """
 import os
 
@@ -23,6 +26,12 @@ OPS = int(os.environ.get("LIST_OPS", os.environ.get("DRIVER_OPS", "200")))
 PREFIX = os.environ.get("LIST_PREFIX", "0")
 SPACE = at.LISTS
 KEYS = int(os.environ.get("LIST_KEYS", "4"))
+STOP = os.environ.get("LIST_STOP")
+
+
+def more(n):
+    """True while the driver should do operation n"""
+    return not os.path.exists(STOP) if STOP else n < OPS
 
 
 def main():
@@ -30,7 +39,8 @@ def main():
     hist = at.History("lists")
     tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
     appends = reads = 0
-    for n in range(OPS):
+    n = 0
+    while more(n):
         key = "l:%s:%d" % (PREFIX, at.rand_int(KEYS))
         if at.rand_int(2) == 0:
             value = "%s-%d" % (tag, n)
@@ -46,6 +56,7 @@ def main():
             at.sometimes(any(listcheck.HELD in e for e in cl.errors),
                          "a read held across a write that may not commit was refused")
             reads += status == at.OK
+        n += 1
     at.say("lists driver: %d appends and %d reads acknowledged" % (appends, reads))
 
 

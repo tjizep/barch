@@ -169,8 +169,10 @@ iptables and tc run in the `barch-at-nemesis` image inside the node's network
 namespace. The nodes get no extra capabilities. Clocks are not skewed, because
 containers share the host's clock.
 
-When the drivers finish, the nemesis stops and heals every node. Then
-`eventually_converge`, `eventually_linearizable` and `finally_digest` run on
+A round lasts until the nemesis has done `FAULTS_PER_ROUND` faults (4 by
+default) and healed every node. The list drivers run until then, so every
+round sees the same number of faults on a fast machine as on a slow one
+(TODO 1071). Then `eventually_converge`, `eventually_linearizable` and `finally_digest` run on
 the healed cluster. The
 nodes run with the SDK, so a broken `always` or a reached `unreachable` in
 barchd fails the run through `sdk-report.py`. Nothing is judged by time.
@@ -182,9 +184,8 @@ It does not replay barchd's thread schedule, so a rare failure may need
 several tries.
 
 Settings: `ROUNDS`, `SEED`, `FAULTS` (a comma list), `BUILD=1` to rebuild the
-images, `SDK=0` for nodes without the SDK, `OUT`, `KEEP=1`, and `LIST_OPS`
-(default 2000) for the list drivers. They run on after the other drivers
-stop, so their histories see faults. A node image
+images, `SDK=0` for nodes without the SDK, `OUT`, `KEEP=1`, and
+`FAULTS_PER_ROUND`. A node image
 with the SDK comes from `COMPILER=clang SDK=1 BUILD=1`.
 
 `.github/workflows/soak.yml` runs it on GitHub's free runners: 3 rounds

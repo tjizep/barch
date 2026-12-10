@@ -4,7 +4,8 @@ Injects faults into the local cluster while the drivers run - TODO 1062.
 
 It runs on the host, beside the containers, and uses the docker CLI. One fault
 at a time: it picks a fault and a node, holds the fault, heals it, waits, and
-picks again. SIGTERM or SIGINT stops it. On the way out it heals every node.
+picks again. SIGTERM or SIGINT stops it, and so does --count N: it stops once
+the Nth fault is healed (TODO 1071). On the way out it heals every node.
 
   kill       docker kill -s KILL, then docker start. The node keeps /data.
   pause      docker pause, then unpause.
@@ -119,6 +120,8 @@ def main():
     ap.add_argument("--faults", default=",".join(FAULTS), help="which faults to pick from")
     ap.add_argument("--hold", default="1,8", help="seconds a fault holds: min,max")
     ap.add_argument("--gap", default="0,4", help="seconds between faults: min,max")
+    ap.add_argument("--count", type=int, default=0,
+                    help="stop after this many faults; 0 runs until SIGTERM - TODO 1071")
     ap.add_argument("--log")
     args = ap.parse_args()
 
@@ -149,6 +152,8 @@ def main():
             stop.wait(h)
             heal(fault, node, args)
             say("#%d" % n, "healed", fault, node)
+            if n == args.count:
+                break
             stop.wait(g)
     finally:
         heal_all(nodes, args)

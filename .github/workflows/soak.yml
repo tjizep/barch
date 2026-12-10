@@ -1,0 +1,109 @@
+name: Soak
+
+# Runs the local cluster under faults - TODO 1062. soak_testing/soak.sh does the
+# work: four barchd nodes in containers, the test drivers, and nemesis.py
+# killing, pausing, isolating and slowing nodes. It runs on free runners and
+# needs no account.
+#
+#   nightly   Monday to Friday 02:00 UTC on main, 3 rounds
+#   weekly    Saturday 02:00 UTC on main, 10 rounds
+#   by hand   any branch; pick the rounds, seed and faults
+#
+# A failed run prints its seed. Run soak.sh again with that SEED to replay the
+# same faults. The logs are kept as an artifact.
+#
+# After the last round Elle, the checker from the Jepsen project, checks the
+# list histories too (soak_testing/elle.sh, TODO 1070). elle-cli is pinned to
+# a release and its sha256.
+
+on:
+  schedule:
+    - cron: "0 2 * * 1-5"
+    - cron: "0 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Rounds of drivers, faults and checks"
+        type: string
+        default: "3"
+      seed:
+        description: "Nemesis seed. Empty picks one."
+        type: string
+        default: ""
+      faults:
+        description: "Comma list from kill,pause,isolate,delay,loss"
+        type: string
+        default: "kill,pause,isolate,delay,loss"
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    # The clang build of barchd with the SDK is most of this.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pick the run
+        # inputs come in through env, not pasted into the script
+        env:
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+          IN_FAULTS: ${{ inputs.faults }}
+        run: |
+          set -eu
+          if [ "$EVENT" = schedule ]; then
+            if [ "$CRON" = "0 2 * * 6" ]; then rounds=10; else rounds=3; fi
+            seed=""; faults=kill,pause,isolate,delay,loss
+          else
+            rounds="$IN_ROUNDS"; seed="$IN_SEED"; faults="$IN_FAULTS"
+          fi
+          case "$rounds$seed" in *[!0-9]*) echo "rounds and seed must be numbers"; exit 1 ;; esac
+          [ -n "$seed" ] || seed=$(date +%s)
+          {
+            echo "ROUNDS=$rounds"
+            echo "SEED=$seed"
+            echo "FAULTS=$faults"
+          } >> "$GITHUB_ENV"
+          echo "::notice::soak seed $seed, $rounds rounds"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch elle-cli
+        env:
+          ELLE_VERSION: "0.1.11"
+          ELLE_SHA256: 9d3c72eaf3ccc4d0c7dc1da710264dee01f03af58c9fa177fec3f78ff5af1779
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/elle-cli"
+          mkdir -p "$dir"
+          zip="$dir/elle-cli-bin-$ELLE_VERSION.zip"
+          curl -fsSL -o "$zip" \
+            "https://github.com/ligurio/elle-cli/releases/download/$ELLE_VERSION/elle-cli-bin-$ELLE_VERSION.zip"
+          echo "$ELLE_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$dir"
+          jar="$dir/target/elle-cli-$ELLE_VERSION-standalone.jar"
+          test -f "$jar"
+          echo "ELLE=$jar" >> "$GITHUB_ENV"
+      - name: Build and soak
+        env:
+          BUILD: "1"
+          COMPILER: clang
+          SDK: "1"
+          OUT: ${{ runner.temp }}/soak
+        run: soak_testing/soak.sh
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ env.SEED }}
+          path: ${{ runner.temp }}/soak
+          if-no-files-found: ignore

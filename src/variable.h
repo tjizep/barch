@@ -46,14 +46,17 @@ private:
     std::string name;
 };
 struct wrapped_variable_t;
+// The vectors below hold an incomplete type, so they take no `{}` initializer:
+// clang instantiates the constructor for one, before wrapped_variable_t is
+// complete. Default initialization gives the same empty vector.
 // a map and a set carry the same elements an array does - a map as alternating key
 // and value - so they wrap the vector instead of repeating it. they exist only so the
 // writer can tell the three apart and pick the right RESP3 type
 struct map_t {
-    heap::vector<wrapped_variable_t> items{};
+    heap::vector<wrapped_variable_t> items;
 };
 struct set_t {
-    heap::vector<wrapped_variable_t> items{};
+    heap::vector<wrapped_variable_t> items;
 };
 // RESP3 tags a verbatim string with a three letter format, "txt" or "mkd"
 struct verbatim_t {
@@ -61,7 +64,7 @@ struct verbatim_t {
     std::string text{};
 };
 // 0 - var_bool, 1 - var_int64, 2 - var_uint64, 3 - var_double, 4 - var_string, 5 - var_null, 6 - var_error
-typedef std::variant<bool, int64_t, uint64_t, double, std::string, nullptr_t, error, heap::vector<wrapped_variable_t>,
+typedef std::variant<bool, int64_t, uint64_t, double, std::string, std::nullptr_t, error, heap::vector<wrapped_variable_t>,
                      map_t, set_t, verbatim_t> variable_t;
 
 struct wrapped_variable_t{

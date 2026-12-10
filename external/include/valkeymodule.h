@@ -848,6 +848,11 @@ typedef void (*ValkeyModuleUserChangedFunc)(uint64_t client_id, void *privdata);
 #ifndef VALKEYMODULE_ATTR_COMMON
 #if defined(__GNUC__) && !(defined(__clang__) && defined(__cplusplus))
 #define VALKEYMODULE_ATTR_COMMON __attribute__((__common__))
+#elif defined(__clang__) && defined(__cplusplus)
+/* barch change, TODO 1058: clang has no common in C++. Every file that includes
+ * this header defines the pointers, so the link fails on duplicates. weak gives
+ * the same result as common: one zeroed definition. */
+#define VALKEYMODULE_ATTR_COMMON __attribute__((weak))
 #else
 #define VALKEYMODULE_ATTR_COMMON
 #endif

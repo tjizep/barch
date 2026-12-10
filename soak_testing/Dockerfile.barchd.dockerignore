@@ -1,0 +1,19 @@
+# The context is the repository root, which is tens of GB of build trees and
+# data. Send only what configure and the barchd build read.
+*
+!CMakeLists.txt
+!cmake/
+!src/
+!external/
+!ci/
+!test/
+test/build/
+test/Debug/
+test/Release/
+test/RelWithDebInfo/
+test/MinSizeRel/
+test/__pycache__/
+!generate_badge.sh
+!coverage.svg
+!soak_testing/node-entrypoint.sh
+!soak_testing/libvoidstar.so

@@ -13,11 +13,16 @@
 #include <experimental/type_traits>
 
 struct vector_stream;
+/*
+ * asio has expires_after(); expires_from_now() is gone. This looked for the old
+ * name, found nothing, and set no timeout - TODO 1063. Streams passed in as
+ * std::istream get none either; rpc/idle_stream.h times those.
+ */
 template<typename T>
-using expires_from_now_t = decltype( std::declval<T&>().expires_from_now(std::chrono::seconds(10)) );
+using expires_after_t = decltype( std::declval<T&>().expires_after(std::chrono::seconds(10)) );
 
 template<typename T>
-constexpr bool has_expires_from_now = std::experimental::is_detected_v<expires_from_now_t, T>;
+constexpr bool has_expires_after = std::experimental::is_detected_v<expires_after_t, T>;
 
 template<typename T>
 using nostats_t = decltype( std::declval<T&>().nostats() );
@@ -29,16 +34,16 @@ constexpr bool has_nostats = std::experimental::is_detected_v<nostats_t, T>;
 template <typename T>
 static void read_expires(T& stream)
 {
-    if constexpr (has_expires_from_now<T>) {
-        stream.expires_from_now(barch::get_rpc_read_to_s());
+    if constexpr (has_expires_after<T>) {
+        stream.expires_after(barch::get_rpc_read_to_s());
     }
 }
 
 template <typename T>
 static void write_expires(T& stream)
 {
-    if constexpr (has_expires_from_now<T>) {
-        stream.expires_from_now(barch::get_rpc_write_to_s());
+    if constexpr (has_expires_after<T>) {
+        stream.expires_after(barch::get_rpc_write_to_s());
     }
 
 }

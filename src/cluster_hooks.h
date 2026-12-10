@@ -134,6 +134,12 @@ namespace barch::cluster {
         /** the last index applied here */
         [[nodiscard]] virtual uint64_t applied() const = 0;
         /**
+         * Whether this node's copy may hold a write that isn't known to have
+         * committed, or misses one that has - TODO 1066. It's rebuilt from the group
+         * before anything reads it again.
+         */
+        [[nodiscard]] virtual bool untrusted() const = 0;
+        /**
          * What this group is called in sessions, heartbeats and routes: the space's
          * name, or `<space>/<k>` for the k-th group of a space split over several -
          * TODO 615. Each group has its own log, so its indexes mean nothing to another.

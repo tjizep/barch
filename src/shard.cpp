@@ -2600,7 +2600,8 @@ bool barch::shard::commit_held(write_hold& h, std::string& why) {
             result = records.size() == 1 ? raft->commit(records[0], get_shard_number(), why, true)
                                          : raft->commit_applied(records, get_shard_number(), why);
         } catch (const std::exception& e) {
-            // it may be in the log, so the writes stay, as for a write whose commit threw
+            // it may be in the log, so the writes stay and the copy is untrusted, as
+            // for unknown
             why = e.what();
             return false;
         }
@@ -2613,7 +2614,11 @@ bool barch::shard::commit_held(write_hold& h, std::string& why) {
                 undo_refused(value_type(writes[i].key.data(), (unsigned) writes[i].key.size()), writes[i].was);
             return false;
         case cluster::binding::result::unknown:
-            // it may commit yet, so they stay; the binding rebuilds the space
+            /*
+             * It may commit yet, so they stay; the binding rebuilds the space. It
+             * marked the copy untrusted first, so a read held on this latch is
+             * refused when it gets it, not shown them - TODO 1066.
+             */
             return false;
     }
     // what the callers would have done once their commits returned
@@ -2740,7 +2745,8 @@ bool barch::shard::raft_commit(aof::record_type type, value_type unfiltered_key,
             undo_refused(unfiltered_key, was);
             throw_exception<std::runtime_error>(why.c_str());
         case cluster::binding::result::unknown:
-            // it may commit yet, so it stays; the binding rebuilds the space
+            // it may commit yet, so it stays; the binding rebuilds the space, and
+            // a read held on this latch is refused - TODO 1066
             throw_exception<std::runtime_error>(why.c_str());
     }
     return true;

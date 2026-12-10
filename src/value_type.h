@@ -18,7 +18,7 @@ namespace art {
         value_type() : bytes(nullptr), size(0) {
         }
 
-        explicit value_type(nullptr_t): bytes(nullptr), size(0) {
+        explicit value_type(std::nullptr_t): bytes(nullptr), size(0) {
         }
 
         explicit value_type(const logical_address &value): bytes((const uint8_t *) &value), size(sizeof(int64_t)) {

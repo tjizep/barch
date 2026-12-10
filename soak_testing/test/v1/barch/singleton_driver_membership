@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""
+Adds n4 to the cluster, or takes it out if it's in - TODO 1057.
+
+The other drivers keep writing meanwhile. JOIN and REMOVE may be refused or
+time out under faults; that's allowed. What must hold is checked by the other
+drivers and by the eventually_ checks: no acknowledged write is lost and the
+members agree.
+"""
+import os
+
+import redis
+
+import barch_at as at
+
+
+def main():
+    # Only the weekly run moves n4 - TODO 1060
+    if os.environ.get("MEMBERSHIP", "1") == "0":
+        at.say("membership: off for this run")
+        return
+    spare = at.SPARE
+    try:
+        nid = at.node_id(spare)
+        member = at.is_member(spare)
+    except (redis.RedisError, OSError) as e:
+        at.say("membership: %s didn't answer: %s" % (spare, e))
+        return
+    if not member:
+        first = at.VOTERS[at.rand_int(len(at.VOTERS))]
+        try:
+            reply = at.client(spare).execute_command("CLUSTER", "JOIN", first, str(at.PORT))
+            at.say("membership: %s joined through %s: %s" % (spare, first, reply))
+            at.sometimes(True, "the spare node joined the cluster under load")
+        except (redis.RedisError, OSError) as e:
+            at.say("membership: JOIN refused: %s" % e)
+            at.sometimes(True, "a JOIN was refused")
+    else:
+        cl = at.Cluster(None)
+        status, reply = cl.call("CLUSTER", "REMOVE", nid)
+        at.say("membership: REMOVE %s: %s %s" % (nid, status, reply))
+        at.sometimes(status == at.OK, "the spare node was removed under load")
+
+
+if __name__ == "__main__":
+    main()

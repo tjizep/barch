@@ -1,0 +1,55 @@
+# Three cluster members, a fourth that the membership driver adds and removes,
+# and the workload that runs the drivers - TODO 1057.
+#
+# Antithesis pulls the images by name from its registry. For a local run,
+# soak_testing/run-local.sh builds them and starts the same containers with docker run.
+services:
+  n1: &node
+    image: barch-antithesis-node:latest
+    hostname: n1
+    container_name: n1
+    environment:
+      NODE_HOST: n1
+    volumes:
+      - n1:/data
+  n2:
+    <<: *node
+    hostname: n2
+    container_name: n2
+    environment:
+      NODE_HOST: n2
+    volumes:
+      - n2:/data
+  n3:
+    <<: *node
+    hostname: n3
+    container_name: n3
+    environment:
+      NODE_HOST: n3
+    volumes:
+      - n3:/data
+  n4:
+    <<: *node
+    hostname: n4
+    container_name: n4
+    environment:
+      NODE_HOST: n4
+    volumes:
+      - n4:/data
+  workload:
+    image: barch-antithesis-workload:latest
+    hostname: workload
+    container_name: workload
+    environment:
+      VOTERS: n1,n2,n3
+      SPARE: n4
+      # launch.sh sets 0 for every run but the weekly one. At 0 the
+      # membership driver exits at once.
+      MEMBERSHIP: "1"
+    depends_on: [n1, n2, n3, n4]
+
+volumes:
+  n1:
+  n2:
+  n3:
+  n4:

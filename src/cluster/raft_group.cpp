@@ -1,6 +1,7 @@
 //
 // One Raft group on this node - TODO 610.
 //
+#include "../antithesis_hooks.h"
 #include "raft_group.h"
 #include "raft_auth.h"
 
@@ -110,6 +111,7 @@ namespace barch::cluster {
             }
             barch::err({"raft stopped this process with code", (int64_t) code, "- its log", store->path(),
                         "can't be trusted"});
+            BARCH_UNREACHABLE("raft stopped the process", {{"code", (int64_t) code}, {"log", store->path()}});
             std::abort();
         }
 
@@ -391,13 +393,30 @@ namespace barch::cluster {
             if (!g || std::atol(g) == (long) opt.group)
                 deaf = f;
         }
-        init.raft_callback_ = [this, closing = closing, marks = marks, deaf](nuraft::cb_func::Type t,
-                                                                             nuraft::cb_func::Param* p) {
+        /*
+         * Test knob, TODO 1066: while this file exists the group is mute. It sends no
+         * appends and no heartbeats, but hears everything and takes its own clients'
+         * appends. A muted leader's new entry never leaves it, so the others elect a
+         * leader without it, and its commit comes back unknown.
+         */
+        std::string mute;
+        if (const char* f = std::getenv("BARCH_TEST_MUTE_FILE")) {
+            const char* g = std::getenv("BARCH_TEST_MUTE_GROUP");
+            if (!g || std::atol(g) == (long) opt.group)
+                mute = f;
+        }
+        init.raft_callback_ = [this, closing = closing, marks = marks, deaf, mute](nuraft::cb_func::Type t,
+                                                                                   nuraft::cb_func::Param* p) {
             if (t == nuraft::cb_func::ProcessReq || t == nuraft::cb_func::RequestAppendEntries)
                 barch::test::jitter("raft_msg"); // TODO 805
             if (!deaf.empty() && (t == nuraft::cb_func::ProcessReq || t == nuraft::cb_func::RequestAppendEntries)) {
                 std::error_code ec;
                 if (std::filesystem::exists(deaf, ec))
+                    return nuraft::cb_func::ReturnCode::ReturnNull;
+            }
+            if (!mute.empty() && t == nuraft::cb_func::RequestAppendEntries) {
+                std::error_code ec;
+                if (std::filesystem::exists(mute, ec))
                     return nuraft::cb_func::ReturnCode::ReturnNull;
             }
             /*

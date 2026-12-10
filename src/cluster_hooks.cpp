@@ -52,6 +52,32 @@ namespace barch::cluster {
         }
     }
 
+    namespace {
+        /*
+         * Test knob - TODO 1066: while BARCH_TEST_READ_HOLD_FILE exists, a read let
+         * in up front waits here, before it takes any latch. It makes <file>.held
+         * first, so a test knows the read is in.
+         */
+        void hold_read() {
+            static const char* file = std::getenv("BARCH_TEST_READ_HOLD_FILE");
+            if (!file || !*file)
+                return;
+            const std::string f = file;
+            if (FILE* h = std::fopen(f.c_str(), "r")) {
+                std::fclose(h);
+                if (FILE* m = std::fopen((f + ".held").c_str(), "w"))
+                    std::fclose(m);
+                for (;;) {
+                    FILE* again = std::fopen(f.c_str(), "r");
+                    if (!again)
+                        break;
+                    std::fclose(again);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+        }
+    }
+
     bool readable(binding& b, session& s, bool wait) {
         return b.leader_read(wait) || (s.follower_reads && b.follower_read(s.after[b.label()], 200));
     }
@@ -74,6 +100,16 @@ namespace barch::cluster {
                 throw std::runtime_error(why);
             if (p.unchecked > 0)
                 return;
+            /*
+             * Let in up front, then held on the latch by a write whose commit came
+             * back unknown - TODO 1066. That write is still in the tree, so the copy
+             * is untrusted until it's rebuilt. The writer marked it so before it let
+             * the latch go, and this thread has the latch now.
+             */
+            if (p.read.count(b.get()) && b->untrusted())
+                throw std::runtime_error(
+                    "TRYAGAIN this node's copy of the space is being rebuilt; the read waited on a "
+                    "write that may not commit");
         }
         if (p.read.count(b.get()))
             return;
@@ -87,6 +123,8 @@ namespace barch::cluster {
             throw std::runtime_error(b->not_leader());
         }
         p.read[b.get()] = b;
+        if (shard == SIZE_MAX)
+            hold_read();
     }
 
     unchecked_reads::unchecked_reads() { ++reads_here().unchecked; }

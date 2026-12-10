@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""
+Appends and reads on a few shared lists, recorded as a history - TODO 1065.
+
+Every copy of this driver appends to the same lists with RPUSH and reads them
+whole with LRANGE, through whichever node leads the space. Each appended value
+is unique. The history goes to /history, and eventually_linearizable checks
+it with listcheck.py: a read that misses a finished append, a list whose order
+two reads disagree on, or an append that vanished all fail the check.
+
+Reads go to the leader only. A follower read is not meant to be linearizable.
+
+LIST_OPS sets the operation count (DRIVER_OPS by default). soak.sh raises it,
+so the lists see faults after the other drivers stop. LIST_PREFIX names this
+run's lists; run-template.sh gives each run a new one, so lists stay short.
+"""
+import os
+
+import barch_at as at
+import listcheck
+
+OPS = int(os.environ.get("LIST_OPS", os.environ.get("DRIVER_OPS", "200")))
+PREFIX = os.environ.get("LIST_PREFIX", "0")
+SPACE = at.LISTS
+KEYS = int(os.environ.get("LIST_KEYS", "4"))
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    hist = at.History("lists")
+    tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    appends = reads = 0
+    for n in range(OPS):
+        key = "l:%s:%d" % (PREFIX, at.rand_int(KEYS))
+        if at.rand_int(2) == 0:
+            value = "%s-%d" % (tag, n)
+            hist.invoke("append", key, value)
+            status, reply = cl.call("RPUSH", key, value)
+            hist.complete(status, reply, "append", key, value, cl.errors)
+            appends += status == at.OK
+            at.sometimes(status == at.UNKNOWN, "a list append's outcome was unknown")
+        else:
+            hist.invoke("read", key)
+            status, reply = cl.call("LRANGE", key, "0", "-1", write=False)
+            hist.complete(status, reply, "read", key, list(reply) if status == at.OK else None, cl.errors)
+            at.sometimes(any(listcheck.HELD in e for e in cl.errors),
+                         "a read held across a write that may not commit was refused")
+            reads += status == at.OK
+    at.say("lists driver: %d appends and %d reads acknowledged" % (appends, reads))
+
+
+if __name__ == "__main__":
+    main()

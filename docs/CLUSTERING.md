@@ -647,6 +647,12 @@ answers for itself, and checks each local one returns an error.
 values (sorted), its items, its members with their scores. Before TODO 668 it counted
 only their names, so a member missing an `HSET` matched the others.
 
+`CLUSTER DIGEST` answers `TRYAGAIN` while its copy isn't one the log reached at the
+applied index it names: while a rebuild is due or going, while a snapshot is copied
+in, and when an entry was applied during its scan. A rebuild applies the whole log
+again over the copy, so keys go back to old values until it's done. Before TODO 1064
+a digest taken then named the others' applied index and a different checksum.
+
 **Paths that aren't commands.**
 
 | Path | In a replicated space |

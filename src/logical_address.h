@@ -80,7 +80,7 @@ struct logical_address {
     }
 
 
-    logical_address &operator =(nullptr_t) {
+    logical_address &operator =(std::nullptr_t) {
         index = 0;
         return *this;
     }

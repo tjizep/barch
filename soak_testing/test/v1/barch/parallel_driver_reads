@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""
+Read after write across connections, answered by a follower - TODO 1057.
+
+Writes a key on the leader, takes the index it committed at with CLUSTER INDEX,
+then reads it on another connection to any node with CLUSTER READS FOLLOWER
+and CLUSTER AFTER <index>. A node may refuse that read, but if it answers, the
+answer must be the write.
+"""
+import os
+
+import redis
+
+import barch_at as at
+
+OPS = int(os.environ.get("DRIVER_OPS", "100"))
+SPACE = at.READS
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    ledger = at.Ledger("reads")
+    tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    answered = 0
+    for n in range(OPS):
+        key, value = "r:%s-%d" % (tag, n), "v%d" % n
+        ledger.intent(SPACE, key, value)
+        status, _ = cl.call("SET", key, value)
+        if status != at.OK:
+            continue
+        ledger.acked(SPACE, key, value)
+        try:
+            index = cl.conn(cl.target).execute_command("CLUSTER", "INDEX", SPACE)
+        except (redis.RedisError, OSError):
+            cl.drop(cl.target)
+            continue
+        host = at.VOTERS[at.rand_int(len(at.VOTERS))]
+        try:
+            r = at.client(host, SPACE)
+            r.execute_command("CLUSTER", "READS", "FOLLOWER")
+            r.execute_command("CLUSTER", "AFTER", SPACE, str(index))
+            got = r.execute_command("GET", key)
+            r.close()
+        except redis.ResponseError as e:
+            text = str(e)
+            at.check(text.startswith(("NOTLEADER", "TRYAGAIN")),
+                     "a follower read after CLUSTER AFTER is answered or redirected",
+                     {"host": host, "error": text})
+            continue
+        except (redis.ConnectionError, redis.TimeoutError, OSError):
+            continue
+        answered += 1
+        at.check(got == value, "a read after CLUSTER AFTER sees the write it names",
+                 {"host": host, "key": key, "index": index, "want": value, "got": got})
+        at.sometimes(True, "a follower read after CLUSTER AFTER was answered")
+    at.say("reads driver: %d reads answered" % answered)
+
+
+if __name__ == "__main__":
+    main()

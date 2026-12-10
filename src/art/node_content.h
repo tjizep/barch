@@ -57,7 +57,7 @@ namespace art {
         encoded_element(stored_type &value, uintptr_t base) : value(value), base(base) {
         }
 
-        encoded_element &operator=(nullptr_t) {
+        encoded_element &operator=(std::nullptr_t) {
             value = 0;
             return *this;
         }

@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""The same checks as eventually_converge, once more at the end of a run - TODO 1057."""
+import runpy
+import os
+
+runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "eventually_converge"),
+               run_name="__main__")

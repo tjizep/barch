@@ -274,7 +274,7 @@ namespace art {
         logical_address logical{nullptr};
         node_ptr_storage storage{};
 
-        void set(nullptr_t) {
+        void set(std::nullptr_t) {
             storage.size = 0;
             is_leaf = false;
             logical = nullptr;
@@ -291,7 +291,7 @@ namespace art {
             is_leaf = true;
         }
 
-        bool operator ==(nullptr_t) const {
+        bool operator ==(std::nullptr_t) const {
             if (is_leaf) return logical.null();
             return storage.null();
         }
@@ -328,7 +328,7 @@ namespace art {
             return *this;
         }
 
-        node_ptr_t &operator =(nullptr_t l) {
+        node_ptr_t &operator =(std::nullptr_t l) {
             set(l);
             return *this;
         }

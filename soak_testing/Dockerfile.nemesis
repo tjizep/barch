@@ -1,0 +1,7 @@
+# The nemesis's network tool - TODO 1062. nemesis.py runs it with
+# --net container:<node> --cap-add NET_ADMIN, so iptables and tc act on that
+# node's network. The nodes themselves run without extra capabilities.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends iptables iproute2 \
+    && rm -rf /var/lib/apt/lists/*

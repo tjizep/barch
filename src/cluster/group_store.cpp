@@ -1,6 +1,7 @@
 //
 // One Raft group's durable state, in one file - TODO 610.
 //
+#include "../antithesis_hooks.h"
 #include "group_store.h"
 #include <chrono>
 #include <thread>
@@ -84,6 +85,7 @@ namespace barch::cluster {
 
         [[noreturn]] void die(const char* what) {
             barch::err({"stopping:", what});
+            BARCH_UNREACHABLE("raft log store stopped the process", {{"what", what}});
             std::abort();
         }
     }

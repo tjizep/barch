@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""
+The list histories are linearizable - TODO 1065.
+
+Runs after eventually_converge, on a healed cluster. Reads each list in the
+histories once more through the leader and records that read in the history too, so an
+acknowledged append that vanished shows up as a lost append. Then
+listcheck.py checks every driver's history. Each anomaly is one failed check.
+
+The history in elle-cli's form goes to /history/lists.edn, for a cross-check.
+"""
+import os
+
+import barch_at as at
+import listcheck
+
+def main():
+    cl = at.Cluster(at.LISTS)
+    hist = at.History("final")
+    ops, _ = listcheck.load([at.HISTORY_DIR])
+    for key in sorted({o.k for o in ops}):
+        hist.invoke("read", key)
+        status, reply = cl.call("LRANGE", key, "0", "-1", write=False)
+        hist.complete(status, reply, "read", key, list(reply) if status == at.OK else None)
+        at.check(status == at.OK, "a healed cluster answers a list read", {"key": key, "reply": reply})
+
+    ops, bad = listcheck.load([at.HISTORY_DIR])
+    found = bad + listcheck.check(ops)
+    listcheck.edn(ops, os.path.join(at.HISTORY_DIR, "lists.edn"))
+    for a in found:
+        at.check(False, "the list history is linearizable", {"anomaly": a})
+    if not found:
+        at.check(True, "the list history is linearizable")
+    reads = sum(o.f == "read" and o.type == "ok" for o in ops)
+    appends = sum(o.f == "append" and o.type == "ok" for o in ops)
+    unknown = sum(o.type == "info" for o in ops)
+    tryagain, held = listcheck.reasons(ops)
+    at.say("linearizable: %d operations (%d ok appends, %d ok reads, %d unknown), %d anomalies;"
+           " %d met TRYAGAIN, %d held reads refused"
+           % (len(ops), appends, reads, unknown, len(found), tryagain, held))
+
+
+if __name__ == "__main__":
+    main()

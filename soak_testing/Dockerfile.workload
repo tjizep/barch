@@ -1,0 +1,18 @@
+# The workload: cluster setup and the test template drivers - TODO 1057.
+#
+#   docker build -f soak_testing/Dockerfile.workload -t barch-antithesis-workload soak_testing
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-venv ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir "redis>=5,<8" antithesis
+ENV PATH=/opt/venv/bin:$PATH
+ENV PYTHONPATH=/opt/barch/lib
+COPY lib/ /opt/barch/lib/
+COPY setup.py /opt/barch/setup.py
+COPY run-template.sh /opt/barch/run-template.sh
+COPY test/ /opt/antithesis/test/
+RUN chmod +x /opt/barch/run-template.sh /opt/antithesis/test/v1/barch/* && mkdir -p /ledger /history
+ENTRYPOINT ["python3", "/opt/barch/setup.py"]

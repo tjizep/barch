@@ -91,7 +91,10 @@ class Reader:
                 c = redis.Redis(host="127.0.0.1", port=self.node.port, socket_timeout=5,
                                 socket_connect_timeout=0.2, decode_responses=True)
                 while not self.stopping.is_set():
-                    c.execute_command("CLUSTER", "DIGEST", SPACE)
+                    try:
+                        c.execute_command("CLUSTER", "DIGEST", SPACE)
+                    except redis.exceptions.TryAgainError:
+                        pass                # an answer: its group is starting - TODO 1064
                     self.answers += 1
             except redis.RedisError:
                 time.sleep(0.005)

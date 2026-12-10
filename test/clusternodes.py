@@ -132,6 +132,13 @@ class Node:
         return "(this node)" in self.group_line(space)
 
     def digest(self, space):
+        """DIGEST says TRYAGAIN while the copy is being rebuilt or applied to -
+        TODO 1064. That passes, so this asks again"""
+        for _ in range(600):
+            try:
+                return self.client().execute_command("CLUSTER", "DIGEST", space)
+            except redis.exceptions.TryAgainError:
+                time.sleep(0.05)
         return self.client().execute_command("CLUSTER", "DIGEST", space)
 
 

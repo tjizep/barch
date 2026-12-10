@@ -3590,6 +3590,14 @@ else()
         set_tests_properties(TestRetrieveCrash PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # a RETRIEVE from a source that goes silent fails instead of hanging -
+        # TODO 1063. The old code hangs, and the TIMEOUT is what says so
+        add_test(NAME TestRetrieveSilent
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/retrievesilenttest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestRetrieveSilent PROPERTIES ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd" TIMEOUT 300)
+
         # barch's files stay where they started when the working directory moves -
         # TODO 526
         add_test(NAME TestDataDir
@@ -3888,6 +3896,13 @@ if (BARCH_CLUSTER AND TEST_OD)
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterleasetest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(TestClusterLease PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+    # a write whose commit comes back unknown is taken back before a waiting read
+    # can see it - TODO 1066
+    add_test(NAME TestClusterUnknownRead
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterunknownreadtest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterUnknownRead PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
     # a follower NuRaft calls isolated (N22) stays up and catches up - TODO 814
@@ -4339,6 +4354,13 @@ if (BARCH_CLUSTER AND TEST_OD)
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterrebuildtest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(TestClusterRebuild PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+    # a member's digest names no applied index while it rebuilds - TODO 1064
+    add_test(NAME TestClusterRebuildDigest
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterrebuilddigesttest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterRebuildDigest PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
     # the Raft ports over TLS, through a leader killed under writes - TODO 620

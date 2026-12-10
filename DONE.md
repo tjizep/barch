@@ -49626,3 +49626,871 @@ Results (TSan RelWithDebInfo, cluster on, scratch tree):
 
 Not run: release build and the wine Windows build. Nothing here is platform
 specific.
+
+## 1002. The eviction sweep stopped short while a writer held its batch of the memory count [09-12-2026]
+
+TODO 1056. TestFunctionEviction failed every time under BARCH_COMPRESSION=zstd.
+With maxmemory 4096 on one shard, 95 of 500 plain keys stayed.
+
+What was found. The guess was compressed values. It was not that: nothing got
+compressed (value_bytes_compressed was 0). Two things together kept the keys.
+
+- The data count is batched. Each thread hands in its allocations once they
+  pass 16 KB (TODO 868). The connection that wrote the 500 keys still held
+  12.6 KB it had not handed in: 45,468 bytes held, 32,856 counted. Every sweep
+  checks the count before it takes a page, so it stopped with 10,683 bytes of
+  data held against a 4096 byte maxmemory. The count read 3 bytes.
+- Under zstd the LRU bits are stamped before eviction is turned on, since
+  compression needs them too. So the first pass over the page only cleared the
+  bit on some keys (second chance) and took the rest. Taking those keys needed
+  a second pass, and the count said there was no pressure left. Without zstd
+  nothing is stamped, one pass takes the whole page, and the bad count never
+  shows.
+
+What changed.
+- statistics.cpp: each thread's batch is an atomic on a list under a mutex.
+  `logical_allocated_settled()` adds every batch to the handed-in total. It
+  reads the batches first, with acquire against a release store of 0 in
+  add_logical, so it can count a batch twice for a moment and never miss one.
+  The write path still uses the batched count.
+- statistics.h: `memory_for_eviction()`, memory_for_limit with the settled
+  count. The five sweep checks in shard.cpp and fs_evictable in key_space.cpp
+  use it, so whole-file eviction and the key sweep still agree.
+- functionevicttest.py: after maxmemory 4096 it waits for bytes_addressable
+  (a walk of the shards, not the batched count) to fall under 4096. Then it
+  sets maxmemory 1 and expects every plain key gone. Even with the fix, 19 keys
+  (about 1.9 KB) stay under zstd at 4096, and that's correct: the data is
+  under the threshold, and the sweep doesn't have to come back for keys it
+  gave a second chance. So the old "every key gone at 4096" was not the rule.
+- CMakeLists.txt: TestFunctionEvictionZstd runs the same test with
+  BARCH_COMPRESSION=zstd, so CI sees it.
+
+Proof. The new test under zstd on the 07-12 module fails with "the sweep
+stopped with 10683 bytes of data held". On the new build it passes. Without
+zstd it passes on both, for the reason above.
+
+Results (Release, scratch tree):
+- BARCH_COMPRESSION=zstd ctest -L short: 238 of 238.
+- Eviction tests (Evict|LruRecency): 13 of 13, before and after the final
+  memory-order change.
+- TSan RelWithDebInfo: TestFunctionEviction, TestFunctionEvictionZstd,
+  TestFsEviction, TestVolatileEvict, TestTxEvictSnap all pass, with no reports.
+
+Left alone: STATS and INFO still show the batched logical_allocated.
+
+## 1003. Antithesis integration, phases 1 and 2 [09-12-2026]
+
+TODO 1057. Built the images and the test template so barch's Raft cluster can
+run under Antithesis. All files are new and sit in `antithesis/`, uncommitted.
+
+What's there:
+
+- `Dockerfile.barchd`: a two stage build of barchd with `BARCH_CLUSTER=ON`,
+  RelWithDebInfo, symbols in `/symbols`. Build args `COMPILER` (gcc default),
+  `MARCH` (x86-64-v2 default) and `INSTRUMENT` (0 default).
+- `Dockerfile.workload`: Python drivers with redis-py and the Antithesis SDK.
+- `Dockerfile.config` and `docker-compose.yaml`: voters n1-n3, spare n4, and
+  the workload container.
+- `setup.py`: forms the cluster, turns Raft on for the kv, reads and locks
+  spaces, then signals setup complete.
+- `test/v1/barch/`: parallel drivers for kv, follower reads and locks; a
+  singleton membership driver that adds and removes n4; an anytime leader
+  check; eventually and finally convergence checks over a per-driver ledger.
+- `run-local.sh`: builds both images, runs five containers, runs the template,
+  restarts n2, and checks convergence again.
+
+What the entry predicted and what was found:
+
+- The plan said "built with clang". barch doesn't build with clang. The PCH
+  fails on an unqualified `nullptr_t` in `src/logical_address.h:83`,
+  `src/value_type.h:21` and `src/variable.h:64`; only gcc's headers make it
+  global. The image builds with gcc by default. Coverage instrumentation needs
+  clang, so `INSTRUMENT=1` fails until barch is ported to clang.
+- Clang 18.1.3, Ubuntu 24.04's default, crashes (signal 11) compiling NumKong's
+  `nk_cast_sapphire` in `c/dispatch_other.c`. The image uses clang-20.
+- liburing's configure runs `./configure --cc=gcc` and CMakeLists.txt ignores
+  a failure. With no gcc in the image the link failed on a missing
+  `liburing.a`. The image now has gcc. liburing is never instrumented.
+- `BARCH_MARCH` defaults to `native`. An image built here could SIGILL on an
+  Antithesis host. The image passes `x86-64-v2`.
+- `TEST_OD` can't be switched off (`if (NOT TEST_OD) set(TEST_OD ON)`, as in
+  TODO 211). Every configure fetches and builds Valkey. Inside the image it
+  only costs time.
+- The host has no `docker compose` and no buildx. The legacy builder ignores
+  the per-Dockerfile ignore file and the checkout is 55 GB. `run-local.sh`
+  stages only the needed sources into a temporary directory and uses plain
+  `docker run` on its own network. The settle condition in the TODO said
+  `docker compose up`; this is the equivalent.
+- The deps were fetched inside the build. The host build trees weren't touched.
+
+Local run (fifth build, no faults):
+
+- membership: n4 joined through n2. The second membership call tried to JOIN
+  again and got "this node is already in a cluster". Its `EXISTS node:<id>`
+  check didn't see n4 yet, likely because it was still a learner. Harmless
+  here; the driver should treat that refusal as "in".
+- kv: 168, 175 and 158 acknowledged writes. locks: 65, 9 and 15 grants.
+  reads: 100 answered each.
+- converge: 804 acknowledged keys checked and 89 grants, all checks passed.
+- After `docker restart n2`, converge passed again. "local run passed".
+
+Not checked: the Antithesis names, paths, SDK modules and coverage flags come
+from memory. The README lists them. Phases 3 (more assertions) and 4 (the run
+schedule) aren't started.
+
+## 1004. Port barch to clang [09-12-2026]
+
+TODO 1058. barchd now builds with clang-20, plain and with Antithesis coverage
+instrumentation. The gcc build still builds.
+
+The entry expected only the `nullptr_t` errors. Three things broke:
+
+1. Unqualified `nullptr_t`. gcc's headers put it in the global namespace;
+   libstdc++ under clang doesn't. Nine uses, now `std::nullptr_t`:
+   src/value_type.h, src/swig_api.h, src/variable.h, src/logical_address.h,
+   src/art/node_content.h, src/rpc/redis_parser.h, src/art/nodes.h (three).
+2. src/variable.h: `map_t` and `set_t` held
+   `heap::vector<wrapped_variable_t> items{};` while `wrapped_variable_t` was
+   still incomplete. clang instantiates the vector's constructor for the `{}`
+   and fails. The `{}` is gone; default initialization gives the same empty
+   vector.
+3. Link: 22 objects each defined every `ValkeyModule_*` pointer. The header
+   gives them `__attribute__((__common__))` under gcc so the linker merges
+   them, but switches it off for clang in C++. external/include/valkeymodule.h
+   now uses `__attribute__((weak))` for clang in C++, marked as a barch change.
+   Windows builds with MinGW gcc, so it's not affected. CMakeLists.txt was left
+   alone so the host build trees don't reconfigure.
+
+Every dependency (NuRaft, Crow, Luau, NumKong, curl, zstd and the rest) built
+with clang-20 unchanged. Clang reports 408 warnings, mostly -Wundef in deps and
+-Wunknown-warning-option. The src ones looked at (missing override, C linkage
+returning std::string in repl_api.cpp, `&` inside `?:` in vec_kernels.inc) are
+style, not bugs. Left alone.
+
+Instrumentation found one more problem, in antithesis/Dockerfile.barchd: with
+`-fsanitize-coverage=trace-pc-guard` alone, clang-20 links
+libclang_rt.ubsan_standalone.a. That isn't installed, so the link failed. It
+also carries weak default coverage hooks, which in the executable would shadow
+libvoidstar's at run time. The link flags are now
+`-fno-sanitize-link-runtime -Wl,--no-as-needed -L/usr/lib -lvoidstar`.
+--no-as-needed keeps libvoidstar.so, which comes before the objects.
+
+Verified, all in containers (the host has no clang):
+
+- clang-20 RelWithDebInfo barchd with BARCH_CLUSTER=ON links.
+- gcc RelWithDebInfo barchd with BARCH_CLUSTER=ON, configured fresh, builds.
+  The host cmake-build-relwithdebinfo tree wanted to re-run CMake (not from
+  this change), so it wasn't used.
+- `COMPILER=clang antithesis/run-local.sh` passed: 859 acknowledged keys and
+  74 lock grants checked, before and after restarting n2.
+- INSTRUMENT=1 image built with a stand-in libvoidstar.so that counts calls.
+  barchd left the hooks undefined, loaded libvoidstar.so, answered PING, and
+  the stub saw 422707 guards and 213315 hits. Not run with the real library.
+
+antithesis/run-local.sh now passes COMPILER and MARCH to the build. README and
+Dockerfile comments say clang works.
+
+## 1005. Antithesis phase 3: the assertions [09-12-2026]
+
+Antithesis phase 3: the assertions. Asked: add the properties Antithesis
+checks, with the Python SDK in the drivers and the C++ SDK at a few spots in
+src/cluster/ (TODO 1057, 1058).
+
+Docs, checked 09-12-2026:
+- Python: `antithesis.assertions` (always, sometimes, reachable,
+  unreachable), `antithesis.lifecycle.setup_complete`, `antithesis.random`.
+  The names phase 1 used from memory were right.
+- C++ SDK v0.5.1 is two headers, MIT. `antithesis_sdk.h` has ALWAYS,
+  SOMETIMES, REACHABLE, UNREACHABLE. It `#error`s on gcc and below clang 16 or
+  C++20. Details are an `antithesis::JSON` initializer.
+- Coverage changed from what phase 1 assumed. No `-lvoidstar`.
+  `antithesis_instrumentation.h` defines the callbacks and dlopens
+  `/usr/lib/libvoidstar.so` at start, doing nothing if it's absent. Flags:
+  `-fsanitize-coverage=trace-pc-guard,pc-table -g`, `-Wl,--build-id`.
+
+C++:
+- src/antithesis_hooks.h: BARCH_ALWAYS, BARCH_SOMETIMES, BARCH_REACHABLE,
+  BARCH_UNREACHABLE. With -DBARCH_ANTITHESIS they're the SDK macros. Without
+  it they're `((void) 0)`, and the details aren't evaluated. No CMakeLists.txt
+  change: the Dockerfile passes the define and the include path in
+  CMAKE_CXX_FLAGS.
+- cluster.cpp machine::commit: ALWAYS the index is above `applied`.
+  UNREACHABLE at each of the four apply failures (command, transaction step,
+  cross-group batch, records) and at an unknown entry version.
+- apply_snapshot: REACHABLE on install, UNREACHABLE on "never copied".
+- BecomeLeader: REACHABLE.
+- raft_group.cpp system_exit (before abort) and group_store.cpp die:
+  UNREACHABLE.
+- The split fence has none: only CLUSTER SPLIT reaches it, and no driver runs
+  that.
+
+Python (lib/barch_at.py Cluster.call): sometimes a NOTLEADER redirect went to
+another node; reachable UNKNOWN replies, waits on NOTLEADER/TRYAGAIN, and a
+write that lost its connection. Phase 1 already had the always checks and
+the sometimes for follower reads, lock renewal and refusal, and n4's join and
+removal.
+
+Dockerfile.barchd: new SDK=1 build arg (forces clang). SDK=1 or INSTRUMENT=1
+fetches both headers at v0.5.1 and checks their sha256. INSTRUMENT=1 now
+compiles antithesis_instrumentation.h once, without coverage, into
+antithesis_cov.o and links it into every executable. The first try included
+the header in src/main/barchd.cpp. That failed: CMake's compiler check links
+a test program with the coverage flags, and nothing there defines the
+callbacks. The old `-lvoidstar` had hidden this. The build fails if barchd
+lacks `antithesis_load_libvoidstar`. antithesis/libvoidstar.so is optional
+now; if present it goes in the image.
+
+run-local.sh takes SDK and INSTRUMENT. With either it sets
+ANTITHESIS_SDK_LOCAL_OUTPUT=/data/sdk.jsonl on the nodes, copies the files
+out at the end, and runs the new antithesis/sdk-report.py. That lists the
+hits and fails on a failed always or a reached unreachable. The SDK appends,
+so a restarted node's file holds both runs.
+
+Found on the way:
+- When libvoidstar.so is present, the assertion SDK also needs fuzz_json_data,
+  fuzz_flush and fuzz_get_random from it. Without them it exits with -1. The
+  first stand-in lacked them and n1 died at start. The real library has them.
+  With the library present, output goes to fuzz_json_data, not the local
+  file, so the stand-in writes it to ANTITHESIS_SDK_LOCAL_OUTPUT.
+- eventually_converge raced. It waited for one applied index, then read the
+  digests. An entry applied on n3 and n4 in between, so `applied` in the
+  digest differed (307 and 308) while keys and crc matched. It now compares
+  digests only once they name one applied index.
+
+Verified:
+- INSTRUMENT=1 clang-20 image, with a stand-in libvoidstar.so: the local run
+  passed, before and after restarting n2 (815 acknowledged keys, 75 grants).
+  sdk-report: 11 assertions in the catalog. "raft applies entries in
+  increasing order" held. "a node became leader" was hit. None of the
+  unreachables was hit. The stand-in saw 424959 guards and 71285059 hits on
+  n1.
+- The snapshot REACHABLE wasn't hit locally: no node fell far enough behind.
+  Antithesis's faults should reach it.
+- gcc, no SDK: the default image built with no SDK code, no new warnings
+  from the changed files, and the local run passed before and after
+  restarting n2 (846 acknowledged keys, 82 grants).
+- Not run with the real libvoidstar.so or in Antithesis.
+
+The README has an Assertions section and the verified coverage method. Its
+"Not checked yet" list is now "Checked against the docs". The C++ docs list
+LLVM bug 107642 in clang 17 to 20. clang-20 built and ran here. If coverage
+looks broken in Antithesis, try clang 16 or -flto=thin.
+
+## 1006. Antithesis phase 4: the schedule [09-12-2026]
+
+Antithesis phase 4: the schedule. Asked: start phase 4 of the plan in TODO
+1057. Nightly on main, 3 h. Weekly at the weekend, 12 h, with the membership
+driver. Before each release tag, 6 h; a release waits on a clean report. On
+request, 1 h, for a branch.
+
+Docs, checked 09-12-2026:
+- The plan said a workflow calls the launch webhook. Webhooks are deprecated.
+  Runs start with the snouty CLI: `snouty launch --launcher basic_test
+  --config <dir>`. snouty builds the config image from the directory and
+  pushes the images the compose file names.
+- Auth is ANTITHESIS_TENANT and ANTITHESIS_API_KEY. The key also logs in to
+  registry.<tenant>.antithesis.com as user `antithesis`.
+- `--source` puts a run in a property history. The docs say to use it for
+  main and scheduled runs only, never for a branch.
+- Length: the docs' examples use `--duration 30m`. The changelog marks it
+  deprecated for `--max-compute-hours`, and doesn't say if that is
+  wall-clock. launch.sh uses `--duration`.
+- The trigger action (antithesishq/antithesis-trigger-action, v0.12) still
+  exists. snouty replaces it. Not used.
+
+Added:
+- antithesis/launch.sh. KIND=nightly|weekly|release|request picks the length,
+  the membership setting and the history (main-nightly, main-weekly,
+  release, none). It builds the INSTRUMENT=1 node image and the workload
+  image, tags both with the short commit hash, writes a config dir with the
+  registry names, logs in, pushes and runs snouty. DURATION, MEMBERSHIP,
+  RECIPIENTS, TAG, BUILD=0 and DRY_RUN=1 change it.
+- .github/workflows/antithesis.yml. Cron Monday to Friday 02:00 UTC
+  (nightly), Saturday 02:00 UTC (weekly), push of a v* tag (release), and
+  workflow_dispatch with kind, duration and membership. Without the
+  ANTITHESIS_TENANT secret it prints a notice and stops. One launch per ref
+  at a time, never cancelled. snouty 0.11.0 from npm, pinned. 180 minutes.
+- MEMBERSHIP in the workload's environment. docker-compose.yaml has "1";
+  launch.sh writes "0" for every kind but weekly. The membership driver
+  returns at once on "0". run-local.sh passes MEMBERSHIP, default 1.
+- README: a Schedule section with the table, setup before the first run, the
+  release rule, how a report becomes a TODO entry, and what isn't checked.
+
+The release rule can't be enforced by the workflow: a report comes hours
+later. The README says to run `release` by hand on the candidate and tag only
+on a clean report. The tag push runs it again on the tagged commit.
+
+Verified:
+- The workflow parses as YAML. actionlint isn't installed; not run.
+- launch.sh DRY_RUN=1 for weekly and nightly: the right tags, MEMBERSHIP 1
+  and 0, the right length, test name and --source. A bad KIND exits 2.
+- The driver in the workload image: MEMBERSHIP=0 prints "off for this run"
+  and exits 0. Without it, it tries n4.
+- Not run: the workflow on GitHub, a push, snouty, or any Antithesis run.
+  There is no tenant. The instrumented build hasn't run on a GitHub runner.
+
+Left: the account, secrets and registry are the user's. The membership
+driver's second JOIN is still refused, because its check misses a learner,
+so the weekly run moves n4 only once.
+
+## 1007. Antithesis membership driver: second JOIN refused [09-12-2026]
+
+Antithesis membership driver: second JOIN refused. Asked: fix it.
+
+The entry guessed the driver's check missed n4 while it was a learner. That
+was wrong. REPLNODE answers one string, "<id> <incarnation> <seq>
+<unpublished>". The driver took `[0]` of it, the first character, so
+`EXISTS node:<char>` was never true. Every run sent JOIN, and the second was
+refused with "already in a cluster". n4 was never removed.
+
+Fixed: lib/barch_at.py has node_id(host), which takes the first word, and
+is_member(host), which checks for node:<id> in the cluster space. The driver
+uses both.
+
+That exposed two more things once n4 was really removed:
+- eventually_converge counted every node that listed a group line. A removed
+  node keeps its group lines: n4's groups 1 to 3 showed leader -1, term 0,
+  applied 0, members 1. It was removed before the space groups added it. The
+  check failed "settle on one leader and one applied index" for all three
+  spaces. It now counts the spare only while is_member says so.
+- barchd: a removed node keeps its cluster group file and refuses a later
+  CLUSTER JOIN with "already in a cluster". Nothing in barchd makes a
+  removed node forget the cluster. Not changed: that's a design decision
+  for barchd. The driver's refused JOIN is allowed, so a weekly run adds n4
+  once and removes it once.
+
+Verified: a local run (gcc node image, rebuilt workload, no faults) with the
+membership driver on. n4 joined through n3, then REMOVE answered OK.
+Template passed, and passed again after restarting n2: 901 acknowledged
+keys, 70 grants. A manual JOIN on the removed n4 in an earlier kept run
+answered "this node is already in a cluster".
+
+## 1008. Cluster soak, stage 1: faults in the local harness [09-12-2026]
+
+TODO 1062. Antithesis costs too much, so the antithesis/ cluster and drivers
+now run locally and in CI under our own faults.
+
+What was built:
+
+- `antithesis/harness.sh` holds the shared setup: image build, cluster up and
+  down, and the SDK check. `run-local.sh` and `soak.sh` source it.
+  `cluster_down start` clears an earlier run's leftovers even with KEEP=1.
+- `run-template.sh` takes `drivers`, `checks` or `all`. The soak needs the
+  drivers and the checks apart, so the nemesis runs only during the drivers.
+- `nemesis.py` runs on the host. One fault at a time, from a seeded RNG:
+  kill (KILL, then start), pause, isolate (iptables drops traffic to the other
+  nodes only), delay (netem 300 ms +-150 ms) and loss (netem 20%). It holds a
+  fault for 1 to 8 s and waits up to 4 s between faults. On SIGTERM it heals
+  every node. iptables and tc run in `barch-at-nemesis`
+  (`Dockerfile.nemesis`), inside the node's network namespace, so the nodes
+  need no extra capabilities. No clock skew: containers share one clock.
+- `soak.sh` runs ROUNDS rounds: drivers under the nemesis, heal, then
+  eventually_converge and finally_digest. Round r uses SEED+r. Then
+  sdk-report.py over every node's SDK file. A failure keeps the node logs and
+  nemesis.log in OUT and prints the seed.
+- `.github/workflows/soak.yml` builds clang with SDK=1 and soaks on free
+  runners: 3 rounds Monday to Friday, 10 on Saturday, or by hand with rounds,
+  seed and faults. Inputs go through env, and rounds and seed must be numbers.
+  Logs are uploaded as an artifact.
+- `antithesis.yml` lost its timers. It runs by hand or on a v* tag.
+- README: a "Soak under faults" section; the schedule table updated.
+
+What was found:
+
+- Seed 42 replayed the same faults, nodes and holds. The barchd thread
+  schedule does not replay, as expected.
+- Seed 42's first run failed in round 2. While n2 was killed, n1 began
+  "rebuilding group 3 from node 2". It closed group 3's raft listener and
+  never opened it again. n1 logged nothing more and the locks group never
+  settled. The replay of seed 42 passed. That is TODO 1063.
+- Seed 1000, 6 rounds, passed, SDK check included. It went through one
+  rebuild (group 1 from node 3), which finished.
+- run-local.sh still passes after the refactor.
+- Rounds are short. The drivers run a fixed number of operations, so a round
+  lasts about 3 to 15 s and holds 1 to 3 faults. More rounds give more faults.
+  Driving by time instead is a choice for later.
+
+Not yet checked: the soak workflow has not run on GitHub.
+
+## 1009. A group rebuild stalls when its source dies [10-12-2026]
+
+TODO 1063. The soak (DONE 1008, seed 42) left n1 stuck after "rebuilding
+group 3 from node 2" while n2 was killed.
+
+What was predicted: the repl client had read timeouts, so the copy might
+not be where it hung; g->stop() was the other suspect.
+
+What was found:
+
+- The copy hung. The timeouts never existed. ioutil.h set them only on a
+  stream with expires_from_now(). This asio has only expires_after(), so
+  the check found nothing and set nothing. Every binary-protocol stream
+  read and wrote with no time limit.
+- receive_space() and ping() used a blocking tcp::iostream. The sender,
+  stream_space(), used one too, on an asio io thread, while it held the
+  space's shards frozen.
+- n2's logs show it had started the copy (the shard freeze ran) about
+  0.5 s before the kill. Its FIN sat behind unsent data in the send
+  buffer, and docker kill tore the network namespace down, so the FIN and
+  any RST never left. n1 had nothing to send, so it never learned. Its
+  read waited forever. rebuild() runs inline on the tick thread, so n1
+  stopped ticking. g->stop() had finished: NuRaft's listener abort line
+  comes after its core shutdown.
+- After a failed copy, rebuild() already logs the failure, starts the
+  group from its log, and leaves needs_rebuild set for the next tick. A
+  time limit was all it needed.
+- A kill-only hunt (seeds 5000-7000, 8 rounds each) on the old images
+  never hit it again. The window is the half second between the freeze
+  and the kill.
+
+What changed:
+
+- src/rpc/idle_stream.h: idle_stream<Proto>, a socket iostream whose
+  streambuf moves the deadline forward before every read and every
+  write. The limit is on silence, not on the length of the copy, so a big
+  space still copies. It sets unitbuf as asio's iostream does; without
+  it ping() sent nothing before its read.
+- server.cpp: stream_space's stream, receive_space and ping use it.
+- ioutil.h looks for expires_after(), so streams passed by their real
+  type get timeouts again.
+- New setting rpc_timeout_s (seconds, default 30, 0 refused) sets the
+  connect, read and write limits. It goes through CONFIG SET and is in
+  docs/index.html. The rpc_*_to_s getters now take the config mutex.
+- test/retrievesilenttest.py (TestRetrieveSilent): a fake source that
+  never answers, answers only the ping, or stops partway through a shard.
+  Each RETRIEVE fails, the space is unchanged and barchd answers. Part 4
+  makes barchd the source: a fake receiver reads the header and stops
+  reading, and a SAVE on the space must finish. It waits on the frozen
+  shards.
+
+Proof:
+
+- The old binary hangs at part 1 until the timeout. A binary with only
+  the sender reverted passes parts 1 to 3 and hangs at part 4's SAVE.
+- Release: the 26 RETRIEVE, repl, stream and config tests pass. The
+  cluster tree's 77 cluster tests pass, TestClusterRebuild included.
+- ASan and TSan (log_path, no reports) on TestRetrieveSilent. TSan ctest
+  on TestClusterRebuild, TestCluster and the TestRetrieve set: all pass.
+- Soak with the fix in the images, seed 2000: rounds 1 to 3 passed. Round 4 failed a digest check after a group rebuild that finished in 1.6 s with no error. The copy worked and no timeout fired, so that is a separate bug: TODO 1064. An earlier image build failed once on DNS and passed on a retry.
+
+Side note: the release tree's configure re-cloned Crow for the 9da2cf5 pin
+and deleted crow-src when offline. Builds here used a url insteadOf to the
+local fork clone. cmake-build-release and cmake-build-asan are now at the
+pin; cmake-build-tsan, -debug and the others are not, and a configure there
+would download.
+
+## 1010. A rebuilt member's digest named the others' applied index with another checksum [10-12-2026]
+
+TODO 1064. The soak for TODO 1063 (seed 2000, round 4) saw n1 rebuild group
+1 with no error. Then n1 had the same key count and applied index as n2
+and n3, and a different crc.
+
+What was predicted: an entry that isn't idempotent, such as INCR, applied
+twice when the whole log runs over the copy.
+
+What was found:
+
+- No value was ever wrong at the end. INCR is not applied twice. The log
+  records are absolute, so the replay ends where the others are. The
+  copies agreed a moment later every time.
+- CLUSTER DIGEST was wrong. It answered with the applied index the node
+  had before the rebuild, over a copy that didn't match it. There are
+  three windows:
+  - needs_rebuild is set: a paused leader's HSET was applied by the
+    writer and never committed. The copy holds a write the others don't.
+  - The copy from the leader runs (1.6 s in the soak). applied keeps its
+    old value over a half copy.
+  - start() sets applied to 0 and applies the whole log again. Counters
+    go back to old values on the way. A scan can see applied move.
+- The soak's convergence check asked in one of those windows. It saw an
+  equal applied index and a different crc, and failed.
+
+The fix:
+
+- src/cluster/cluster.cpp, CLUSTER DIGEST: answers TRYAGAIN while the
+  group needs a rebuild, isn't running, or is copying in a snapshot. It
+  reads applied before the scan. After the scan it checks the same things
+  again, and answers TRYAGAIN if applied moved. It names the applied index
+  read before the scan.
+- test/clusternodes.py: Node.digest retries on TRYAGAIN (up to 600 times,
+  50 ms apart), then asks once more.
+- test/clusterlatejointest.py and test/clusterrestartshardstest.py: their
+  readers count TRYAGAIN as an answer. The group is starting.
+- docs/CLUSTERING.md: a paragraph after the TODO 668 one says when DIGEST
+  answers TRYAGAIN and why.
+- test/clusterrebuilddigesttest.py (TestClusterRebuildDigest, labels
+  short;cluster): three nodes, space "tally". Four writers send INCR and
+  HSET to the leader. The leader is paused once the counters have risen
+  by 200, the writers stop, and a new leader is elected. A prober thread
+  per node sends CLUSTER DIGEST in a loop. The old leader resumes and
+  rebuilds. The test looks at up to three rebuilds. It fails if any of the
+  rebuilt node's answers names an applied index another node named, with
+  another crc. It also checks every member ends with the same copy.
+
+Proof:
+
+- Old binary: the new test failed 4 of 4 runs (57 of 97, 139 of 166, 61
+  of 96 and 39 of 4275 wrong answers).
+- Fixed binary: passed 4 of 4, three rebuilds each, 0 wrong.
+- Cluster tree (BARCH_CLUSTER=ON): all 77 cluster tests pass.
+- ASan and TSan (log_path, TSan under setarch -R): TestClusterRebuildDigest,
+  TestClusterRebuild, TestClusterLateJoin and TestClusterRestartShards
+  pass. No reports. The digest test saw three rebuilds and 0 wrong of 331
+  (ASan) and 349 (TSan) answers.
+- Soak, seed 2000, 6 rounds, the fix in the images: passed. Round 4, which
+  failed before, converged.
+
+Left open:
+
+- copy_replaced has no such guard. It runs on the commit thread, so
+  applied doesn't move during it, but a DIGEST then could still see a
+  half copy.
+- A deposed leader's stray write before needs_rebuild is set could give
+  one wrong digest. Not seen.
+
+## 1011. Cluster soak, stage 2: a linearizability check [10-12-2026]
+
+TODO 1065. The drivers record histories. A checker reads them and fails the
+soak on a stale read, a lost append or a dirty read.
+
+What was predicted: elle-cli or a Knossos-style search over the history.
+
+What was found:
+
+- No search is needed. Each append (RPUSH) adds a unique value and each
+  read (LRANGE 0 -1) returns the whole list. So every read must be a
+  prefix of the longest one, and that fixes the order. A greedy pass over
+  the [invoke, complete] windows then decides it exactly, in O(n log n)
+  per key. elle-cli was not fetched; the history is also written as EDN
+  for it, as a cross-check.
+- The first soak (seed 3000) passed but proved little: about 5 s of
+  driver work per round, 1-2 faults and no unknown outcomes. LIST_OPS
+  (default 2000 in soak.sh) and a fresh key prefix per round fixed that.
+- The seed 4000 soak failed in round 2 with a real anomaly: a dirty read.
+
+The dirty read:
+
+- Key l:1796900440253125261:0. Append 60-865108147-927 came back unknown
+  (info). One read saw it at position 351. Every later read, including
+  the longest (679 values), holds a different value there. So the
+  cluster served a write and then lost it.
+- n1 led group 4 (the lists group). Its commit of entry 4461 waited
+  583 ms and came back with "leadership is invalid". 24 ms later n1
+  logged "rebuilding group 4 from node 2". Faults that round: delay n4,
+  loss n1, delay n1, pause n3.
+- The cause is in src/shard.cpp. When a commit's result is unknown, the
+  write stays in the tree ("it may commit yet, so it stays; the binding
+  rebuilds the space"). That's raft_commit's latched path and
+  commit_held. The latch is then let go, so readers on the old leader see
+  the write until the rebuild replaces the space. If the entry never
+  commits, they saw a value that never existed. The narrowing path
+  (TODO 632) does not have this: it restores the tree before it commits.
+- Not fixed here. It is a barchd change, not part of stage 2.
+
+What changed:
+
+- antithesis/lib/barch_at.py: History, a JSONL recorder per process
+  (monotonic ns, invoke / ok / fail / info). A process takes a new name
+  after an info result. A new space, lists.
+- antithesis/test/v1/barch/parallel_driver_lists: half RPUSH of unique
+  values, half LRANGE sent to the leader, on LIST_KEYS keys.
+- antithesis/lib/listcheck.py: the checker. It also flags duplicate
+  appends, a value held twice, reads that disagree on order, a read of a
+  value nobody appended or whose append failed. Each anomaly is named:
+  lost append or stale read, stale read, append out of order, or a read
+  of an append that began after it ended.
+- antithesis/lib/listcheck_selftest.py: 13 planted cases (4 good, 9 bad)
+  and a fuzz of 3000 random histories against a brute-force permutation
+  search. soak.sh runs it before any cluster starts.
+- antithesis/test/v1/barch/eventually_linearizable: a final read of every
+  key, then the check; writes /history/lists.edn.
+- run-template.sh, Dockerfile.workload, setup.py, soak.sh (saves
+  OUT/history), README.md (a section on the check).
+
+Proof:
+
+- The self-test passes; 40,000 more random histories across 8 seeds
+  agreed with the search.
+- Three faults planted into a real round's history (a stale read, a lost
+  append, a swapped pair) were each flagged.
+- Seed 3000: 4 rounds passed. Seed 4000: round 1 passed (6,004 ops);
+  round 2 failed with the dirty read above. Logs and history are in
+  /var/tmp/barch-soak-lin4000.
+
+## 1012. A write whose commit is unknown stays readable on the old leader [10-12-2026]
+
+TODO 1066. The dirty read that DONE 1011's history check found.
+
+What was predicted: take the write back out of the tree when its commit
+comes back unknown, and apply it again from the log if it commits.
+
+What was found:
+
+- The bug needs a read that was let in before the write took the latch.
+  The read passes check_read's up-front check while the leader holds its
+  lease, then waits on the shard latch. The writer applies its writes,
+  commits, gets unknown, leaves the writes in the tree and lets the latch
+  go. The read gets the latch and reads them. A read that arrives after
+  the commit fails is already refused, since the binding marks the copy
+  for a rebuild (needs_rebuild) and the lease is gone.
+- Undo and reapply was dropped:
+  - On unknown, the index of the append isn't known, so the entry can't
+    be matched when it applies later.
+  - Writer-applied entries are applied by the writer while it holds the
+    latch. Applying them again from the log needs the latch, which a
+    waiting writer holds, so it can deadlock.
+- The fix is a second check under the latch. A read let in up front asks
+  the binding again once it holds the latch. If the copy is untrusted
+  (needs_rebuild), it's refused with TRYAGAIN. The writer sets
+  needs_rebuild before it lets the latch go, so a held read always sees
+  it.
+- One gap was closed on the way: when raft->append throws (not unknown,
+  a throw), commit_entry now also sets needs_rebuild for writer-applied
+  entries. It may be in the log, the same as unknown.
+
+What changed:
+
+- src/cluster_hooks.h: binding::untrusted().
+- src/cluster/cluster.cpp: space_binding::untrusted() returns
+  needs_rebuild. commit_entry marks the copy when append throws.
+- src/cluster_hooks.cpp: check_read refuses a read let in up front if,
+  under the latch, the copy is untrusted. Test knob
+  BARCH_TEST_READ_HOLD_FILE: while the file exists, a read let in up
+  front makes <file>.held and waits before it takes any latch.
+- src/cluster/raft_group.cpp: test knob BARCH_TEST_MUTE_FILE with
+  BARCH_TEST_MUTE_GROUP. While the file exists, the leader of that group
+  sends no appends and no heartbeats, but still hears everything and
+  takes its clients' appends. The deaf knob couldn't do this: it also
+  drops ProcessReq, so the leader's own client append was refused with
+  "Invalid request". Pausing the followers didn't work either: the entry
+  was already in their socket buffers and committed.
+- src/shard.cpp: comments only, in commit_held and raft_commit.
+- test/clusterunknownreadtest.py (TestClusterUnknownRead, short;cluster):
+  holds a read, mutes the leader, sends an RPUSH that comes back UNKNOWN,
+  lets the read go, then checks the read didn't see the value, the value
+  isn't on the new leader, and the three digests agree. No sleeps: the
+  hold and the muting are files.
+
+Proof:
+
+- Old code: the test failed. 2 of 2 counted rounds were dirty; the held
+  read got ['kept', 'lost0'] while the final list was ['kept'].
+- New code: it passes, 3 of 3 under ctest. The held read gets "this
+  node's copy of the space is being rebuilt".
+- The cluster suite in a Release tree with BARCH_CLUSTER on: 78 of 78
+  pass.
+- ASan and TSan barchd (log_path, TSan under setarch -R with
+  ci/tsan.supp): TestClusterUnknownRead, TestClusterLease and
+  TestClusterRebuild pass, with no report files.
+- Seed 4000 soak, 4 rounds, images rebuilt from the working tree: passed,
+  24,040 list operations, 0 anomalies. But no append came back unknown
+  in any round. The faults replay from the seed; the thread timing does
+  not. So this run shows nothing regressed, not that the fix works under
+  faults. The test above is the proof. Logs in
+  /var/tmp/barch-soak-fix4000.
+- More seeds, to get an unknown append under faults. Seed 5000, 4
+  rounds, passed: 24,040 list operations, 0 anomalies, 2 appends came
+  back unknown. One (58-333643889-2) had committed: all 701 later reads
+  hold it. The other (130-262577283-1111, round 4, group 3's leader cut
+  off from the others) never committed: none of the 222 later reads
+  hold it. That is the bug's case, and no read saw the lost value. The
+  history doesn't say if the new check refused a held read: a failed
+  read records no reason. Logs and history in
+  /var/tmp/barch-soak-hunt5000.
+
+## 1013. The soak can't tell if a held read was refused [10-12-2026]
+
+TODO 1067. Record why an operation failed, so a soak shows whether DONE
+1012's latch check fired.
+
+What was predicted: add the reply's error to the history and count the
+"being rebuilt" refusals.
+
+What was found:
+
+- The harness never retried TRYAGAIN. redis-py 7.4.1 (the workload
+  image) turns "TRYAGAIN ..." into TryAgainError and drops the word, so
+  Cluster.call's startswith("TRYAGAIN") never matched. A TRYAGAIN came
+  back as REFUSED and the history recorded "fail". The "told to wait for
+  a leader or a catch-up" assertion could never be hit. At seed 5000
+  (DONE 1012) 1,187 of 24,040 list operations failed, most this way; at
+  seed 6000 with the fix, none failed and 2 were unknown.
+- Recording only the last error was not enough: call retries TRYAGAIN,
+  so a refused read usually ends ok on a later try. Every error of the
+  call is kept.
+- Three server paths send "this node's copy of the space is being
+  rebuilt". The latch check now adds "; the read waited on a write that
+  may not commit", so it can be told apart.
+
+What changed:
+
+- src/cluster_hooks.cpp: the latch check's refusal has its own words.
+- antithesis/lib/barch_at.py: Cluster.call puts TRYAGAIN back on
+  TryAgainError and keeps every error of a call in self.errors. History
+  writes them on the completion as "why", a run of one error as one
+  entry with " [xN]".
+- antithesis/test/v1/barch/parallel_driver_lists: passes the errors on;
+  a sometimes assertion, "a read held across a write that may not commit
+  was refused".
+- antithesis/lib/listcheck.py: loads "why"; reasons() counts the ops that
+  met a TRYAGAIN and the reads the latch check refused; main prints them.
+  The check itself ignores "why".
+- antithesis/lib/listcheck_selftest.py: a case with "why" on four ops; it
+  must give 3 and 1. With the match broken it fails (3, 0).
+- antithesis/test/v1/barch/eventually_linearizable: the summary line adds
+  the two counts.
+- antithesis/README.md: a paragraph on "why".
+
+Proof:
+
+- The self-test passes, and old histories without "why" still load.
+- TestClusterUnknownRead passes; the held read gets the new words.
+- Soaks, images rebuilt from the working tree, 4 rounds each:
+  - seed 5000: 0 anomalies, 4 unknown, 6 met TRYAGAIN, 0 held reads.
+  - seed 6000: 0 anomalies, 2 unknown, 3 met TRYAGAIN, 1 held read
+    refused. Append 58-865879337-1074 to l:...:2 came back unknown and
+    never committed (0 of 381 later reads hold it). A read of the same
+    key began 14 ms later, was let in, and its first answer was the
+    latch check's refusal. It retried through the rebuild and read 407
+    values from the new leader, without the lost value. That is the
+    seed 4000 dirty read, now refused. Logs and history in
+    /var/tmp/barch-soak-why6000.
+- The " [xN]" collapse came after those soaks (the read above stored
+  about 120 errors). It was checked by writing and loading a history in
+  process, not by another soak.
+
+## 1014. Rename antithesis/ to soak_testing/ [10-12-2026]
+
+TODO 1068. Rename the directory, since the paid Antithesis runs aren't
+used. Then run a soak to check DONE 1013's " [xN]" collapse.
+
+What was predicted: a plain rename.
+
+What was found:
+
+- The directory is one harness for two runs: the local soak (soak.sh,
+  .github/workflows/soak.yml) and Antithesis (launch.sh,
+  .github/workflows/antithesis.yml). Antithesis is dormant, not gone: it
+  starts only on a v* tag or by hand, and stops without the
+  ANTITHESIS_TENANT secret. So only the repo path changed.
+- Kept as they are: the SDK, the ANTITHESIS_* secrets, the
+  barch-antithesis-* image names, /opt/antithesis/test/v1 in the
+  container (the Test Composer path), `docker login -u antithesis`, and
+  src/antithesis_hooks.h.
+- A regex on "antithesis/" missed one path: harness.sh built from
+  "$STAGE/antithesis/Dockerfile.barchd". The lookbehind skipped it
+  because of the leading "/". It was fixed by hand. The soak below is
+  the proof it builds.
+
+What changed:
+
+- git mv antithesis soak_testing. The staged files moved with it.
+- 28 path lines: both workflows, run-local.sh, launch.sh, harness.sh,
+  docker-compose.yaml, the three Dockerfiles, the dockerignore, the
+  README and the src/antithesis_hooks.h comment.
+- soak_testing/README.md: a paragraph saying the folder holds both runs,
+  that Antithesis is dormant, and that it was antithesis/ until TODO 1068.
+
+Proof:
+
+- No repo path names antithesis/. docs/, CMakeLists.txt, .gitignore and
+  the memory files had none.
+- The self-test passes, 13 cases.
+- Soak, seed 7000, images rebuilt from the working tree, 4 rounds: rc 0,
+  24,040 operations, 0 anomalies, 6 unknown, 9 met TRYAGAIN, 2 held
+  reads refused. 29 completions carry "why". The longest is 178
+  characters: 149 identical "being rebuilt" refusals show as one entry
+  with " [x149]". Without the collapse that one read would have stored
+  149 strings. Logs and history in /var/tmp/barch-soak-rename7000.
+
+## 1015. Run Elle on the soak histories; the EDN merged rounds' keys [10-12-2026]
+
+TODO 1069. Run elle-cli, Jepsen's checker, on the saved soak histories as a
+cross-check of listcheck.py.
+
+What was predicted: Elle agrees with listcheck.
+
+What was found:
+
+- The EDN was wrong. listcheck.edn() named a key by the number at its
+  end, so l:<round A>:0 and l:<round B>:0 both became key 0. Each soak
+  round has its own key prefix, so every EDN key merged 4 rounds' lists.
+  Elle would have seen false anomalies in every multi-round soak. Every
+  lists.edn written before this is wrong; listcheck rewrites them.
+- With the fix, Elle (elle-cli 0.1.11, list-append, strict-serializable,
+  the default) agrees with listcheck on all 7 saved histories:
+
+  | Soak     | Operations | listcheck | Elle |
+  |----------|-----------:|-----------|------|
+  | lin3000  |      2,416 | clean     | valid |
+  | lin4000  |     12,012 | 1 dirty read | incompatible-order on that key, a G-nonadjacent-item-realtime cycle, a cycle-search timeout |
+  | fix4000  |     24,040 | clean     | valid |
+  | hunt5000 |     24,040 | clean     | valid |
+  | why5000  |     24,040 | clean     | valid |
+  | why6000  |     24,040 | clean     | valid |
+  | rename7000 |   24,040 | clean     | valid |
+
+- The seed 4000 cycle has 595 operations over all 8 keys. It is a side
+  effect of the dirty read, not a second bug: with that one read taken
+  out of the history, both checkers pass it.
+- Strict serializability is stronger than listcheck's per-key check: it
+  also orders operations across keys. Each operation here touches one
+  key, and linearizability composes per key, so the two should agree.
+  They did.
+- Elle took 9 s on a 24,000-operation history, 6 GB heap allowed.
+
+What changed:
+
+- soak_testing/lib/listcheck.py: edn() gives each whole key its own
+  number.
+- soak_testing/lib/listcheck_selftest.py: a check that l:111:0 and
+  l:222:0 stay two keys in the EDN. It failed on the old writer (1 key).
+- soak_testing/README.md: how to run elle-cli, and that old EDN needs
+  rewriting.
+
+Not changed: the soak does not run Elle. It needs Java and a 35 MB
+download. The jar is in the session scratchpad, elle-dl/, and the
+regenerated EDN and Elle reports are in elle-run/. Both go on reboot.
+
+## 1016. Run Elle in the soak workflow [10-12-2026]
+
+TODO 1070. Add Elle (elle-cli, Jepsen's checker) to the soak workflow.
+
+What was predicted: a step that runs elle-cli on the soak's lists.edn.
+
+What was found:
+
+- The lists.edn a round writes inside the workload image can't be
+  trusted: an image built before TODO 1069 merges each round's keys
+  (DONE 1015). So the EDN is written again on the host from the JSONL
+  histories, with the host's listcheck.py.
+- Elle's valid? is true, false or "unknown" (a cycle-search timeout).
+  Only true passes. A timeout only happens inside a cycle, which is
+  already an anomaly, so it adds no timing dependence to a clean run.
+
+What changed:
+
+- soak_testing/elle.sh: <history dir> <out dir>. Writes lists.edn, runs
+  elle-cli list-append (strict-serializable) with ELLE_HEAP (default 4g),
+  keeps elle.json, elle.log and Elle's reports, prints one line, and
+  exits 0 only on valid. No history, no result or no ELLE fails.
+- soak_testing/soak.sh: after the last round, when ELLE is set, runs
+  elle.sh on OUT/history into OUT/elle. Unset, it says Elle is skipped.
+- .github/workflows/soak.yml: actions/setup-java@v4 (Temurin 21), then
+  fetches elle-cli 0.1.11 from its GitHub release, checks the zip's
+  sha256 (9d3c72ea...f5af1779) and sets ELLE. The artifact keeps
+  OUT/elle with the logs.
+- soak_testing/README.md: how elle.sh runs and where.
+
+Proof:
+
+- elle.sh on seed 7000's history: valid, exit 0. On seed 4000's (the
+  dirty read): G-nonadjacent-item-realtime, cycle-search-timeout and
+  incompatible-order, exit 1, reports written. An empty history dir:
+  exit 1. ELLE unset: exit 2.
+- Soak, seed 8000, 3 rounds, ELLE set: passed. listcheck 18,024
+  operations, 0 anomalies, 7 unknown, 7 met TRYAGAIN, 1 held read
+  refused; Elle 18,024 operations, valid. Logs in
+  /var/tmp/barch-soak-elle8000.
+- soak.yml parses as YAML; the steps are in order. Not run on GitHub:
+  that needs a push. actionlint is not installed.

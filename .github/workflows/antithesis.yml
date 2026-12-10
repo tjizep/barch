@@ -1,0 +1,97 @@
+name: Antithesis
+
+# Builds the Antithesis images, pushes them and starts a run - TODO 1060.
+# soak_testing/launch.sh does the work. soak_testing/README.md has the kinds
+# and what to do with a report.
+#
+# It runs only by hand or on a pushed v* tag (TODO 1062). The scheduled
+# fault runs are in soak.yml, on free runners.
+#
+#   nightly   3h
+#   weekly    12h, with the membership driver
+#   release   a pushed v* tag, 6h; or by hand on the candidate before tagging
+#   request   by hand on any branch, 1h by default
+#
+# Antithesis is paid. Without the ANTITHESIS_TENANT secret the job prints a
+# notice and stops, so forks and a repository with no account stay green.
+#
+# Secrets:
+#   ANTITHESIS_TENANT        the tenant name
+#   ANTITHESIS_API_KEY       the API key; it also logs in to the registry
+#   ANTITHESIS_GITHUB_TOKEN  optional; lets snouty post a commit status
+# Variable:
+#   ANTITHESIS_RECIPIENTS    optional; where the reports are mailed
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "nightly, weekly, release or request"
+        type: choice
+        options: [request, release, nightly, weekly]
+        default: request
+      duration:
+        description: "Run length, e.g. 30m or 2h. Empty takes the kind's length."
+        type: string
+        default: ""
+      membership:
+        description: "Membership driver: empty takes the kind's setting, 0 off, 1 on"
+        type: choice
+        options: ["", "0", "1"]
+        default: ""
+
+# One launch at a time per ref. A second one waits; none is cancelled,
+# because a cancelled job may already have started a paid run.
+concurrency:
+  group: antithesis-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    # The instrumented clang build of barchd is most of this.
+    timeout-minutes: 180
+    env:
+      ANTITHESIS_TENANT: ${{ secrets.ANTITHESIS_TENANT }}
+      ANTITHESIS_API_KEY: ${{ secrets.ANTITHESIS_API_KEY }}
+      ANTITHESIS_GITHUB_TOKEN: ${{ secrets.ANTITHESIS_GITHUB_TOKEN }}
+      RECIPIENTS: ${{ vars.ANTITHESIS_RECIPIENTS }}
+      DURATION: ${{ inputs.duration }}
+      MEMBERSHIP: ${{ inputs.membership }}
+    steps:
+      - name: Pick the run
+        id: kind
+        run: |
+          set -eu
+          case "${{ github.event_name }}" in
+            push) kind=release ;;
+            workflow_dispatch) kind="${{ inputs.kind }}" ;;
+            *) echo "unexpected event ${{ github.event_name }}"; exit 1 ;;
+          esac
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          if [ -z "$ANTITHESIS_TENANT" ]; then
+            echo "::notice::No ANTITHESIS_TENANT secret. Skipping the $kind run."
+            echo "go=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.kind.outputs.go == '1'
+      # Pinned. The snouty docs ask for 0.11 or later to push images.
+      - name: Install snouty
+        if: steps.kind.outputs.go == '1'
+        run: |
+          npm install -g snouty@0.11.0
+          snouty --version
+      - name: Build, push and launch
+        if: steps.kind.outputs.go == '1'
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          DOCKER_BUILDKIT: "1"
+        run: soak_testing/launch.sh

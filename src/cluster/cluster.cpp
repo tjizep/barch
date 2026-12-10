@@ -5,6 +5,7 @@
 // members, and CLUSTER. Only built with BARCH_CLUSTER; installs itself into
 // cluster_hooks when it's linked in.
 //
+#include "../antithesis_hooks.h"
 #include "../tx_session.h"
 #include "auth_api.h"
 #include "cluster_hooks.h"
@@ -1037,6 +1038,9 @@ namespace barch::cluster {
 
         nuraft::ptr<nuraft::buffer> machine::commit(const nuraft::ulong idx, nuraft::buffer& data) {
             barch::test::jitter("raft_apply"); // TODO 805
+            [[maybe_unused]] const uint64_t before = g.applied.load();
+            BARCH_ALWAYS(idx > before, "raft applies entries in increasing order",
+                         {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}, {"applied", before}});
             const auto* p = data.data_begin();
             const size_t n = data.size();
             if (n >= 1 && p[0] == control_version) {
@@ -1152,6 +1156,8 @@ namespace barch::cluster {
                     g.needs_rebuild = true;
                     barch::err({"raft group", (uint64_t) g.number, "could not run the command in entry",
                                 (uint64_t) idx, "-", why});
+                    BARCH_UNREACHABLE("a member could not run a committed command",
+                                      {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}, {"why", why}});
                 }
             } else if (n >= 9 && (p[0] == entry_version_txprepare || p[0] == entry_version_txcommit
                                   || p[0] == entry_version_txabort)) {
@@ -1176,6 +1182,8 @@ namespace barch::cluster {
                     g.needs_rebuild = true;
                     barch::err({"raft group", (uint64_t) g.number, "could not apply entry",
                                 (uint64_t) idx, "-", why});
+                    BARCH_UNREACHABLE("a member could not apply a committed transaction step",
+                                      {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}, {"why", why}});
                 }
             } else if (n >= 9 && (p[0] == entry_version_xbatch || p[0] == entry_version_xclose)) {
                 // a batch across groups, or its close - TODO 666
@@ -1195,6 +1203,8 @@ namespace barch::cluster {
                     g.needs_rebuild = true;
                     barch::err({"raft group", (uint64_t) g.number, "could not apply entry",
                                 (uint64_t) idx, "-", why});
+                    BARCH_UNREACHABLE("a member could not apply a committed cross-group batch",
+                                      {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}, {"why", why}});
                 }
             } else if (n >= 9 && (p[0] == entry_version || p[0] == entry_version_unapplied
                                   || p[0] == entry_version_batch || p[0] == entry_version_batch_applied)) {
@@ -1276,11 +1286,15 @@ namespace barch::cluster {
                         g.needs_rebuild = true;
                         barch::err({"raft group", (uint64_t) g.number, "could not apply entry",
                                     (uint64_t) idx, "-", why});
+                        BARCH_UNREACHABLE("a member could not apply a committed entry",
+                                          {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}, {"why", why}});
                     }
                 }
             } else {
                 barch::err({"raft group", (uint64_t) g.number, "entry", (uint64_t) idx,
                             "isn't one this build reads"});
+                BARCH_UNREACHABLE("a committed entry has a version this build can't read",
+                                  {{"group", (uint64_t) g.number}, {"index", (uint64_t) idx}});
                 ++g.apply_failures;
                 g.needs_rebuild = true;
             }
@@ -1391,6 +1405,7 @@ namespace barch::cluster {
                 }
             }
             [[nodiscard]] uint64_t applied() const override { return g->applied.load(); }
+            [[nodiscard]] bool untrusted() const override { return g->needs_rebuild.load(); }
             [[nodiscard]] const std::string& label() const override { return g->label; }
             [[nodiscard]] std::string not_leader() const override { return g->not_leader(); }
         private:
@@ -1892,6 +1907,7 @@ namespace barch::cluster {
             // snapshot this build couldn't read at all
             if (!g.received_ok.exchange(false)) {
                 barch::err({"raft group", (uint64_t) g.number, "was asked to apply a snapshot it never copied"});
+                BARCH_UNREACHABLE("raft asked for a snapshot that was never copied", {{"group", (uint64_t) g.number}});
                 return false;
             }
             std::string xs;
@@ -1907,6 +1923,7 @@ namespace barch::cluster {
                 r->save_snapshot(s, &xs);
             g.applied = s.get_last_log_idx();
             ++g.snapshots_installed;
+            BARCH_REACHABLE("a member installed a snapshot from another member", {{"group", (uint64_t) g.number}});
             return true;
         }
 
@@ -2004,6 +2021,7 @@ namespace barch::cluster {
                     // it appended a configuration entry as it took over. Once that's
                     // applied, so is everything an earlier leader committed
                     leader_from = events_from->last_index();
+                    BARCH_REACHABLE("a node became leader of a group", {{"group", (uint64_t) number}});
                 } else if (t == nuraft::cb_func::BecomeFollower) {
                     leader_from = UINT64_MAX;
                 }
@@ -2940,7 +2958,16 @@ namespace barch::cluster {
                 why = not_leader();
                 return binding::result::refused;
             }
-            switch (raft->append(buf, idx, w)) {
+            auto appended = raft_group::outcome::refused;
+            try {
+                appended = raft->append(buf, idx, w);
+            } catch (...) {
+                // it may be in the log, so the copy is untrusted, as for unknown
+                if (writer_applied)
+                    needs_rebuild = true;
+                throw;
+            }
+            switch (appended) {
                 case raft_group::outcome::committed:
                     if (index)
                         *index = idx;
@@ -5041,6 +5068,35 @@ namespace barch::cluster {
                  * its items, and its members with their scores. Only the reads for
                  * its own kind answer anything.
                  */
+                /*
+                 * The copy must be one the log reached, at the applied index it names
+                 * - TODO 1064. Not while a rebuild is due or going: the old applied
+                 * index stands over a copy unlike the others, then over a half copy.
+                 * Not while a snapshot is copied in. And not when an entry was applied
+                 * during the scan: after a rebuild the whole log is applied again over
+                 * the copy, and keys go back to old values on the way.
+                 */
+                std::shared_ptr<group_rt> held;
+                {
+                    std::lock_guard l(groups_lock);
+                    for (const auto& [n, g] : groups)
+                        for (const auto& sp : g->spaces)
+                            if (sp == args[1] && !held) held = g;
+                }
+                auto in_flux = [&held]() -> const char* {
+                    if (!held) return nullptr;
+                    if (held->needs_rebuild) return "TRYAGAIN this node's copy of the space is being rebuilt";
+                    if (!held->running()) return "TRYAGAIN this node's group for the space isn't running";
+                    std::lock_guard cl(held->copy_lock);
+                    if (held->copying == group_rt::copy_state::running)
+                        return "TRYAGAIN this node is copying in a snapshot of the space";
+                    return nullptr;
+                };
+                if (const char* why = in_flux()) {
+                    err = why;
+                    return false;
+                }
+                const uint64_t applied_before = held ? held->applied.load() : 0;
                 std::vector<std::string> keys;
                 if (!local(args[1], {"KEYS", "*"}, &keys, err)) return false;
                 std::sort(keys.begin(), keys.end());
@@ -5072,16 +5128,18 @@ namespace barch::cluster {
                     both.push_back('\0');
                     crc = aof::crc32c((const uint8_t*) both.data(), both.size(), crc);
                 }
+                if (const char* why = in_flux()) {
+                    err = why;
+                    return false;
+                }
+                if (held && held->applied.load() != applied_before) {
+                    err = "TRYAGAIN entries were applied while the space was read";
+                    return false;
+                }
                 char hex[9];
                 std::snprintf(hex, sizeof(hex), "%08x", crc);
                 out.push_back("keys " + std::to_string(keys.size()) + " crc " + hex);
-                out.push_back("applied " + [&] {
-                    std::lock_guard l(groups_lock);
-                    for (const auto& [n, g] : groups)
-                        for (const auto& sp : g->spaces)
-                            if (sp == args[1]) return std::to_string(g->applied.load());
-                    return std::string("-");
-                }());
+                out.push_back("applied " + (held ? std::to_string(applied_before) : std::string("-")));
                 return true;
             }
             if (raft_port == 0) {

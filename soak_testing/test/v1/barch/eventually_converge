@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""
+After the faults stop, the members agree and nothing acknowledged is lost -
+TODO 1057.
+
+Waits until every member of each space's group has applied the same log, then:
+  - every member's CLUSTER DIGEST of the space is the same;
+  - every acknowledged SET is there, with its value, on the leader;
+  - each counter is at least its last acknowledged value and at most its
+    highest intent;
+  - no two lock grants of one lock share a token.
+"""
+import re
+
+import barch_at as at
+
+
+def members(space):
+    """
+    The nodes listing a group line for the space. The spare counts only while
+    it's in the cluster: once removed it keeps its old group lines - TODO 1061.
+    """
+    out = []
+    hosts = list(at.VOTERS)
+    try:
+        if at.is_member(at.SPARE):
+            hosts.append(at.SPARE)
+    except Exception:
+        pass
+    for h in hosts:
+        try:
+            if at.group_line(h, space):
+                out.append(h)
+        except Exception:
+            pass
+    return out
+
+
+def settled(space):
+    hosts = members(space)
+    lines = [at.group_line(h, space) for h in hosts]
+    applied = [at.field(l, "applied") for l in lines]
+    led = sum("(this node)" in l for l in lines)
+    return len(hosts) >= 2 and led == 1 and len(set(applied)) == 1 and applied[0] > 0
+
+
+def main():
+    for space in at.SPACES:
+        ok = at.wait_until(lambda: settled(space), attempts=1200)
+        at.check(ok, "a space's members settle on one leader and one applied index",
+                 {"space": space})
+        if not ok:
+            continue
+        # an entry can be applied between settling and the digests, on some
+        # members first. Digests compare only when they name one applied index
+        got = {}
+
+        def same_index():
+            got.clear()
+            for h in members(space):
+                got[h] = tuple(at.client(h).execute_command("CLUSTER", "DIGEST", space))
+            return len({next((w for w in d if str(w).startswith("applied")), None)
+                        for d in got.values()}) == 1
+        ok = at.wait_until(same_index, attempts=1200)
+        at.check(ok, "a space's digests name one applied index", {"space": space})
+        if not ok:
+            continue
+        at.check(len(set(got.values())) == 1, "every member holds the same copy of a space",
+                 {"space": space, "digests": {h: list(d) for h, d in got.items()}})
+
+    intents, acked, grants = at.read_ledgers()
+    lost, wrong = [], []
+    for space in (at.KV, at.READS):
+        cl = at.Cluster(space)
+        for (s, key), values in sorted(acked.items()):
+            if s != space:
+                continue
+            status, got = cl.call("GET", key, write=False)
+            if status != at.OK:
+                continue
+            if key.startswith("c:"):
+                low = max(int(v) for v in values)
+                high = max(int(v) for v in intents.get((s, key), values))
+                if got is None or not (low <= int(got) <= max(low, high)):
+                    wrong.append((key, low, high, got))
+            elif got is None:
+                lost.append(key)
+            elif got not in values:
+                wrong.append((key, sorted(values), got))
+    at.check(not lost, "no acknowledged write is lost", {"count": len(lost), "first": lost[:10]})
+    at.check(not wrong, "every acknowledged key holds a value it was given",
+             {"count": len(wrong), "first": wrong[:10]})
+
+    seen = {}
+    dup = []
+    for space, lock, token, owner in grants:
+        k = (space, lock, token)
+        if k in seen and seen[k] != owner:
+            dup.append((lock, token, seen[k], owner))
+        seen.setdefault(k, owner)
+    at.check(not dup, "no two owners were granted one lock with one token",
+             {"count": len(dup), "first": dup[:10]})
+    at.say("converge: %d acknowledged keys checked, %d grants" % (len(acked), len(grants)))
+
+
+if __name__ == "__main__":
+    main()

@@ -38,6 +38,7 @@
 #include "sharded_store.h"
 #include "hash_arena.h"
 #include "data_dir.h"
+#include "rpc/idle_stream.h"
 
 namespace {
     /** a string on the binary protocol: u32 length, then the bytes - TODO 480 */
@@ -728,7 +729,8 @@ namespace barch {
                 }
                 heap::vector<uint8_t> buffer{};
                 barch::key_spec spec;
-                typename Proto::iostream stream(std::move(endpoint));
+                // a receiver that vanishes can't hold this thread or the frozen shards - TODO 1063
+                barch::repl::idle_stream<Proto> stream(std::move(endpoint));
                 if (stream.fail())
                     return;
                 switch (cmd) {
@@ -1893,7 +1895,7 @@ namespace barch {
                     err = "could not reach " + host + ":" + std::to_string(port);
                     return false;
                 }
-                tcp::iostream stream(host, std::to_string(this->port));
+                idle_stream<tcp> stream(host, std::to_string(this->port));   // TODO 1063
                 if (!stream) {
                     err = "could not connect to " + host + ":" + std::to_string(port);
                     return false;
@@ -1956,7 +1958,7 @@ namespace barch {
 
         bool temp_client::ping() const {
             try {
-                tcp::iostream stream(host, std::to_string(this->port ));
+                idle_stream<tcp> stream(host, std::to_string(this->port));   // TODO 1063
                 if (!stream) {
                     barch::err({"failed to connect to remote server", host, this->port});
                     return false;

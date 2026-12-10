@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""
+Writes, reads and counters in the kv space, through whichever node leads it -
+TODO 1057.
+
+Each SET writes a key of its own, once, so an acknowledged SET means "that key
+holds that value" for good. A GET of an acknowledged key must return it. INCR
+on this driver's own counter must go up by one per acknowledged INCR, and by
+at most one more for each INCR whose outcome was unknown.
+"""
+import os
+
+import barch_at as at
+
+OPS = int(os.environ.get("DRIVER_OPS", "300"))
+SPACE = at.KV
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    ledger = at.Ledger("kv")
+    tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    counter = "c:" + tag
+    written = []          # acknowledged (key, value)
+    last = 0              # the counter's last acknowledged value
+    unsure = 0            # INCRs since then whose outcome is unknown
+    n = 0
+    for _ in range(OPS):
+        r = at.rand_int(10)
+        if r < 6 or not written:
+            key, value = "k:%s-%d" % (tag, n), "v%d" % n
+            n += 1
+            ledger.intent(SPACE, key, value)
+            status, reply = cl.call("SET", key, value)
+            if status == at.OK:
+                ledger.acked(SPACE, key, value)
+                written.append((key, value))
+            at.sometimes(status == at.UNKNOWN, "a kv SET's outcome was unknown")
+        elif r < 8:
+            key, value = written[at.rand_int(len(written))]
+            status, reply = cl.call("GET", key, write=False)
+            if status == at.OK:
+                at.check(reply == value, "an acknowledged SET reads back from the leader",
+                         {"key": key, "want": value, "got": reply})
+        else:
+            ledger.intent(SPACE, counter, last + unsure + 1)
+            status, reply = cl.call("INCR", counter)
+            if status == at.OK:
+                v = int(reply)
+                at.check(last < v <= last + unsure + 1,
+                         "INCR moves the counter by one per acknowledged INCR, plus the unsure ones",
+                         {"key": counter, "last": last, "unsure": unsure, "got": v})
+                ledger.acked(SPACE, counter, v)
+                last, unsure = v, 0
+            elif status == at.UNKNOWN:
+                unsure += 1
+    at.say("kv driver: %d acknowledged writes, counter at %d" % (len(written), last))
+
+
+if __name__ == "__main__":
+    main()

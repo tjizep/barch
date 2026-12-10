@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""
+Locks in the locks space, contended by every copy of this driver - TODO 1057.
+
+Each grant comes with a fencing token. The ledger keeps every grant, and the
+eventually_ and finally_ checks assert no two grants of one lock share a token.
+Here, a renewal by the holder must get a higher token than its last grant.
+"""
+import os
+
+import barch_at as at
+
+OPS = int(os.environ.get("DRIVER_OPS", "100"))
+SPACE = at.LOCKS
+NAMES = ("a", "b", "c")
+TTL_MS = "2000"
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    ledger = at.Ledger("locks")
+    owner = "o%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    held = {}               # lock -> the token of our last grant
+    grants = 0
+    for _ in range(OPS):
+        name = NAMES[at.rand_int(len(NAMES))]
+        if name in held and at.rand_int(3) == 0:
+            status, reply = cl.call("UNLOCK", name, owner)
+            if status in (at.OK, at.UNKNOWN):
+                held.pop(name, None)
+            continue
+        status, reply = cl.call("LOCK", name, owner, TTL_MS)
+        if status != at.OK:
+            if status == at.UNKNOWN:
+                held.pop(name, None)
+            continue
+        token = int(reply)
+        if token > 0:
+            ledger.grant(SPACE, name, token, owner)
+            grants += 1
+            if name in held:
+                at.check(token > held[name], "a renewed lock gets a higher token",
+                         {"lock": name, "before": held[name], "after": token})
+                at.sometimes(True, "a holder renewed its lock")
+            held[name] = token
+        else:
+            held.pop(name, None)
+            at.sometimes(True, "a lock was refused to a second owner")
+    at.say("locks driver: %d grants" % grants)
+
+
+if __name__ == "__main__":
+    main()

@@ -106,6 +106,7 @@ struct config_state {
     heap::string rpc_max_buffer{};
     heap::string rpc_query_buffer_limit{};
     heap::string rpc_client_max_wait_ms{};
+    heap::string rpc_timeout_s{};
     heap::string foreign_timeout_ms{};
     heap::string foreign_pool_max_age_ms{};
     heap::string foreign_script_insns{};
@@ -314,6 +315,42 @@ static int SetRPCClientMaxWait(const char *unused_arg, ValkeyModuleString *val, 
     return SetRPCClientMaxWait(test_rpc_client_max_wait_ms);
 }
 static int ApplyRPCClientMaxWait(ValkeyModuleCtx *unused(ctx), void *unused(priv), ValkeyModuleString **unused(vks)) {
+    return VALKEYMODULE_OK;
+}
+
+/*
+ * How long a node-to-node socket may take to connect, and how long any one read
+ * or write on it may stay silent - TODO 1063. It was 30 seconds with no way to
+ * change it, and the space copy's stream had no limit at all. 0 is refused: it
+ * would fail every read before it started.
+ */
+static ValkeyModuleString *GetRpcTimeoutS(const char *unused_arg, void *unused_arg) {
+    std::lock_guard lock(state().config_mutex);
+    return ValkeyModule_CreateString(nullptr, state().rpc_timeout_s.c_str(),
+                                     state().rpc_timeout_s.length());
+}
+
+static int SetRpcTimeoutS(const std::string& val) {
+    std::regex check("[1-9][0-9]{0,6}");
+    if (!std::regex_match(val, check)) {
+        return VALKEYMODULE_ERR;
+    }
+    std::lock_guard lock(state().config_mutex);
+    state().rpc_timeout_s = val;
+    char *end = nullptr;
+    const uint64_t s = std::strtoull(val.c_str(), &end, 10);
+    cfg().rpc_connect_to_s = s;
+    cfg().rpc_read_to_s = s;
+    cfg().rpc_write_to_s = s;
+    return VALKEYMODULE_OK;
+}
+
+static int SetRpcTimeoutS(const char *unused_arg, ValkeyModuleString *val, void *unused_arg,
+                          ValkeyModuleString **unused_arg) {
+    return SetRpcTimeoutS(ValkeyModule_StringPtrLen(val, nullptr));
+}
+
+static int ApplyRpcTimeoutS(ValkeyModuleCtx *unused(ctx), void *unused(priv), ValkeyModuleString **unused(vks)) {
     return VALKEYMODULE_OK;
 }
 
@@ -2719,6 +2756,10 @@ int barch::register_valkey_configuration(ValkeyModuleCtx *ctx) {
                                                  GetRPCClientMaxWait, SetRPCClientMaxWait,
                                                  ApplyRPCClientMaxWait, nullptr);
 
+    ret |= ValkeyModule_RegisterStringConfig(ctx, "rpc_timeout_s", "30", VALKEYMODULE_CONFIG_DEFAULT,
+                                                 GetRpcTimeoutS, SetRpcTimeoutS,
+                                                 ApplyRpcTimeoutS, nullptr);
+
     ret |= ValkeyModule_RegisterStringConfig(ctx, "foreign_timeout_ms", "300000", VALKEYMODULE_CONFIG_DEFAULT,
                                                  GetForeignTimeoutMs, SetForeignTimeoutMs,
                                                  ApplyForeignTimeoutMs, nullptr);
@@ -3190,6 +3231,8 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
             return ApplyRPCClientMaxWait(nullptr, nullptr, nullptr);
         }
         return r;
+    } else if (name == "rpc_timeout_s") {
+        return SetRpcTimeoutS(val);
     } else if (name == "foreign_timeout_ms") {
         auto r = SetForeignTimeoutMs(val);
         if (r == VALKEYMODULE_OK) {
@@ -3679,12 +3722,15 @@ bool barch::get_log_page_access_trace() {
 }
 
 std::chrono::seconds barch::get_rpc_connect_to_s() {
+    std::lock_guard lock(state().config_mutex);   // set by rpc_timeout_s - TODO 1063
     return std::chrono::seconds(cfg().rpc_connect_to_s);
 }
 std::chrono::seconds barch::get_rpc_read_to_s() {
+    std::lock_guard lock(state().config_mutex);   // set by rpc_timeout_s - TODO 1063
     return std::chrono::seconds(cfg().rpc_read_to_s);
 }
 std::chrono::seconds barch::get_rpc_write_to_s() {
+    std::lock_guard lock(state().config_mutex);   // set by rpc_timeout_s - TODO 1063
     return std::chrono::seconds(cfg().rpc_write_to_s);
 }
 bool barch::get_ordered_keys() {
@@ -4024,7 +4070,7 @@ const std::vector<std::string>& barch::configuration_names() {
         "arena_dir", "arena_map", "cgroup_memory_control", "cgroup_memory_headroom", "cgroup_memory_path",
         "functions_dir", "functions_sync_ms", "functions_git_pull", "functions_git_branch",
         "functions_git_commit", "functions_git_ssh_key", "checkpoint_key",
-        "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file", "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "save_interval",
+        "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file", "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "rpc_timeout_s", "save_interval",
         "server_binding", "server_port", "static_bloom_filter",
         "tls_pem_certificate_chain_file", "tls_private_key_file", "tls_tmp_dh_file",
         "traffic_capture", "traffic_file", "traffic_headers", "traffic_max_bytes",
@@ -4102,6 +4148,7 @@ static bool get_native_configuration_value(const std::string& name, std::string&
     else if (name == "rpc_client_max_wait_ms")      value = std::to_string(c.rpc_client_max_wait_ms);
     else if (name == "rpc_max_buffer")              value = std::to_string(c.rpc_max_buffer);
     else if (name == "rpc_query_buffer_limit")      value = std::to_string(c.rpc_query_buffer_limit);
+    else if (name == "rpc_timeout_s")               value = std::to_string(c.rpc_read_to_s);
     else if (name == "save_interval")               value = std::to_string(c.save_interval);
     else if (name == "server_binding")              value = c.server_binding;
     else if (name == "server_port")                 value = std::to_string(c.server_port);

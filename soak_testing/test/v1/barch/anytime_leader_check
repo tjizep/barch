@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""
+At most one leader per group per term, checked at any moment - TODO 1057.
+
+Asks every node which groups it leads and in which term. Two nodes claiming one
+group in one term is a split brain. A node that doesn't answer is skipped.
+"""
+import redis
+
+import barch_at as at
+
+
+def main():
+    claims = {}
+    for host in at.VOTERS + [at.SPARE]:
+        try:
+            lines = at.group_lines(host)
+        except (redis.RedisError, OSError):
+            continue
+        for line in lines:
+            if "(this node)" not in line:
+                continue
+            key = (at.field(line, "group"), at.field(line, "term"))
+            claims.setdefault(key, []).append(host)
+    for (group, term), hosts in sorted(claims.items()):
+        at.check(len(hosts) == 1, "a group has one leader per term",
+                 {"group": group, "term": term, "leaders": hosts})
+    at.sometimes(len(claims) > 0, "some node claimed to lead a group")
+
+
+if __name__ == "__main__":
+    main()

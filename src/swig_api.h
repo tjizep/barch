@@ -144,7 +144,7 @@ class Value {
 public:
     int tuple = 0;
     Value(){};
-    Value(nullptr_t): var(nullptr){};
+    Value(std::nullptr_t): var(nullptr){};
     Value(const Variable& var) : var(var){};
     Value(const bool var) : var(var){};
     Value(const std::string& var) : var(var){};

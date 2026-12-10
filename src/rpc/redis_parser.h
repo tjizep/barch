@@ -182,7 +182,7 @@ namespace redis {
     }
 
     template<typename TS>
-    inline void rwrite(TS& io, nullptr_t) {
+    inline void rwrite(TS& io, std::nullptr_t) {
         writep(io,'$');
         writep(io, "-1");
         writep(io, CRLF);

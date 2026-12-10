@@ -4335,13 +4335,23 @@
    Windows build has no NuRaft, so wine covers Crow only. Left: the
    upstream PRs.
 1055. [Done] Raft space zstd dictionary: leader trains, logs it as one entry [08-12-2026] Nr 1001 e73f1b9
-1056. TestFunctionEviction fails every time with BARCH_COMPRESSION=zstd. After
-   CONFIG SET maxmemory 4096 on a one-shard space, 95 of 500 plain keys are
-   still there after 60 s, and the test stops at "plain keys outlived the
-   sweep". Without compression it passes in 0.5 s. The 07-12-2026 release
-   build fails the same way, so it predates TODO 1054 and 1055. CI misses
-   it: only the short set runs under zstd, and this test is not short.
-   Unknown: whether compressed values make the sweep think memory is
-   already under the limit, or keep it from choosing them. Settled when the
-   test passes under zstd, or the test says why zstd keeps keys and checks
-   that instead.
+1056. [Done] Eviction sweep stopped short on the batched memory count [09-12-2026] Nr 1002 e1e816c
+1057. [Done] Antithesis integration phases 1 and 2 [09-12-2026] Nr 1003 e1e816c
+1058. [Done] Port barch to clang [09-12-2026] Nr 1004 e1e816c
+1059. [Done] Antithesis phase 3: assertions [09-12-2026] Nr 1005 e1e816c
+1060. [Done] Antithesis phase 4: the schedule [09-12-2026] Nr 1006 e1e816c
+1061. [Done] Antithesis membership driver read the node id wrong [09-12-2026] Nr 1007 e1e816c
+1062. [Done] Cluster soak, stage 1: faults in the local harness [09-12-2026] Nr 1008 e1e816c
+1063. [Done] A group rebuild stalls when its source dies [10-12-2026] Nr 1009 e1e816c
+1064. [Done] A rebuilt member's digest named the others' applied index with another checksum [10-12-2026] Nr 1010 e1e816c
+1065. [Done] Cluster soak, stage 2: a linearizability check [10-12-2026] Nr 1011 e1e816c
+
+1066. [Done] A write whose commit is unknown stays readable on the old leader [10-12-2026] Nr 1012 e1e816c
+
+1067. [Done] The soak can't tell if a held read was refused [10-12-2026] Nr 1013 e1e816c
+
+1068. [Done] Rename antithesis/ to soak_testing/ [10-12-2026] Nr 1014 e1e816c
+
+1069. [Done] Run Elle on the soak histories; the EDN merged rounds' keys [10-12-2026] Nr 1015 e1e816c
+
+1070. [Done] Run Elle in the soak workflow [10-12-2026] Nr 1016 e1e816c

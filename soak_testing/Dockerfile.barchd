@@ -1,0 +1,103 @@
+# barchd for Antithesis: a three node Raft cluster - TODO 1057.
+#
+# Build from the repository root:
+#
+#   docker build -f soak_testing/Dockerfile.barchd -t barch-antithesis-node .
+#
+# SDK=1 builds in the Antithesis assertions (src/antithesis_hooks.h). The
+# SDK needs clang, so SDK=1 sets clang. TODO 1059.
+#
+# INSTRUMENT=1 adds Antithesis coverage instrumentation. It sets SDK=1.
+# Antithesis supplies libvoidstar.so at run time. If soak_testing/libvoidstar.so
+# exists, it goes in the image too, for a check outside Antithesis.
+# Leave both at 0 to build and run the cluster locally without them.
+#
+# COMPILER=gcc (the default) or clang. barch builds with clang-20 since
+# TODO 1058.
+FROM ubuntu:24.04 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+# gcc as well as clang: configure builds liburing with `./configure --cc=gcc`
+# and ignores a failure, so without gcc liburing.a is missing at link time.
+# liburing is therefore not instrumented.
+# clang-20, not the default clang 18.1.3, which crashes (signal 11) compiling
+# NumKong's nk_cast_sapphire kernel in c/dispatch_other.c.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang-20 lld-20 gcc g++ cmake ninja-build make git swig \
+        python3 python3-dev python3-venv python3-pip \
+        libssl-dev pkg-config ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG INSTRUMENT=0
+ARG SDK=0
+ARG COMPILER=gcc
+# BARCH_MARCH defaults to native, which would build in this host's CPU
+# extensions and fail with SIGILL on a host without them. x86-64-v2 runs on
+# any x86-64 from the last decade. NumKong still picks its kernels at run time.
+ARG MARCH=x86-64-v2
+WORKDIR /src
+COPY . .
+# The C++ SDK is two headers, pinned to v0.5.1 and checked by hash. The SDK
+# loads libvoidstar.so itself. antithesis_sdk.h has the assertions;
+# antithesis_instrumentation.h has the coverage callbacks. They're compiled
+# once, without coverage, into antithesis_cov.o, which every executable links.
+# CMake's compiler check links a program too, so a source file can't hold them.
+ARG SDK_URL=https://raw.githubusercontent.com/antithesishq/antithesis-sdk-cpp/v0.5.1
+RUN if [ "$SDK" = 1 ] || [ "$INSTRUMENT" = 1 ]; then \
+        set -e; mkdir -p /opt/antithesis-sdk; cd /opt/antithesis-sdk; \
+        curl -fsSL -o antithesis_sdk.h "$SDK_URL/antithesis_sdk.h"; \
+        curl -fsSL -o antithesis_instrumentation.h "$SDK_URL/antithesis_instrumentation.h"; \
+        printf '%s  %s\n' \
+            1fcdb5d088a7a4870122d17df86010b8df122f87154a6f462e1bef85b913e305 antithesis_sdk.h \
+            60aa20bedabf55943bb2356e492e0d687429a8eec5d94ef14ad284a79e9f03da antithesis_instrumentation.h \
+            | sha256sum -c -; \
+        printf '#include "antithesis_instrumentation.h"\n' > antithesis_cov.c; \
+        clang-20 -O2 -fPIC -c antithesis_cov.c -o antithesis_cov.o; \
+    fi
+# The coverage flags go on barch's own code and every dependency built with
+# clang. The callbacks come from antithesis_cov.o, so nothing links
+# libvoidstar.so. -fno-sanitize-link-runtime: with -fsanitize-coverage alone,
+# clang links libclang_rt.ubsan_standalone.a, which isn't installed and has
+# weak default callbacks. --build-id lets Antithesis match the symbols.
+# Configure also builds Valkey under test/RelWithDebInfo: TEST_OD can't be
+# switched off. In here that costs time and nothing else.
+RUN set -e; \
+    CF=""; XF=""; LF=""; EF=""; CC=gcc; CXX=g++; \
+    if [ "$INSTRUMENT" = 1 ]; then \
+        SDK=1; \
+        CF="-fsanitize-coverage=trace-pc-guard,pc-table -g"; \
+        LF="-fno-sanitize-link-runtime -Wl,--build-id"; \
+        EF="/opt/antithesis-sdk/antithesis_cov.o"; \
+    fi; \
+    if [ "$SDK" = 1 ]; then XF="$XF -DBARCH_ANTITHESIS -I/opt/antithesis-sdk"; COMPILER=clang; fi; \
+    if [ "$COMPILER" = clang ]; then CC=clang-20; CXX=clang++-20; fi; \
+    cmake -S . -B build -G Ninja \
+        -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DBARCH_CLUSTER=ON \
+        -DBARCH_MARCH="$MARCH" \
+        -DCMAKE_C_FLAGS="$CF" -DCMAKE_CXX_FLAGS="$CF $XF" \
+        -DCMAKE_EXE_LINKER_FLAGS="$LF $EF" -DCMAKE_SHARED_LINKER_FLAGS="$LF"; \
+    cmake --build build --target barchd --parallel "$(nproc)"; \
+    mkdir -p /out/symbols; \
+    cp build/barchd /out/barchd; \
+    cp build/barchd /out/symbols/barchd; \
+    if [ "$INSTRUMENT" = 1 ]; then \
+        nm build/barchd | grep -q ' T antithesis_load_libvoidstar' \
+            || { echo "barchd has no Antithesis coverage callbacks"; exit 1; }; \
+        if [ -f soak_testing/libvoidstar.so ]; then cp soak_testing/libvoidstar.so /out/libvoidstar.so; fi; \
+    fi
+
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libssl3t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /opt/barch/
+# Antithesis reads debug symbols from /symbols
+RUN mkdir -p /symbols /data \
+    && mv /opt/barch/symbols/barchd /symbols/barchd \
+    && if [ -f /opt/barch/libvoidstar.so ]; then mv /opt/barch/libvoidstar.so /usr/lib/; fi
+COPY soak_testing/node-entrypoint.sh /opt/barch/node-entrypoint.sh
+RUN chmod +x /opt/barch/node-entrypoint.sh
+EXPOSE 14000
+ENTRYPOINT ["/opt/barch/node-entrypoint.sh"]

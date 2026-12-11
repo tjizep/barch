@@ -45,7 +45,7 @@ jobs:
         run: |
           set -xe
           mkdir -p fuzz-artifacts
-          for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file; do
+          for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file fuzz_tx_locks fuzz_art_oracle; do
             corpus="test/fuzz/corpus/${target#fuzz_}"
             mkdir -p "$corpus"
             echo "=== Fuzzing $target for ${FUZZ_SECONDS}s ==="

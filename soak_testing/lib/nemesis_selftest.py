@@ -19,27 +19,42 @@ NEMESIS = os.path.join(HERE, "..", "nemesis.py")
 COUNT = 3
 
 
-def main():
+def run_case(name, extra_args, nodes, count):
     with tempfile.TemporaryDirectory() as d:
         calls = os.path.join(d, "calls")
         fake = os.path.join(d, "docker")
         with open(fake, "w") as f:
-            f.write('#!/bin/sh\necho "$*" >> "%s"\n' % calls)
+            # Return a fake IP for `docker inspect` so iptables rules actually run.
+            f.write('#!/bin/sh\n'
+                    'echo "$*" >> "%s"\n'
+                    'case "$1" in inspect) echo "10.0.0.2" ;; esac\n' % calls)
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"])
-        r = subprocess.run([sys.executable, NEMESIS, "--seed", "1071", "--count", str(COUNT),
-                            "--nodes", "a,b", "--hold", "0,0", "--gap", "0,0"],
+        r = subprocess.run([sys.executable, NEMESIS, "--seed", "1071", "--count", str(count),
+                            "--nodes", nodes, "--hold", "0,0", "--gap", "0,0"] + extra_args,
                            env=env, capture_output=True, text=True, timeout=600)
         out = r.stdout.splitlines()
+        logged = open(calls).read() if os.path.exists(calls) else ""
     faults = [l for l in out if " #" in l and " healed " not in l]
     healed = [l for l in out if " #" in l and " healed " in l]
-    ok = (r.returncode == 0 and len(faults) == COUNT and len(healed) == COUNT
-          and out and out[-1].endswith("stopped after %d faults" % COUNT)
-          and any(l.endswith("healed a,b") for l in out))
-    print("  %-66s %s" % ("the nemesis stops by itself after --count %d faults (%d done, %d healed)"
-                          % (COUNT, len(faults), len(healed)), "pass" if ok else "FAIL"))
+    ok = (r.returncode == 0 and len(faults) == count and len(healed) == count
+          and out and out[-1].endswith("stopped after %d faults" % count)
+          and any(l.endswith("healed " + nodes) for l in out))
+    print("  %-66s %s" % ("%s (%d done, %d healed)" % (name, len(faults), len(healed)),
+                          "pass" if ok else "FAIL"))
     if not ok:
         print("    exit %d\n    %s\n    %s" % (r.returncode, "\n    ".join(out), r.stderr.strip()))
+    return ok, logged
+
+
+def main():
+    ok1, _ = run_case("the nemesis stops by itself after --count %d faults" % COUNT,
+                      [], "a,b", COUNT)
+    ok2, logged = run_case("split, asymmetric and overlap faults run and heal",
+                           ["--faults", "split,asymmetric,overlap"], "n1,n2,n3,n4", 6)
+    ok3 = ("iptables -A INPUT" in logged and "iptables -F INPUT" in logged)
+    print("  %-66s %s" % ("partition faults apply and flush iptables", "pass" if ok3 else "FAIL"))
+    if not (ok1 and ok2 and ok3):
         print("nemesis selftest: FAILED")
         return 1
     print("nemesis selftest: passed")

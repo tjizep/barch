@@ -50651,3 +50651,78 @@ Verified locally under GCC 13 + `SANITIZE=address,undefined`:
 
 Added `.github/workflows/fuzz.yml` to run all five targets nightly with Clang
 libFuzzer + ASan + UBSan. Not yet run on GitHub Actions.
+
+## 1022. Phase 3 of TEST-PLAN.md: stateful differential fuzzers for tx_locks and ART [10-12-2026]
+
+TODO 1076. Added two stateful differential fuzz targets under `test/fuzz/` and
+wired them into `CMakeLists.txt` (`FUZZ` / `fuzz_targets`) and
+`.github/workflows/fuzz.yml`:
+
+- `test/fuzz/fuzz_tx_locks.cpp`: drives interleaved `take` (shared/exclusive),
+  `take_span`, `release`, `stop_waiting`, `held_by_other`, and `wait_free`
+  across 6 transactions and 8 keys on `barch::tx_locks`. Verifies mutual
+  exclusion, re-entrancy, deadlock ring non-emptiness, wait-state consistency,
+  and cleanup against a reference lock-state oracle.
+- `test/fuzz/fuzz_art_oracle.cpp`: drives interleaved `insert` (replace and
+  no-replace), `update`, `erase`, `search`, `lower_bound`, `minimum`,
+  `maximum`, `range`, and `size` on `art::tree` (with
+  `get_use_after_free_check() == true`), checking every reply and final tree
+  state against `std::map<std::string, std::string>`. Keys use `art::tstring`
+  lead bytes, shared long prefixes (>10 bytes), and dense short alphabets to
+  exercise node4/16/48/256 transitions and prefix compression.
+
+Verified locally under GCC 13 + `SANITIZE=address,undefined`:
+- `fuzz_tx_locks`: 50,000 iterations clean.
+- `fuzz_art_oracle`: 5,000 iterations clean (~800,000 randomized ART ops).
+
+## 1023. Phase 4 of TEST-PLAN.md: harder nemesis faults and multi-key tx Elle checker [10-12-2026]
+
+TODO 1077.
+1. Extended `soak_testing/nemesis.py` with three multi-node / compound faults:
+   - `split`: shuffles the node list, cuts it in half (2 vs 2 on 4 nodes), and
+     drops traffic between the halves via `iptables`.
+   - `asymmetric`: picks two nodes and drops traffic only between them
+     (non-transitive partition).
+   - `overlap`: runs two single-node faults on two distinct nodes at once.
+   Updated `soak_testing/soak.sh` and `.github/workflows/soak.yml` to include
+   all three in the default `FAULTS` list, and extended
+   `soak_testing/lib/nemesis_selftest.py` to test `split`, `asymmetric`, and
+   `overlap` (including `iptables` apply and flush).
+2. Added `soak_testing/tx_elle.py`: runs concurrent multi-key `BEGINTX` and
+   `BEGINTX PESSIMISTIC` transactions doing `GET` and `APPEND` over shared
+   keys, checks durability/atomicity/no-duplicates/read-your-writes invariants,
+   writes Elle `list-append` EDN histories, and runs `elle-cli`
+   (strict-serializable) when `ELLE` / `--elle` is set.
+
+Verified locally:
+- `python3 soak_testing/lib/nemesis_selftest.py`: all 3 checks passed.
+- `soak_testing/tx_elle.py --barchd cmake-build-ubsan/barchd --mode both --workers 8 --txns 100 --keys 5`
+  with `elle-cli 0.1.11` (under ASan + UBSan):
+  - `serializable`: ok=338, fail=462 (`TXCONFLICT`), Elle `valid (strict-serializable)`.
+  - `pessimistic`: ok=552, fail=248 (`TXDEADLOCK`), Elle `valid (strict-serializable)`.
+
+## 1024. Phase 5 of TEST-PLAN.md: torn-write fuzzer, Valkey diff fuzzer, and HEXISTS fix [10-12-2026]
+
+TODO 1078.
+1. Added `test/torn_write_fuzz.py`: writes 150 tracked `SET`s (with a mid-run
+   `SAVE` and `node_aof=on`, `aof_durability=each`), kills `barchd` with
+   `SIGKILL`, then runs randomized truncation, bit-flip, and zero-tail trials
+   across `node.aof` and shard `.dat` files, restarting `barchd` under
+   ASan+UBSan and checking for crashes/sanitizer exits, valid prefix recovery,
+   no corrupted values, and post-recovery writes.
+2. Added `test/valkey_diff_fuzz.py`: sends identical randomized streams of
+   string, hash, list, and sorted-set commands to `barchd` and `valkey-server`
+   and compares every reply.
+
+Found and fixed:
+- `src/hash_api.cpp` (`HQUERY`): `valkey_diff_fuzz.py` caught `HEXISTS` on any
+  non-existent hash returning `True` instead of `False` (on op 24 of 2000).
+  When `missing == true`, `HQUERY` pushed `null` directly and returned
+  `call.ok()`, and `HEXISTS` also pushed `false`, emitting `[nil, 0]`, which
+  `redis-py` parsed as `True`. Fixed `HQUERY` to invoke `nullreporter()` for
+  single-field (`!as_array`) callers when `missing == true`.
+
+Verified locally under ASan + UBSan (`cmake-build-ubsan`):
+- `test/valkey_diff_fuzz.py`: 2,000/2,000 ops matched 100% against `valkey-server`.
+- `test/torn_write_fuzz.py`: 20/20 trials passed.
+- `ctest -R "^(TestBarchInstallPy|TestHashWrites|TestBarchPy)$"`: 7/7 passed.

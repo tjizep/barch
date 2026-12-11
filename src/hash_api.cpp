@@ -624,7 +624,17 @@ int HQUERY(caller& call,const arg_t& argv, bool fancy,
     }
     if (as_array) call.end_array();
     });
-    return missing ? call.push_null() : call.ok();
+    if (missing) {
+        if (as_array) {
+            return call.push_null();
+        }
+        // Single-field callers supply their own missing reply (HEXISTS pushes 0,
+        // HGET pushes null); pushing null unconditionally here made HEXISTS emit
+        // both null and 0 - TODO 1078.
+        nullreporter();
+        return call.ok();
+    }
+    return call.ok();
 }
 
 int HGET_(caller& call, const arg_t& argv,

@@ -33,7 +33,7 @@ SDK=${SDK:-1}
 
 ROUNDS=${ROUNDS:-3}
 SEED=${SEED:-$(date +%s)}
-FAULTS=${FAULTS:-kill,pause,isolate,delay,loss}
+FAULTS=${FAULTS:-kill,pause,isolate,delay,loss,split,asymmetric,overlap}
 OUT=${OUT:-$STAGE/soak}
 mkdir -p "$OUT"
 echo "soak: seed $SEED, $ROUNDS rounds, faults $FAULTS, logs in $OUT"

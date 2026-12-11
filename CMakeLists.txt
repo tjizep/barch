@@ -4549,10 +4549,32 @@ if (FUZZ)
             test/fuzz/fuzz_queue_file.cpp
             src/queue_file.cpp)
 
+    _barch_add_fuzz_target(fuzz_tx_locks
+            test/fuzz/fuzz_tx_locks.cpp
+            src/tx_locks.cpp)
+    find_package(Threads REQUIRED)
+    target_link_libraries(fuzz_tx_locks PRIVATE Threads::Threads)
+
+    _barch_add_fuzz_target(fuzz_art_oracle
+            test/fuzz/fuzz_art_oracle.cpp
+            src/art/art.cpp
+            src/art/node_impl.cpp
+            src/glob.cpp
+            src/logical_allocator.cpp
+            src/page_modifications.cpp
+            src/simd.cpp
+            src/sastam.cpp
+            src/statistics.cpp
+            src/logger.cpp
+            src/lzr_log.cpp)
+    target_link_libraries(fuzz_art_oracle PRIVATE fmt::fmt Threads::Threads)
+
     add_custom_target(fuzz_targets DEPENDS
             fuzz_resp_request
             fuzz_resp_reply
             fuzz_aof_record
             fuzz_glob
-            fuzz_queue_file)
+            fuzz_queue_file
+            fuzz_tx_locks
+            fuzz_art_oracle)
 endif ()

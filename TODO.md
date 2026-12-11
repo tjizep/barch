@@ -4365,3 +4365,9 @@
 1074. [Done] Add rpc_timeout_s to test/configtest.py to fix CI [10-12-2026] Nr 1020 d9ae201
 
 1075. [Done] Phase 2 of TEST-PLAN.md: add fuzz harness, five targets, and fix redis_parser OOB read [10-12-2026] Nr 1021 d9ae201
+
+1076. [Done] Phase 3 of TEST-PLAN.md: stateful differential fuzzers for tx_locks and ART [10-12-2026] Nr 1022 5424dfb
+
+1077. [Done] Phase 4 of TEST-PLAN.md: harder nemesis faults and multi-key tx Elle checker [10-12-2026] Nr 1023 5424dfb
+
+1078. [Done] Phase 5 of TEST-PLAN.md: torn-write fuzzer, Valkey diff fuzzer, and HEXISTS fix [10-12-2026] Nr 1024 5424dfb

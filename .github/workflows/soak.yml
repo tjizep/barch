@@ -31,9 +31,9 @@ on:
         type: string
         default: ""
       faults:
-        description: "Comma list from kill,pause,isolate,delay,loss"
+        description: "Comma list from kill,pause,isolate,delay,loss,split,asymmetric,overlap"
         type: string
-        default: "kill,pause,isolate,delay,loss"
+        default: "kill,pause,isolate,delay,loss,split,asymmetric,overlap"
 
 concurrency:
   group: soak-${{ github.ref }}
@@ -61,7 +61,7 @@ jobs:
           set -eu
           if [ "$EVENT" = schedule ]; then
             if [ "$CRON" = "0 2 * * 6" ]; then rounds=10; else rounds=3; fi
-            seed=""; faults=kill,pause,isolate,delay,loss
+            seed=""; faults=kill,pause,isolate,delay,loss,split,asymmetric,overlap
           else
             rounds="$IN_ROUNDS"; seed="$IN_SEED"; faults="$IN_FAULTS"
           fi

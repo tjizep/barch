@@ -13,6 +13,12 @@ the Nth fault is healed (TODO 1071). On the way out it heals every node.
              The workload still reaches it.
   delay      tc netem: 300 ms, +-150 ms, on all of the node's traffic.
   loss       tc netem: 20% of the node's packets are dropped.
+  split      iptables splits the nodes into two halves (2 vs 2 on four nodes)
+             and drops traffic between the halves - TODO 1077.
+  asymmetric iptables drops traffic only between two chosen nodes; all other
+             pairs still talk (non-transitive partition) - TODO 1077.
+  overlap    runs two single-node faults on two different nodes at the same
+             time - TODO 1077.
 
 iptables and tc run in the barch-at-nemesis image, inside the node's network
 namespace. The nodes need no extra capabilities.
@@ -31,7 +37,8 @@ import sys
 import threading
 import time
 
-FAULTS = ["kill", "pause", "isolate", "delay", "loss"]
+SINGLE_FAULTS = ["kill", "pause", "isolate", "delay", "loss"]
+FAULTS = SINGLE_FAULTS + ["split", "asymmetric", "overlap"]
 stop = threading.Event()
 start = time.monotonic()
 log_file = None
@@ -66,20 +73,30 @@ def ip_of(node, net):
 DEV = "$(ip route show default | awk '{print $5; exit}')"
 
 
+def drop_between(node, peers, args):
+    rules = []
+    for other in peers:
+        if other == node:
+            continue
+        ip = ip_of(other, args.net)
+        if ip:
+            rules.append("iptables -A INPUT -s %s -j DROP && iptables -A OUTPUT -d %s -j DROP" % (ip, ip))
+    if rules:
+        in_netns(node, " && ".join(rules), args.image)
+
+
+def flush_iptables(targets, args):
+    for node in targets:
+        in_netns(node, "iptables -F INPUT && iptables -F OUTPUT", args.image)
+
+
 def apply(fault, node, nodes, args):
     if fault == "kill":
         docker("kill", "-s", "KILL", node)
     elif fault == "pause":
         docker("pause", node)
     elif fault == "isolate":
-        rules = []
-        for other in nodes:
-            if other == node:
-                continue
-            ip = ip_of(other, args.net)
-            if ip:
-                rules.append("iptables -A INPUT -s %s -j DROP && iptables -A OUTPUT -d %s -j DROP" % (ip, ip))
-        in_netns(node, " && ".join(rules) or "true", args.image)
+        drop_between(node, nodes, args)
     elif fault == "delay":
         in_netns(node, "tc qdisc add dev %s root netem delay 300ms 150ms" % DEV, args.image)
     elif fault == "loss":
@@ -92,7 +109,7 @@ def heal(fault, node, args):
     elif fault == "pause":
         docker("unpause", node)
     elif fault == "isolate":
-        in_netns(node, "iptables -F INPUT && iptables -F OUTPUT", args.image)
+        flush_iptables([node], args)
     elif fault in ("delay", "loss"):
         in_netns(node, "tc qdisc del dev %s root" % DEV, args.image)
 
@@ -143,15 +160,53 @@ def main():
     try:
         while not stop.is_set():
             fault = rng.choice(faults)
-            node = rng.choice(nodes)
             h = rng.uniform(*hold)
             g = rng.uniform(*gap)
             n += 1
-            say("#%d" % n, fault, node, "for %.1fs" % h)
-            apply(fault, node, nodes, args)
-            stop.wait(h)
-            heal(fault, node, args)
-            say("#%d" % n, "healed", fault, node)
+            if fault == "split" and len(nodes) >= 2:
+                shuffled = list(nodes)
+                rng.shuffle(shuffled)
+                mid = len(shuffled) // 2
+                side_a, side_b = shuffled[:mid], shuffled[mid:]
+                label = "%s|%s" % (",".join(side_a), ",".join(side_b))
+                say("#%d" % n, fault, label, "for %.1fs" % h)
+                for a in side_a:
+                    drop_between(a, side_b, args)
+                for b in side_b:
+                    drop_between(b, side_a, args)
+                stop.wait(h)
+                flush_iptables(side_a + side_b, args)
+                say("#%d" % n, "healed", fault, label)
+            elif fault == "asymmetric" and len(nodes) >= 2:
+                a, b = rng.sample(nodes, 2)
+                label = "%s<->%s" % (a, b)
+                say("#%d" % n, fault, label, "for %.1fs" % h)
+                drop_between(a, [b], args)
+                drop_between(b, [a], args)
+                stop.wait(h)
+                flush_iptables([a, b], args)
+                say("#%d" % n, "healed", fault, label)
+            elif fault == "overlap" and len(nodes) >= 2:
+                a, b = rng.sample(nodes, 2)
+                f1, f2 = rng.choice(SINGLE_FAULTS), rng.choice(SINGLE_FAULTS)
+                label = "%s:%s+%s:%s" % (f1, a, f2, b)
+                say("#%d" % n, fault, label, "for %.1fs" % h)
+                apply(f1, a, nodes, args)
+                stop.wait(h * 0.3)
+                apply(f2, b, nodes, args)
+                stop.wait(h * 0.7)
+                heal(f2, b, args)
+                heal(f1, a, args)
+                say("#%d" % n, "healed", fault, label)
+            else:
+                if fault not in SINGLE_FAULTS:
+                    fault = rng.choice(SINGLE_FAULTS)
+                node = rng.choice(nodes)
+                say("#%d" % n, fault, node, "for %.1fs" % h)
+                apply(fault, node, nodes, args)
+                stop.wait(h)
+                heal(fault, node, args)
+                say("#%d" % n, "healed", fault, node)
             if n == args.count:
                 break
             stop.wait(g)

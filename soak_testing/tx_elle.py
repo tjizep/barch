@@ -277,6 +277,10 @@ def main():
     ap.add_argument("--elle", default=os.environ.get("ELLE", ""), help="path to elle-cli standalone jar")
     args = ap.parse_args()
 
+    if args.barchd and not os.path.exists(args.barchd):
+        print("SKIP: no barchd at %s" % args.barchd)
+        return 0
+
     out_dir = args.out or tempfile.mkdtemp(prefix="barch-tx-elle-")
     os.makedirs(out_dir, exist_ok=True)
     srv = None

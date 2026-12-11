@@ -149,6 +149,13 @@ def main():
     ap.add_argument("--max-diffs", type=int, default=20)
     args = ap.parse_args()
 
+    if not os.path.exists(args.barchd):
+        print("SKIP: no barchd at %s" % args.barchd)
+        return 0
+    if not os.path.exists(args.valkey):
+        print("SKIP: no valkey-server at %s" % args.valkey)
+        return 0
+
     root = tempfile.mkdtemp(prefix="barch-valkey-diff-")
     bdir = os.path.join(root, "barch")
     vdir = os.path.join(root, "valkey")
@@ -165,10 +172,12 @@ def main():
          "-c", "save_interval=86400000"],
         stdout=blog, stderr=subprocess.STDOUT,
     )
+    # valkey-server is not sanitizer-instrumented; strip LD_PRELOAD if ctest set it.
+    venv_clean = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     vproc = subprocess.Popen(
         [args.valkey, "--port", str(vport), "--bind", "127.0.0.1", "--dir", vdir,
          "--save", "", "--appendonly", "no"],
-        stdout=vlog, stderr=subprocess.STDOUT,
+        stdout=vlog, stderr=subprocess.STDOUT, env=venv_clean,
     )
 
     try:

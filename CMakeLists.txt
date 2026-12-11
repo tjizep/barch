@@ -4424,6 +4424,35 @@ endif ()
 #
 # Ports go up in twenties because a few tests need more than one - fetchluautest
 # binds a web server and a crow port beside its own.
+# Phase 4 & 5 tests from TEST-PLAN.md, wired into push CI - TODO 1080.
+if (TEST_OD AND NOT WIN32)
+    add_test(NAME TestNemesisSelftest
+            COMMAND python3 ${CMAKE_SOURCE_DIR}/soak_testing/lib/nemesis_selftest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestNemesisSelftest PROPERTIES LABELS "short")
+
+    add_test(NAME TestTornWriteFuzz
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/torn_write_fuzz.py
+                    --barchd ${CMAKE_BINARY_DIR}/barchd --trials 10 --seed 1078
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestTornWriteFuzz PROPERTIES LABELS "short")
+
+    add_test(NAME TestValkeyDiffFuzz
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/valkey_diff_fuzz.py
+                    --barchd ${CMAKE_BINARY_DIR}/barchd
+                    --valkey ${CMAKE_SOURCE_DIR}/test/${TEST_BUILD_DIR}/_deps/valkey-src/src/valkey-server
+                    --ops 1000 --seed 1078
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestValkeyDiffFuzz PROPERTIES LABELS "short")
+
+    add_test(NAME TestTxElle
+            COMMAND ${PYTHON3_EXEC} ${CMAKE_SOURCE_DIR}/soak_testing/tx_elle.py
+                    --barchd ${CMAKE_BINARY_DIR}/barchd --mode both
+                    --workers 6 --txns 50 --keys 5 --seed 1077
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestTxElle PROPERTIES LABELS "short")
+endif ()
+
 if (BUILD_TESTING OR TEST_OD)
     get_property(_barch_tests DIRECTORY PROPERTY TESTS)
     # These four build the venv every other test runs in, and TestClean sweeps

@@ -20,7 +20,8 @@ namespace redis {
     // valid until the next add_data; MULTI and async copy them to strings
     typedef std::string_view string_param_t;
     enum {
-        redis_max_item_len = 6400000
+        redis_max_item_len = 6400000,
+        redis_max_array_len = 1048576
     };
     typedef std::function<size_t (char* buf,size_t bytes)> reader_t;
     static char CRLF[2] = {'\r','\n'};

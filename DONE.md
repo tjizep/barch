@@ -50726,3 +50726,44 @@ Verified locally under ASan + UBSan (`cmake-build-ubsan`):
 - `test/valkey_diff_fuzz.py`: 2,000/2,000 ops matched 100% against `valkey-server`.
 - `test/torn_write_fuzz.py`: 20/20 trials passed.
 - `ctest -R "^(TestBarchInstallPy|TestHashWrites|TestBarchPy)$"`: 7/7 passed.
+
+## 1025. Fix 12-byte remote OOM DoS in redis_parser caught by CI libFuzzer [11-12-2026]
+
+TODO 1079. Checked GitHub Actions Fuzz run `48640759159` (exit code 71). The
+OOM was a real vulnerability, not a runner limit: `fuzz_resp_request` sent
+`*667882667\r\n` (12 bytes) and `redis::redis_parser::read_whole_request()`
+immediately called `req.resize(667882667)` (`malloc(10.68 GB)`). The state
+machine fallback (`case state_array_size`) had the same unbounded
+`spans.resize(size)`.
+
+Fixed in `src/rpc/redis_parser.h` and `src/rpc/redis_parser.cpp`:
+- Added `redis_max_array_len = 1048576`.
+- `read_whole_request()` now rejects `n > redis_max_array_len` or
+  `(size_t)n > (e - p) / 6` (minimum 6 bytes per bulk string `$0\r\n\r\n`)
+  before resizing `req`.
+- `state_start` rejects `n > redis_max_array_len` as `"invalid array size"`.
+- `state_array_size` clears `spans` without pre-sizing, and `state_bstr_size`
+  appends with `spans.emplace_back(...)` as items actually arrive.
+
+Saved the exact CI reproducer at `test/fuzz/corpus/resp_request/huge_array_oom`.
+Verified under ASan + UBSan: corpus replay clean (2/2) and 100,000 mutated
+iterations clean.
+
+## 1026. Wire new fuzz, crash, differential, and tx Elle tests into push CI [11-12-2026]
+
+TODO 1080.
+1. Updated `.github/workflows/fuzz.yml` to trigger on `push` and `pull_request`
+   (matching the `paths-ignore` of `ubuntu24.yml`, with `concurrency` group
+   cancellation). Runs 15s per target on push/PR, 60s on nightly schedule, and
+   honors `inputs.seconds` on manual dispatch.
+2. Registered four new `short`-labeled tests in `CMakeLists.txt` (under
+   `if (TEST_OD AND NOT WIN32)`):
+   - `TestNemesisSelftest` (`soak_testing/lib/nemesis_selftest.py`)
+   - `TestTornWriteFuzz` (`test/torn_write_fuzz.py --trials 10`)
+   - `TestValkeyDiffFuzz` (`test/valkey_diff_fuzz.py --ops 1000`, stripping
+     `LD_PRELOAD` for uninstrumented `valkey-server`)
+   - `TestTxElle` (`soak_testing/tx_elle.py --mode both --workers 6 --txns 50`)
+   Each skips cleanly if `barchd` (or `valkey-server`) is not built.
+
+Verified locally under `cmake-build-ubsan` (ASan + UBSan): all 4 passed (9/9
+with fixtures) in ~7s total.

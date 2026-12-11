@@ -7,6 +7,16 @@ name: Fuzz (Clang libFuzzer + ASan + UBSan)
 # uploads the reproducer artifact.
 
 on:
+  push:
+    paths-ignore:
+      - "**/coverage.svg"
+      - "**/README.md"
+      - "**/DOCKER.md"
+  pull_request:
+    paths-ignore:
+      - "**/coverage.svg"
+      - "**/README.md"
+      - "**/DOCKER.md"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -15,6 +25,10 @@ on:
         description: "Seconds to fuzz each target"
         type: string
         default: "60"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -39,11 +53,19 @@ jobs:
 
       - name: Run libFuzzer targets
         env:
-          FUZZ_SECONDS: ${{ inputs.seconds || '60' }}
+          EVENT: ${{ github.event_name }}
+          IN_SECONDS: ${{ inputs.seconds }}
           ASAN_OPTIONS: "halt_on_error=1:exitcode=66:detect_leaks=0"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
         run: |
           set -xe
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$IN_SECONDS" ]; then
+            FUZZ_SECONDS="$IN_SECONDS"
+          elif [ "$EVENT" = "schedule" ]; then
+            FUZZ_SECONDS=60
+          else
+            FUZZ_SECONDS=15
+          fi
           mkdir -p fuzz-artifacts
           for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file fuzz_tx_locks fuzz_art_oracle; do
             corpus="test/fuzz/corpus/${target#fuzz_}"

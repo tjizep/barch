@@ -273,7 +273,9 @@ namespace redis {
         if (p >= e || b[p] != '*') return false;
         ++p;
         int32_t n = 0;
-        if (!num(n) || n <= 0) return false;
+        // Every bulk string takes at least 6 bytes ($0\r\n\r\n), so a whole
+        // request cannot hold more than (e - p) / 6 elements - TODO 1079.
+        if (!num(n) || n <= 0 || n > redis_max_array_len || (size_t) n > (e - p) / 6) return false;
         req.resize((size_t) n);
         for (int32_t i = 0; i < n; ++i) {
             if (p >= e || b[p] != '$') return false;
@@ -383,7 +385,7 @@ namespace redis {
                     }
                     auto sv = std::string_view{arr_size_item.data()+1, arr_size_item.length()-3};
                     int32_t n = 0;
-                    if (!parse_resp_int32(sv, n) || n < 0) {
+                    if (!parse_resp_int32(sv, n) || n < 0 || n > redis_max_array_len) {
                         throw_exception<std::domain_error>("invalid array size");
                     }
                     size = n;
@@ -391,7 +393,7 @@ namespace redis {
                 }
                     break;
                 case state_array_size:
-                    spans.resize((size_t)size);
+                    spans.clear();
                     state = state_bstr;
                     item_nr = 0;
                     break;
@@ -451,7 +453,7 @@ namespace redis {
                     }
                     *(char*)(bstr.data()+bstr.size()) = 0x00;
                     auto off = (uint32_t)(bstr.data() - full_buffer.data());
-                    spans[(size_t)item_nr] = {off, (uint32_t)bstr.length()};
+                    spans.emplace_back(off, (uint32_t)bstr.length());
                     ++item_nr;
 
                     state = state_bstr;

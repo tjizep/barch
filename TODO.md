@@ -4371,3 +4371,7 @@
 1077. [Done] Phase 4 of TEST-PLAN.md: harder nemesis faults and multi-key tx Elle checker [10-12-2026] Nr 1023 5424dfb
 
 1078. [Done] Phase 5 of TEST-PLAN.md: torn-write fuzzer, Valkey diff fuzzer, and HEXISTS fix [10-12-2026] Nr 1024 5424dfb
+
+1079. [Done] Fix 12-byte remote OOM DoS in redis_parser caught by CI libFuzzer [11-12-2026] Nr 1025 c3eca1d
+
+1080. [Done] Wire new fuzz, crash, differential, and tx Elle tests into push CI [11-12-2026] Nr 1026 c3eca1d

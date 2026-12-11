@@ -119,6 +119,10 @@ def main():
     ap.add_argument("--seed", type=int, default=1078)
     args = ap.parse_args()
 
+    if not os.path.exists(args.barchd):
+        print("SKIP: no barchd at %s" % args.barchd)
+        return 0
+
     rng = random.Random(args.seed)
     root = tempfile.mkdtemp(prefix="barch-torn-fuzz-")
     base_data = os.path.join(root, "base_data")

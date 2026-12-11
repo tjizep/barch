@@ -4381,3 +4381,5 @@
 1082. [Done] Link OpenSSL into fuzz_art_oracle for Clang CI build [11-12-2026] Nr 1028 db7912e
 
 1083. [Done] Fix stack-buffer-overflow in queue_file::ring_read caught by CI libFuzzer [11-12-2026] Nr 1029 9878d82
+
+1084. [Done] Fix abort in art::erase (recursive_delete) on short key under long prefix [11-12-2026] Nr 1030 2560f21

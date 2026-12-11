@@ -1671,6 +1671,12 @@ static const art::node_ptr recursive_delete(art::tree *t, art::node_ptr n, art::
         depth += d.prefix_len();
     }
 
+    // Match art::search (line 859): a key shorter than the compressed prefix
+    // cannot exist below this node - TODO 1084.
+    if ((size_t) depth >= key.size) {
+        return nullptr;
+    }
+
     // Find child node
     auto k = key[depth];
     unsigned idx = n->index(key[depth]);

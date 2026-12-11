@@ -50813,3 +50813,20 @@ Saved the exact CI reproducer at
 `test/fuzz/corpus/queue_file/bad_offset_overflow`. Verified under ASan + UBSan:
 reproducer replay clean, 20,000 mutated iterations clean, and `TestAofRecord` +
 `TestQueueFile` passing (7/7).
+
+## 1030. Fix abort in art::erase (recursive_delete) on short key under long prefix [11-12-2026]
+
+TODO 1084. Fuzz run `48779584580` (`fuzz_art_oracle`, at 12,209 execs/s; the
+other 6 fuzz targets all passed clean) crashed in `recursive_delete`
+(`src/art/art.cpp:1675`) with `abort_with("index out of range")`.
+
+When an interior ART node had a compressed prefix longer than
+`max_prefix_llength` (10 bytes) and `art::erase` was called with a shorter key
+matching the first 10 bytes, `depth += d.prefix_len()` moved `depth >= key.size`
+and `key[depth]` aborted `barchd`. `art::search` already guarded
+`if (depth >= key.size) return nullptr;` (line 859); `recursive_delete` did not.
+
+Added `if ((size_t) depth >= key.size) return nullptr;` before `key[depth]` in
+`recursive_delete` (`src/art/art.cpp`) and saved the CI reproducer at
+`test/fuzz/corpus/art_oracle/short_key_delete`. Verified under ASan + UBSan:
+reproducer replay clean and 20,000 mutated iterations clean.

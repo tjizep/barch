@@ -4377,3 +4377,5 @@
 1080. [Done] Wire new fuzz, crash, differential, and tx Elle tests into push CI [11-12-2026] Nr 1026 c3eca1d
 
 1081. [Done] Fetch elle-cli in ubuntu24-asan.yml so TestTxElle runs Elle on every push [11-12-2026] Nr 1027 c3eca1d
+
+1082. [Done] Link OpenSSL into fuzz_art_oracle for Clang CI build [11-12-2026] Nr 1028 db7912e

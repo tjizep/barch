@@ -50780,3 +50780,12 @@ Verified locally through `ctest -R "^TestTxElle$" -V` under
 `cmake-build-ubsan` with `ELLE` set: both `serializable` (ok=145, fail=155) and
 `pessimistic` (ok=216, fail=84) passed `elle-cli` (`valid (strict-serializable)`)
 in 4.36s.
+
+## 1028. Link OpenSSL into fuzz_art_oracle for Clang CI build [11-12-2026]
+
+TODO 1082. Fuzz run `48755853334` failed linking `fuzz_art_oracle` under Clang
+with undefined references to `ERR_reason_error_string` and
+`ERR_lib_error_string` from `asio/ssl/impl/error.ipp` (pulled in via
+`art/art.h` -> `rpc/server.h`). Added `${OPENSSL_LIBRARIES}` to
+`target_link_libraries(fuzz_art_oracle ...)` in `CMakeLists.txt` and verified
+`fuzz_art_oracle` links cleanly.

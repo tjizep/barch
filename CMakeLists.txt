@@ -4596,7 +4596,7 @@ if (FUZZ)
             src/statistics.cpp
             src/logger.cpp
             src/lzr_log.cpp)
-    target_link_libraries(fuzz_art_oracle PRIVATE fmt::fmt Threads::Threads)
+    target_link_libraries(fuzz_art_oracle PRIVATE fmt::fmt Threads::Threads ${OPENSSL_LIBRARIES})
 
     add_custom_target(fuzz_targets DEPENDS
             fuzz_resp_request

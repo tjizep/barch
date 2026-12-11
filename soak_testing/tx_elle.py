@@ -238,11 +238,12 @@ def run_mode(host, port, mode, workers, txns_per_worker, num_keys, seed, out_dir
         os.makedirs(elle_dir, exist_ok=True)
         out_json = os.path.join(elle_dir, "elle.json")
         out_log = os.path.join(elle_dir, "elle.log")
+        java_env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
         proc = subprocess.run(
             ["java", "-Xmx4g", "-jar", elle_jar,
              "-m", "list-append", "-f", "edn", "-v", "json",
              "-d", elle_dir, edn_path],
-            capture_output=True, text=True
+            capture_output=True, text=True, env=java_env
         )
         with open(out_json, "w") as f:
             f.write(proc.stdout)

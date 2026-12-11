@@ -60,6 +60,28 @@ jobs:
           cmake --build build-asan --target barchd --parallel 2
           test -x build-asan/barchd
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch elle-cli for TestTxElle
+        env:
+          ELLE_VERSION: "0.1.11"
+          ELLE_SHA256: 9d3c72eaf3ccc4d0c7dc1da710264dee01f03af58c9fa177fec3f78ff5af1779
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/elle-cli"
+          mkdir -p "$dir"
+          zip="$dir/elle-cli-bin-$ELLE_VERSION.zip"
+          curl -fsSL -o "$zip" \
+            "https://github.com/ligurio/elle-cli/releases/download/$ELLE_VERSION/elle-cli-bin-$ELLE_VERSION.zip"
+          echo "$ELLE_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$dir"
+          jar="$dir/target/elle-cli-$ELLE_VERSION-standalone.jar"
+          test -f "$jar"
+          echo "ELLE=$jar" >> "$GITHUB_ENV"
+
       - name: Short set under ASan + UBSan, with compression
         run: |
           set -xe

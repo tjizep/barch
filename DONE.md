@@ -50767,3 +50767,16 @@ TODO 1080.
 
 Verified locally under `cmake-build-ubsan` (ASan + UBSan): all 4 passed (9/9
 with fixtures) in ~7s total.
+
+## 1027. Fetch elle-cli in ubuntu24-asan.yml so TestTxElle runs Elle on every push [11-12-2026]
+
+TODO 1081. Added `actions/setup-java@v4` (Temurin 21) and the pinned
+`elle-cli 0.1.11` download + sha256 verification (matching `soak.yml`) to
+`.github/workflows/ubuntu24-asan.yml`, exporting `ELLE` into `GITHUB_ENV`.
+Also stripped `LD_PRELOAD` when `soak_testing/tx_elle.py` spawns `java` so the
+JVM does not inherit `libasan`/`libubsan` from `PYTHON3_EXEC`.
+
+Verified locally through `ctest -R "^TestTxElle$" -V` under
+`cmake-build-ubsan` with `ELLE` set: both `serializable` (ok=145, fail=155) and
+`pessimistic` (ok=216, fail=84) passed `elle-cli` (`valid (strict-serializable)`)
+in 4.36s.

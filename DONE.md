@@ -50830,3 +50830,28 @@ Added `if ((size_t) depth >= key.size) return nullptr;` before `key[depth]` in
 `recursive_delete` (`src/art/art.cpp`) and saved the CI reproducer at
 `test/fuzz/corpus/art_oracle/short_key_delete`. Verified under ASan + UBSan:
 reproducer replay clean and 20,000 mutated iterations clean.
+
+## 1031. Expand ${CMAKE_SOURCE_DIR} in win32/run_tests.py to fix Windows CI [11-12-2026]
+
+TODO 1085. Windows CI run `48799440388` failed on `TestTxElle` alone (exit 2)
+because `win32/run_tests.py` substituted `${CMAKE_BINARY_DIR}`,
+`${TEST_SOURCE_PATH}`, and `${TEST_BUILD_PATH}`, but not `${CMAKE_SOURCE_DIR}`
+(which `TestTxElle` uses for `${CMAKE_SOURCE_DIR}/soak_testing/tx_elle.py`).
+
+Added `"${CMAKE_SOURCE_DIR}": ROOT` to `subst` in `win32/run_tests.py`.
+
+## 1032. Add acquire fence after t.use_count() == 1 in tx_versions::recycle [11-12-2026]
+
+TODO 1086. In `cluster-tsan` run `48799440372`, `TestClusterTxRead` passed all
+assertions and then `node 1` exited 66 with a TSan data race between
+`tx_versions::recycle` (`src/key_space.cpp:2321`) -> `resident_estimate`
+reading `arena::base_hash_arena::page_data_size` / `resident_bytes()` and a
+Raft commit thread writing to the same layer shard in
+`barch::shard::version_prior` (`src/shard.cpp:2320`).
+
+`version_prior` holds a `std::shared_ptr` to the layer shard and drops it on
+return (release), while `tx_versions::recycle` checked `t.use_count() != 1`
+(which loads with `memory_order_relaxed` and no acquire barrier). Added
+`std::atomic_thread_fence(std::memory_order_acquire)` right after
+`t.use_count() != 1` in `src/key_space.cpp` and verified `barchd` builds
+cleanly.

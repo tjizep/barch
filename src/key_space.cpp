@@ -2309,6 +2309,9 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                 --statistics::tx_layer_shards;
                 if (most == 0 || t.use_count() != 1)
                     continue;
+                // use_count() is memory_order_relaxed; synchronize with the
+                // previous holder's shared_ptr release before reading *sh - TODO 1086.
+                std::atomic_thread_fence(std::memory_order_acquire);
                 auto* sh = dynamic_cast<barch::shard*>(t.get());
                 if (!sh)
                     continue;

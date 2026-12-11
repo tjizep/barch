@@ -4383,3 +4383,7 @@
 1083. [Done] Fix stack-buffer-overflow in queue_file::ring_read caught by CI libFuzzer [11-12-2026] Nr 1029 9878d82
 
 1084. [Done] Fix abort in art::erase (recursive_delete) on short key under long prefix [11-12-2026] Nr 1030 2560f21
+
+1085. [Done] Expand ${CMAKE_SOURCE_DIR} in win32/run_tests.py to fix Windows CI [11-12-2026] Nr 1031 fdae092
+
+1086. [Done] Add acquire fence after t.use_count() == 1 in tx_versions::recycle [11-12-2026] Nr 1032 fdae092

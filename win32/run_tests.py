@@ -220,6 +220,7 @@ def main():
         return 0
 
     subst = {"${CMAKE_BINARY_DIR}": root,
+             "${CMAKE_SOURCE_DIR}": ROOT,
              "${TEST_SOURCE_PATH}": os.path.join(ROOT, "test"),
              "${TEST_BUILD_PATH}": os.path.join(root, "test-build")}
 

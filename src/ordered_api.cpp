@@ -20,6 +20,7 @@
 #include "vk_caller.h"
 #include "score_move_core.h"
 #include "scan_page_core.h"
+#include "scratch_container.h"
 #include <fmt/format.h>
 // TODO: one day this counters gonna wrap
 static std::atomic<int64_t> counter = art::now() * 1000000;
@@ -1369,17 +1370,92 @@ static int ZOPER(
     };
 
     // member bytes to the score it has earned so far, and how many inputs it came from.
-    // the encoded member is the identity here, exactly as it is in the store
+    // the encoded member is the identity here, exactly as it is in the store.
+    // Small results stay in a local std::map; large ones spill into a server-managed
+    // scratch::map so big ZUNION/ZINTER/ZDIFF calls stay under the arena/memory limits
+    // instead of growing unbounded malloc'd nodes - TODO 1087.
     struct acc { double score{}; size_t seen{}; };
-    std::map<std::string, acc> gathered;
-    heap::std_vector<std::string> order;   // first appearance, so a tie is stable
+    static constexpr size_t spill_threshold = 4096;
+    static constexpr size_t spill_bytes_threshold = 1u << 20; // 1 MiB cap per active worker - TODO 1089
+    auto encode_acc = [](const acc& a) -> std::string {
+        std::string s(sizeof(acc), '\0');
+        std::memcpy(s.data(), &a, sizeof(acc));
+        return s;
+    };
+    auto decode_acc = [](const std::string& s) -> acc {
+        acc a{};
+        if (s.size() >= sizeof(acc)) {
+            std::memcpy(&a, s.data(), sizeof(acc));
+        }
+        return a;
+    };
+    // IEEE-754 order-preserving 8-byte big-endian key prefix so scratch::map's
+    // bytewise iteration yields exact (score, member) order without a heap sort.
+    auto score_sort_key = [](double score, const std::string& id) -> std::string {
+        if (score == 0.0) score = 0.0; // normalize -0.0 to +0.0
+        uint64_t u = 0;
+        std::memcpy(&u, &score, sizeof(u));
+        u = (u & (1ull << 63)) ? ~u : (u ^ (1ull << 63));
+        std::string out;
+        out.reserve(8 + id.size());
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<char>((u >> shift) & 0xffu));
+        }
+        out.append(id);
+        return out;
+    };
 
+    heap::map<std::string, acc> gathered;
+    size_t gathered_bytes = 0;
+    std::optional<barch::scratch::map<std::string, std::string>> spilled;
+
+    auto ensure_spilled = [&]() {
+        if (spilled) return;
+        spilled.emplace();
+        for (const auto& [k, v] : gathered) {
+            spilled->set(k, encode_acc(v));
+        }
+        gathered.clear();
+        gathered_bytes = 0;
+    };
+    auto should_spill = [&](size_t next_key_bytes) -> bool {
+        return gathered.size() >= spill_threshold
+            || gathered_bytes + next_key_bytes + sizeof(acc) >= spill_bytes_threshold;
+    };
+    auto put_acc = [&](const std::string& id, const acc& a) {
+        if (!spilled && should_spill(id.size())) {
+            ensure_spilled();
+        }
+        if (spilled) {
+            spilled->set(id, encode_acc(a));
+        } else {
+            auto [it, inserted] = gathered.insert_or_assign(id, a);
+            if (inserted) gathered_bytes += id.size() + sizeof(acc);
+        }
+    };
     auto note = [&](art::value_type member, double score, size_t which) {
         std::string id(member.chars(), member.size);
+        if (spilled) {
+            auto cur = spilled->get(id);
+            if (!cur) {
+                spilled->set(id, encode_acc(acc{weighted(score, which), 1}));
+            } else {
+                acc a = decode_acc(*cur);
+                a.score = combine(a.score, weighted(score, which), a.seen);
+                ++a.seen;
+                spilled->set(id, encode_acc(a));
+            }
+            return;
+        }
         auto it = gathered.find(id);
         if (it == gathered.end()) {
-            order.push_back(id);
-            gathered[id] = acc{weighted(score, which), 1};
+            if (should_spill(id.size())) {
+                ensure_spilled();
+                spilled->set(id, encode_acc(acc{weighted(score, which), 1}));
+            } else {
+                gathered_bytes += id.size() + sizeof(acc);
+                gathered[id] = acc{weighted(score, which), 1};
+            }
         } else {
             it->second.score = combine(it->second.score, weighted(score, which), it->second.seen);
             ++it->second.seen;
@@ -1418,54 +1494,84 @@ static int ZOPER(
             bool keep = (operate == intersect) ? (found == spec.keys.size() - 1)
                                                : (found == 0);
             if (keep) {
-                order.push_back(id);
-                gathered[id] = acc{total, seen};
+                put_acc(id, acc{total, seen});
             }
         }
     }
 
+    const size_t total_count = spilled ? spilled->size() : gathered.size();
     if (card) {
-        long long n = (long long) order.size();
+        long long n = (long long) total_count;
         if (spec.limit > 0 && n > spec.limit) n = spec.limit;
         return call.push_ll(n);
     }
 
-    // redis answers these in score order, and by member where scores tie
-    std::stable_sort(order.begin(), order.end(),
-        [&](const std::string& a, const std::string& b) {
-            double sa = gathered[a].score;
-            double sb = gathered[b].score;
-            if (sa != sb) return sa < sb;
-            return a < b;
-        });
-
-    if (store.empty()) {
-        call.start_array();
-        for (const auto& id : order) {
-            if (spec.has_withscores) call.start_pair();   // TODO 948
-            call.push_encoded_key(art::value_type{id});
-            if (spec.has_withscores) {
-                call.push_double(gathered[id].score);
-                call.end_pair();
-            }
+    // redis answers these in score order, and by member where scores tie.
+    // On the small path we sort lightweight pointers into `gathered` (no duplicate
+    // string copies). On the spilled path we order through a second scratch::map.
+    auto emit_or_store = [&](auto&& for_each_sorted) -> int {
+        if (store.empty()) {
+            call.start_array();
+            for_each_sorted([&](const std::string& id, double sc) {
+                if (spec.has_withscores) call.start_pair();   // TODO 948
+                call.push_encoded_key(art::value_type{id});
+                if (spec.has_withscores) {
+                    call.push_double(sc);
+                    call.end_pair();
+                }
+            });
+            call.end_array();
+            return call.ok();
         }
-        call.end_array();
-        return call.ok();
+        // the destination is replaced, not added to, which is what redis does with it.
+        // The inputs were read above, each under its own lock and none of them still
+        // held, so this is the only lock taken here. Clearing and filling happen under
+        // it together - TODO 463
+        auto t = kstore.write_locked(store);
+        heap::std_vector<zrange_row> rows;
+        rows.reserve(total_count);
+        for_each_sorted([&](const std::string& id, double sc) {
+            rows.emplace_back(id, sc);
+        });
+        store_ordered(t, store, rows);
+        (void) removal;
+        return call.push_ll((long long) total_count);
+    };
+
+    if (!spilled) {
+        heap::std_vector<std::pair<const std::string*, double>> ordered;
+        ordered.reserve(gathered.size());
+        for (const auto& [id, a] : gathered) {
+            ordered.emplace_back(&id, a.score);
+        }
+        std::sort(ordered.begin(), ordered.end(),
+            [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second < b.second;
+                return *a.first < *b.first;
+            });
+        return emit_or_store([&](auto&& fn) {
+            for (const auto& [idp, sc] : ordered) fn(*idp, sc);
+        });
     }
 
-    // the destination is replaced, not added to, which is what redis does with it.
-    // The inputs were read above, each under its own lock and none of them still
-    // held, so this is the only lock taken here. Clearing and filling happen under
-    // it together - TODO 463
-    auto t = kstore.write_locked(store);
-    heap::std_vector<zrange_row> rows;
-    rows.reserve(order.size());
-    for (const auto& id : order) {
-        rows.emplace_back(id, gathered[id].score);
+    barch::scratch::map<std::string, std::string> sorted;
+    for (auto [id, raw] : *spilled) {
+        acc a = decode_acc(raw);
+        std::string score_bytes(sizeof(double), '\0');
+        std::memcpy(score_bytes.data(), &a.score, sizeof(double));
+        sorted.set(score_sort_key(a.score, id), score_bytes);
     }
-    store_ordered(t, store, rows);
-    (void) removal;
-    return call.push_ll((long long) order.size());
+    spilled->clear();
+    return emit_or_store([&](auto&& fn) {
+        for (auto [sk, score_bytes] : sorted) {
+            double sc = 0.0;
+            if (score_bytes.size() >= sizeof(double)) {
+                std::memcpy(&sc, score_bytes.data(), sizeof(double));
+            }
+            std::string id = sk.substr(8);
+            fn(id, sc);
+        }
+    });
 }
 
 extern "C"

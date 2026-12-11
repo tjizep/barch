@@ -50855,3 +50855,42 @@ return (release), while `tx_versions::recycle` checked `t.use_count() != 1`
 `std::atomic_thread_fence(std::memory_order_acquire)` right after
 `t.use_count() != 1` in `src/key_space.cpp` and verified `barchd` builds
 cleanly.
+
+## 1033. Refactor ZOPER in src/ordered_api.cpp to spill large sets to scratch::map [11-12-2026]
+
+TODO 1087. Replaced the unbounded heap `std::map` + duplicate `order` vector
+in `ZOPER` (`src/ordered_api.cpp:1374`):
+- Dropped the redundant `order` vector (ties are broken by member bytes).
+- Results up to 4,096 distinct members stay in `std::map` and sort lightweight
+  `(const std::string*, double)` pointers with no extra string copies.
+- Above 4,096 members, accumulation spills into `barch::scratch::map` (arena-
+  and mmap-backed, enforcing memory limits) and final ordering uses a second
+  `barch::scratch::map` keyed by an IEEE-754 order-preserving 8-byte big-endian
+  score prefix + member bytes.
+
+Verified under ASan + UBSan (`cmake-build-ubsan`):
+- 6,000-member spill smoke test (`ZUNION WITHSCORES`, `ZINTERCARD`,
+  `ZUNIONSTORE` with negative scores and ties): PASSED.
+- `TestBarchPy`, `TestZsetRace`, `TestValkeyDiffFuzz`: 8/8 passed.
+
+## 1034. Use heap::map for ZOPER's small-path accumulator [12-12-2026]
+
+TODO 1088. Checked `src/`: there is no global `operator new` override, so
+`std::map` allocations are not tracked by `heap::allocator`. Switched
+`gathered` in `ZOPER` (`src/ordered_api.cpp`) from `std::map<std::string, acc>`
+to `heap::map<std::string, acc>` (`ankerl::unordered_dense::map` backed by
+`heap::allocator`), which both tracks memory and avoids RB-tree node overhead.
+
+Verified `barchd` builds cleanly and `TestValkeyDiffFuzz` passes under ASan +
+UBSan (6/6).
+
+## 1035. Add 1 MiB byte threshold to ZOPER scratch::map spill [12-12-2026]
+
+TODO 1089. Added `spill_bytes_threshold = 1u << 20` (1 MiB) alongside
+`spill_threshold = 4096` in `ZOPER` (`src/ordered_api.cpp`). Tracks
+`gathered_bytes` for inserted keys and spills to `barch::scratch::map` once
+either threshold is reached, capping per-worker untracked string memory at
+1 MiB regardless of member size.
+
+Verified `barchd` builds cleanly and `TestValkeyDiffFuzz` passes under ASan +
+UBSan (6/6).

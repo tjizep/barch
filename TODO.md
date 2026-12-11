@@ -4387,3 +4387,9 @@
 1085. [Done] Expand ${CMAKE_SOURCE_DIR} in win32/run_tests.py to fix Windows CI [11-12-2026] Nr 1031 fdae092
 
 1086. [Done] Add acquire fence after t.use_count() == 1 in tx_versions::recycle [11-12-2026] Nr 1032 fdae092
+
+1087. [Done] Refactor ZOPER in src/ordered_api.cpp to spill large sets to scratch::map [11-12-2026] Nr 1033 1432c9f
+
+1088. [Done] Use heap::map for ZOPER's small-path accumulator [12-12-2026] Nr 1034 1432c9f
+
+1089. [Done] Add 1 MiB byte threshold to ZOPER scratch::map spill [12-12-2026] Nr 1035 1432c9f

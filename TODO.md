@@ -4379,3 +4379,5 @@
 1081. [Done] Fetch elle-cli in ubuntu24-asan.yml so TestTxElle runs Elle on every push [11-12-2026] Nr 1027 c3eca1d
 
 1082. [Done] Link OpenSSL into fuzz_art_oracle for Clang CI build [11-12-2026] Nr 1028 db7912e
+
+1083. [Done] Fix stack-buffer-overflow in queue_file::ring_read caught by CI libFuzzer [11-12-2026] Nr 1029 9878d82

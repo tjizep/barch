@@ -50789,3 +50789,27 @@ with undefined references to `ERR_reason_error_string` and
 `art/art.h` -> `rpc/server.h`). Added `${OPENSSL_LIBRARIES}` to
 `target_link_libraries(fuzz_art_oracle ...)` in `CMakeLists.txt` and verified
 `fuzz_art_oracle` links cleanly.
+
+## 1029. Fix stack-buffer-overflow in queue_file::ring_read caught by CI libFuzzer [11-12-2026]
+
+TODO 1083. Fuzz run `48773479889` (`fuzz_queue_file`) caught an ASan
+stack-buffer-overflow write in `queue_file::read_element` -> `ring_read` ->
+`pread` on `uint8_t head[4]`.
+
+When a corrupt header had `first_offset` or `last_offset` outside
+`[header_length, file_length)` (specifically >= `2 * file_length`),
+`wrap_position()` only subtracted `file_length` once, leaving
+`position >= file_length`. Then `(uint32_t)(file_length - position)` underflowed
+to ~4 GB and `pread` wrote past the 4-byte stack buffer `head`.
+
+Fixed in `src/queue_file.cpp`:
+- Constructor now refuses any non-zero `first_offset` or `last_offset` outside
+  `[header_length, file_length)`.
+- `ring_read()` and `ring_write()` now reject out-of-range `position` or
+  `count > file_length - header_length` and compare `count <= file_length - position`
+  without overflow.
+
+Saved the exact CI reproducer at
+`test/fuzz/corpus/queue_file/bad_offset_overflow`. Verified under ASan + UBSan:
+reproducer replay clean, 20,000 mutated iterations clean, and `TestAofRecord` +
+`TestQueueFile` passing (7/7).

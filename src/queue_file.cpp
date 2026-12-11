@@ -169,6 +169,15 @@ namespace barch {
             qf_fail_plain("queue file is corrupt [" + path + "]: the length in its header ("
                        + claimed + ") is not larger than the header");
         }
+        // Any non-zero element offset must sit inside the ring [header_length, file_length).
+        // Without this, wrap_position() could leave position >= file_length and underflow
+        // (file_length - position) in ring_read() - TODO 1083.
+        if ((first_offset != 0 && (first_offset < header_length || first_offset >= file_length))
+            || (last_offset != 0 && (last_offset < header_length || last_offset >= file_length))) {
+            ::close(fd);
+            fd = -1;
+            qf_fail_plain("queue file is corrupt [" + path + "]: element offset outside ring");
+        }
 
         // a length that can't be right leaves the file damaged rather than
         // unopenable - TODO 515. A caller walks it and truncates to what reads
@@ -257,7 +266,10 @@ namespace barch {
 
     void queue_file::ring_read(uint64_t position, uint8_t* into, uint32_t count) const {
         position = wrap_position(position);
-        if (position + count <= file_length) {
+        if (position < header_length || position >= file_length || count > file_length - header_length) {
+            qf_fail_plain("queue file ring_read out of bounds [" + path + "]");
+        }
+        if (count <= file_length - position) {
             read_at(position, into, count);
             return;
         }
@@ -269,7 +281,10 @@ namespace barch {
 
     void queue_file::ring_write(uint64_t position, const uint8_t* from, uint32_t count) const {
         position = wrap_position(position);
-        if (position + count <= file_length) {
+        if (position < header_length || position >= file_length || count > file_length - header_length) {
+            qf_fail_plain("queue file ring_write out of bounds [" + path + "]");
+        }
+        if (count <= file_length - position) {
             write_at(position, from, count);
             return;
         }

@@ -8,6 +8,7 @@
 #include <cctype>
 #include <string_view>
 #include "caller.h"
+#include "memory_measurement.h"
 typedef std::function<int (caller& call, const arg_t& argv)> barch_function;
 typedef heap::string_map<size_t> catmap;
 heap::vector<std::string> categories();
@@ -70,6 +71,7 @@ struct barch_info {
     int dp = 0;
     int wr = 0;
     uint64_t total_nanos{};
+    barch::measurement::command memory;
 };
 typedef heap::string_map<barch_info> function_map;
 
@@ -118,6 +120,7 @@ inline uint64_t command_nanos(const barch_info& i) {
     return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(i.total_nanos)).load(std::memory_order_relaxed);
 }
 inline void reset_command_stats(barch_info& i) {
+    i.memory = {};
     std::atomic_ref<uint64_t>(i.calls).store(0, std::memory_order_relaxed);
     std::atomic_ref<uint64_t>(i.total_nanos).store(0, std::memory_order_relaxed);
 }

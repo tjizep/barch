@@ -1,4 +1,5 @@
 #include "scratch_container.h"
+#include "memory_measurement.h"
 
 #include "function_api.h"
 #include "keys.h"
@@ -121,6 +122,8 @@ bool store::write(const std::string& key, const std::string& value, bool replace
         opts.set_hashed(!t->opt_ordered_keys);
         added = t->opt_insert(opts, k, v, replace, [](const art::node_ptr&) {});
     });
+    if (auto* m = measurement::scope::current; m && (added || replace))
+        m->scratch_written += uint64_t(k.size) + v.size;
     if (added)
         ++count;
     return added;

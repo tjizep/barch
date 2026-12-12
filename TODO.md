@@ -4393,3 +4393,9 @@
 1088. [Done] Use heap::map for ZOPER's small-path accumulator [12-12-2026] Nr 1034 1432c9f
 
 1089. [Done] Add 1 MiB byte threshold to ZOPER scratch::map spill [12-12-2026] Nr 1035 1432c9f
+
+1090. [Done] Write a memory stability plan for normal requests [12-12-2026] Nr 1036 af04d7a
+
+1091. [Done] Measure memory between samples and during commands [12-12-2026] Nr 1037 af04d7a
+
+1092. [Done] Establish the memory baseline for normal use [12-12-2026] Nr 1038 af04d7a

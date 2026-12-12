@@ -730,6 +730,7 @@ std::vector<Value> Caller::call(const std::string &method, const std::vector<Val
     }
     auto f = ic->second.call;
     note_command_call(ic->second);
+    barch::measurement::scope memory(ic->second.memory);
 
     result.clear();
     int r = sc.call(params, f);

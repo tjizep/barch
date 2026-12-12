@@ -107,9 +107,9 @@ namespace barch {
         ~resp_session() {
             --statistics::repl::redis_sessions;
             // whatever this session still had counted towards max_memory - TODO 493
-            account(omem_send, 0);
-            account(omem_stream, 0);
-            account(qbuf_bytes, 0);
+            account(omem_send, 0, barch::measurement::output);
+            account(omem_stream, 0, barch::measurement::output);
+            account(qbuf_bytes, 0, barch::measurement::input);
         }
         void start_ssl() {
             auto self(this->shared_from_this());
@@ -696,6 +696,7 @@ namespace barch {
 
                         // auto current = now(); // remove this for now since it has a measurable impact on performance
 
+                        barch::measurement::scope memory(ic->second.memory);
                         caller.reply_out = &ostream;
                         int32_t r = 0;
                         {
@@ -764,13 +765,13 @@ namespace barch {
          * ever reads the atomics.
          */
         void publish_send_queue() {
-            account(omem_send, output_backlog());
+            account(omem_send, output_backlog(), barch::measurement::output);
             oll_send.store((sending.empty() ? 0u : 1u) + (queued.empty() ? 0u : 1u),
                            std::memory_order_relaxed);
         }
         /** requests read and not yet run - after a read, and after they've run */
         void publish_query() {
-            account(qbuf_bytes, parser.remaining());
+            account(qbuf_bytes, parser.remaining(), barch::measurement::input);
         }
         /**
          * Set one of this session's shares of statistics::connection_buffer_bytes,
@@ -779,15 +780,16 @@ namespace barch {
          * interleave with another change to it. Unsigned, so taking away is the same
          * add, wrapping.
          */
-        static void account(std::atomic<uint64_t>& share, uint64_t now) {
+        static void account(std::atomic<uint64_t>& share, uint64_t now, barch::measurement::gauge& queue) {
             const uint64_t was = share.exchange(now, std::memory_order_relaxed);
+            queue.resize(was, now);
             if (now != was)
                 statistics::connection_buffer_bytes.fetch_add(now - was, std::memory_order_relaxed);
         }
         /** the same for the streamed KEYS reply. Holding stream_mut */
         void publish_stream_queue_locked() {
             const uint64_t pending = stream_pending.buf.size();
-            account(omem_stream, stream_backlog);
+            account(omem_stream, stream_backlog, barch::measurement::output);
             // what isn't pending is in stream_writing, which only the socket's
             // thread may look at, so it's worked out from the backlog instead
             oll_stream.store((pending ? 1u : 0u) + (stream_backlog > pending ? 1u : 0u),
@@ -1105,6 +1107,7 @@ namespace barch {
             if (get_cmd->is_asynch
                 || !is_authorized(get_cmd->cats_for(std::string_view()), caller.get_space_acl()))
                 return 0;
+            barch::measurement::scope memory(get_cmd->memory);
             barch::sharded_store store(ks, barch::sharded_store::borrow);
             conversion::comparable_key converted[most];
             art::value_type keys[most];
@@ -1700,6 +1703,7 @@ namespace barch {
                 }
                 auto fn = barch_functions->find(ctx->cn); // not `ic`: that is a member
                 if (fn != barch_functions->end()) {
+                    barch::measurement::scope memory(fn->second.memory);
                     auto current = now();
                     int32_t r = ctx->caller.call(ctx->params, fn->second.call);
                     // refused at a key's shard, where it couldn't wait: once more,

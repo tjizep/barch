@@ -1941,9 +1941,18 @@ else()
             endif ()
         endif ()
 
-        # sets and maps over a scratch space - TODO 597. Links lbarch, the same rule
-        # as respnulltest
+        # Both tests use the in-process store through lbarch.
         if (NOT SANITIZE AND NOT COVERAGE AND TARGET lbarch AND TARGET fmt::fmt)
+            add_executable(memorypeaktest test/memorypeaktest.cpp)
+            target_include_directories(memorypeaktest PRIVATE src)
+            target_link_libraries(memorypeaktest PRIVATE lbarch fmt::fmt)
+            file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/memory-peak)
+            add_test(NAME TestMemoryPeak COMMAND $<TARGET_FILE:memorypeaktest>
+                    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/memory-peak)
+            if (TARGET barch)
+                add_dependencies(barch memorypeaktest)
+            endif ()
+
             add_executable(scratchcontainertest test/scratchcontainertest.cpp)
             target_include_directories(scratchcontainertest PRIVATE src)
             target_link_libraries(scratchcontainertest PRIVATE lbarch fmt::fmt)

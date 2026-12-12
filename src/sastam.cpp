@@ -3,6 +3,7 @@
 //
 #include "../external/include/valkeymodule.h"
 #include "sastam.h"
+#include "memory_measurement.h"
 
 #include <iostream>
 #include <sys/types.h>
@@ -39,6 +40,21 @@ enum {
 
 static size_t check_size = (heap_checks != 1) ? 0 : sizeof(uint32_t);
 std::atomic<uint64_t> heap::allocated;
+static std::atomic<uint64_t> peak_allocated{0};
+
+uint64_t heap::peak_bytes() noexcept {
+    return peak_allocated.load(std::memory_order_relaxed);
+}
+
+void heap::resize_accounting(uint64_t before, uint64_t after) noexcept {
+    if (after > before) {
+        const auto delta = after - before;
+        const auto now = allocated.fetch_add(delta, std::memory_order_relaxed) + delta;
+        barch::measurement::observe(peak_allocated, now);
+    } else if (before > after) {
+        allocated.fetch_sub(before - after, std::memory_order_relaxed);
+    }
+}
 std::atomic<uint64_t> heap::vmm_allocated;
 std::atomic<uint64_t> heap::named_vmm_allocated;
 std::atomic<uint64_t> heap::luau_allocated;
@@ -60,12 +76,13 @@ uint64_t heap::random_range(uint64_t lower, uint64_t upper) {
 }
 
 static inline void *allocate_block(size_t size, bool zeroed) {
-    if (!size) return nullptr;
+    const size_t extra = padding + check_size + sizeof(uint64_t);
+    if (!size || size > SIZE_MAX - extra) return nullptr;
     void *r = nullptr;
     if (use_malloc == 1) {
-        r = malloc(size + padding + check_size);
+        r = malloc(size + extra);
     } else {
-        r = ValkeyModule_Calloc(1, size + padding + check_size);
+        r = ValkeyModule_Calloc(1, size + extra);
     }
 
 
@@ -78,13 +95,9 @@ static inline void *allocate_block(size_t size, bool zeroed) {
             memcpy((uint8_t *) r + size + padding, &ax32, sizeof(ax32));
             heap::check_ptr(r, size);
         }
-        auto actual = size;
-        if (use_malloc != 1) {
-            //ValkeyModule_MallocSize(r);
-        }
-        //if (size > 8 && actual > size*1.2)
-        //    art::log({(size_t)allocated,"allocated:",actual,"vs:",size,"requested"});
-        heap::allocated += actual;
+        const auto owner = barch::measurement::scope::acquire(size);
+        memcpy((uint8_t*)r + size + padding + check_size, &owner, sizeof owner);
+        heap::resize_accounting(0, size);
     }
     return r;
 }
@@ -124,16 +137,20 @@ void *heap::luau_reallocate(void *ptr, size_t osize, size_t nsize) {
 static constexpr size_t counted_header = 16;   // keeps malloc's 16 byte alignment
 
 void *heap::counted_alloc(std::atomic<uint64_t>& count, size_t size) {
+    if (size > SIZE_MAX - counted_header) return nullptr;
     auto *r = static_cast<uint8_t *>(malloc(size + counted_header));
     if (!r)
         return nullptr;
     memcpy(r, &size, sizeof size);
+    const auto owner = barch::measurement::scope::acquire(size);
+    memcpy(r + sizeof size, &owner, sizeof owner);
     count += size;
-    allocated += size;
+    resize_accounting(0, size);
     return r + counted_header;
 }
 
 void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size) {
+    if (size > SIZE_MAX - counted_header) return nullptr;
     if (!ptr)
         return counted_alloc(count, size);
     auto *b = static_cast<uint8_t *>(ptr) - counted_header;
@@ -143,10 +160,14 @@ void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size
     if (!r)
         return nullptr;                     // the old block is still there, still counted
     memcpy(r, &size, sizeof size);
-    count += size;
-    count -= was;
-    allocated += size;
-    allocated -= was;
+    uint64_t owner;
+    memcpy(&owner, r + sizeof size, sizeof owner);
+    barch::measurement::scope::release(owner, was);
+    owner = barch::measurement::scope::acquire(size);
+    memcpy(r + sizeof size, &owner, sizeof owner);
+    if (size > was) count += size - was;
+    else count -= was - size;
+    resize_accounting(was, size);
     return r + counted_header;
 }
 
@@ -156,8 +177,11 @@ void heap::counted_free(std::atomic<uint64_t>& count, void *ptr) {
     auto *b = static_cast<uint8_t *>(ptr) - counted_header;
     size_t was = 0;
     memcpy(&was, b, sizeof was);
+    uint64_t owner;
+    memcpy(&owner, b + sizeof was, sizeof owner);
+    barch::measurement::scope::release(owner, was);
     count -= was;
-    allocated -= was;
+    resize_accounting(was, 0);
     ::free(b);
 }
 
@@ -190,13 +214,16 @@ void heap::free(void *ptr, size_t size) {
             //actual = ValkeyModule_MallocSize(ptr);
         }
         check_ptr(ptr, size);
+        uint64_t owner;
+        memcpy(&owner, (uint8_t*)ptr + size + padding + check_size, sizeof owner);
+        barch::measurement::scope::release(owner, size);
         if (use_malloc == 1) {
             ::free(ptr);
         } else {
             ValkeyModule_Free(ptr);
         }
 
-        allocated -= actual;
+        resize_accounting(actual, 0);
         //if (size > 8 && actual > size*1.2)
         //    art::log({(size_t)allocated,"freed:",actual,"vs:",size,"requested"});
     }
@@ -262,6 +289,14 @@ static std::string own_cgroup_path() {
         }
     }
     return {};
+}
+
+uint64_t heap::cgroup_current_bytes() {
+    const auto path = own_cgroup_path();
+    if (path.empty()) return 0;
+    std::ifstream file("/sys/fs/cgroup" + path + "/memory.current");
+    uint64_t bytes;
+    return file >> bytes ? bytes : 0;
 }
 
 /** the process ids in a cgroup's cgroup.procs, empty if it cannot be read */

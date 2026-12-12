@@ -122,14 +122,6 @@ static uint64_t malloc_in_use() {
     return 0;
 #endif
 }
-static std::atomic<uint64_t> memory_peak{0};
-static uint64_t update_memory_peak(uint64_t used) {
-    uint64_t peak = memory_peak.load(std::memory_order_relaxed);
-    while (used > peak && !memory_peak.compare_exchange_weak(peak, used, std::memory_order_relaxed)) {
-        // peak is reloaded by compare_exchange_weak
-    }
-    return std::max(peak, used);
-}
 // taken once, the first time INFO has a real number, so a later write cannot move it.
 // min() with used is so we never claim more startup than the process holds; doing that
 // on every INFO made the figure track used as the first inserts grew the hybrid hash.
@@ -240,7 +232,7 @@ int INFO(caller& call, const arg_t& argv) {
         });
 
         uint64_t used = get_total_memory();
-        uint64_t peak = update_memory_peak(used);
+        uint64_t peak = std::max(used, heap::peak_bytes());
         uint64_t rss = get_rss_bytes();
         uint64_t vmm = heap::vmm_allocated;
         // the file backed part of it: bounded by the device, not by RAM - TODO 341
@@ -379,6 +371,11 @@ int INFO(caller& call, const arg_t& argv) {
         "lazyfreed_objects:"+tos(as.keys_evicted)+"\n"
         // barch specific memory detail - the numbers redis has no equivalent for
         "barch_keys:"+tos(keys)+"\n"
+        "barch_cgroup_current_bytes:"+tos(heap::cgroup_current_bytes())+"\n"
+        "barch_input_bytes:"+tos(barch::measurement::input.live.load())+"\n"
+        "barch_input_peak_bytes:"+tos(barch::measurement::input.peak.load())+"\n"
+        "barch_output_bytes:"+tos(barch::measurement::output.live.load())+"\n"
+        "barch_output_peak_bytes:"+tos(barch::measurement::output.peak.load())+"\n"
         "barch_shards:"+tos(shards)+"\n"
         "barch_pages:"+tos(pages)+"\n"
         "barch_vmm_bytes_allocated:"+tos(vmm)+"\n"
@@ -450,6 +447,10 @@ int INFO(caller& call, const arg_t& argv) {
                 line += ",";
                 line += "avg_usec=";
                 line += conversion::as_variable(roundn(roundn(micros/calls,4), 4)).s();
+                const auto& memory = f.second.memory;
+                line += ",heap_allocated_bytes=" + tos(memory.allocated.load());
+                line += ",heap_peak_bytes=" + tos(memory.peak.load());
+                line += ",scratch_written_bytes=" + tos(memory.scratch_written.load());
                 line += "\n";
                 result += line;
             }
@@ -462,7 +463,7 @@ int INFO(caller& call, const arg_t& argv) {
                 make_line(*f);
             }
         }else {
-            for (auto f : *functions) {
+            for (const auto& f : *functions) {
                 make_line(f);
             }
         }

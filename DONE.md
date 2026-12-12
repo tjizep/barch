@@ -50894,3 +50894,43 @@ either threshold is reached, capping per-worker untracked string memory at
 
 Verified `barchd` builds cleanly and `TestValkeyDiffFuzz` passes under ASan +
 UBSan (6/6).
+
+## 1036. Write a memory stability plan for normal requests [12-12-2026]
+
+TODO 1090. Added `MEMORY-STABILITY-PLAN.md`. `INFO MEMORY` samples the
+peak when queried, so the plan starts with a test for work between samples.
+It covers ten workloads, shared and per-request budgets, reply ownership,
+scratch storage, failure handling and regression checks. Checked all six
+phases and four source paths. The workload measurements are future work.
+
+## 1037. Measure memory between samples and during commands [12-12-2026]
+
+TODO 1091. Moved the `used_memory_peak` update to the sites that increase
+tracked bytes. Resizes count the difference. Added live and peak RESP queue
+bytes and the cgroup reading to `INFO MEMORY`. `INFO COMMANDSTATS` reports
+heap allocation volume, the largest execution scope peak and scratch write
+volume. Ordinary heap blocks carry an eight-byte owner ID. The plan describes
+the limits of thread-local measurement and how to repeat the benchmark.
+
+Release tests passed: TestMemoryPeak, TestRespInfoMemory, TestMemClients,
+TestClientOmem, TestScratchContainers and TestRespReply. The peak test checks
+overlapping buffers between INFO reads, nested calls and reallocations.
+Six alternating pairs of 150,000 operations per command with eight clients,
+pipeline depth eight and 16-byte values gave median GET throughput of 761,421
+before and 757,576 after. SET went from 761,421 to 765,306 requests per second.
+Both changes were within the spread of the runs.
+
+## 1038. Establish the memory baseline for normal use [12-12-2026]
+
+TODO 1092. Added `test/memory_baseline.py`, the two JSON results and
+`MEMORY-BASELINE.md`. All 4,600 timed release operations across ten workload
+families passed their reply checks. All final RESP output queues were empty.
+The mixed run held 2,906 more tracked bytes with unchanged dataset size.
+The release build lacked Wasm. All 200 Wasm echo calls passed separately
+with ASan and UBSan. The server registered MULTI and EXEC but not DISCARD.
+
+Checked the release table against the JSON. Profiled GET, HTTP and WebSocket
+with glibc. Disabling io_uring reduced uncounted malloc by 32.15 MiB, close
+to the size of the eight receive pools. The report explains the limits of
+the command counters and why these numbers need repeated runs before use
+as budgets.

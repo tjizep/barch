@@ -1,0 +1,1203 @@
+{
+  "binary_sha256": "fbf3a7afc84336676c0e49c5ee879a7b5ddaf127a23d15d6a97ed947f846618b",
+  "platform": "Linux-7.1.5-76070105-generic-x86_64-with-glibc2.39",
+  "redis_py": "7.1.0",
+  "results": [
+    {
+      "case": "get",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 22143.9,
+      "median_us": 41.5,
+      "p99_us": 112.4,
+      "before": {
+        "used_memory": 41879033,
+        "used_memory_peak": 41879737,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39133184,
+        "used_memory_malloc": 35570832,
+        "used_memory_malloc_uncounted": 34586263,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15283736576,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39133184
+      },
+      "after": {
+        "used_memory": 41879102,
+        "used_memory_peak": 41882075,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39972864,
+        "used_memory_malloc": 35570896,
+        "used_memory_malloc_uncounted": 34586258,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15285297152,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39972864
+      },
+      "commands": {
+        "get": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "set",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 21246.8,
+      "median_us": 43.4,
+      "p99_us": 71.1,
+      "before": {
+        "used_memory": 41850038,
+        "used_memory_peak": 41850742,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39211008,
+        "used_memory_malloc": 35542320,
+        "used_memory_malloc_uncounted": 34586746,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15285993472,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39211008
+      },
+      "after": {
+        "used_memory": 41850107,
+        "used_memory_peak": 41853080,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 40042496,
+        "used_memory_malloc": 35542384,
+        "used_memory_malloc_uncounted": 34586741,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15286906880,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 40042496
+      },
+      "commands": {
+        "set": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "zunion",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 9009.2,
+      "median_us": 106.6,
+      "p99_us": 212.2,
+      "before": {
+        "used_memory": 6813564,
+        "used_memory_peak": 6820750,
+        "used_memory_dataset": 2720,
+        "maxmemory_used": 26,
+        "used_memory_rss": 38408192,
+        "used_memory_malloc": 35108176,
+        "used_memory_malloc_uncounted": 34586068,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15289540608,
+        "barch_input_peak_bytes": 718,
+        "barch_output_peak_bytes": 3022,
+        "barch_output_bytes": 0,
+        "rss_high_water": 38408192
+      },
+      "after": {
+        "used_memory": 6813613,
+        "used_memory_peak": 6823117,
+        "used_memory_dataset": 2720,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39247872,
+        "used_memory_malloc": 35108224,
+        "used_memory_malloc_uncounted": 34586067,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15293845504,
+        "barch_input_peak_bytes": 718,
+        "barch_output_peak_bytes": 3022,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39247872
+      },
+      "commands": {
+        "zunion": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 3436800,
+          "heap_peak_bytes": 9504,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32
+    },
+    {
+      "case": "zunion",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 68.2,
+      "median_us": 14435.2,
+      "p99_us": 17788.2,
+      "before": {
+        "used_memory": 7318910,
+        "used_memory_peak": 14272476,
+        "used_memory_dataset": 348500,
+        "maxmemory_used": 4919693,
+        "used_memory_rss": 40378368,
+        "used_memory_malloc": 36085472,
+        "used_memory_malloc_uncounted": 35058018,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15305498624,
+        "barch_input_peak_bytes": 16389,
+        "barch_output_peak_bytes": 57407,
+        "barch_output_bytes": 0,
+        "rss_high_water": 41689088
+      },
+      "after": {
+        "used_memory": 7318910,
+        "used_memory_peak": 14570593,
+        "used_memory_dataset": 348500,
+        "maxmemory_used": 93434115,
+        "used_memory_rss": 41213952,
+        "used_memory_malloc": 36091792,
+        "used_memory_malloc_uncounted": 35064338,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15232995328,
+        "barch_input_peak_bytes": 16389,
+        "barch_output_peak_bytes": 57407,
+        "barch_output_bytes": 0,
+        "rss_high_water": 42823680
+      },
+      "commands": {
+        "zunion": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 596993514,
+          "heap_peak_bytes": 1492744,
+          "scratch_written_bytes": 55070400
+        }
+      },
+      "entries": 4100
+    },
+    {
+      "case": "batch",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 4904.4,
+      "median_us": 192.9,
+      "p99_us": 353.2,
+      "before": {
+        "used_memory": 41857441,
+        "used_memory_peak": 41863040,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39485440,
+        "used_memory_malloc": 35550544,
+        "used_memory_malloc_uncounted": 34587567,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 15164391424,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4357,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39485440
+      },
+      "after": {
+        "used_memory": 41860394,
+        "used_memory_peak": 41868330,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 40939520,
+        "used_memory_malloc": 35553648,
+        "used_memory_malloc_uncounted": 34587718,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14772805632,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4357,
+        "barch_output_bytes": 0,
+        "rss_high_water": 40939520
+      },
+      "commands": {
+        "mset": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 793600,
+          "heap_peak_bytes": 3072,
+          "scratch_written_bytes": 0
+        },
+        "mget": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2679594,
+          "heap_peak_bytes": 9322,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "batch",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 1657.9,
+      "median_us": 549.6,
+      "p99_us": 926.2,
+      "before": {
+        "used_memory": 57629192,
+        "used_memory_peak": 57658582,
+        "used_memory_dataset": 18176,
+        "maxmemory_used": 16427,
+        "used_memory_rss": 39796736,
+        "used_memory_malloc": 35621936,
+        "used_memory_malloc_uncounted": 34615848,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14774468608,
+        "barch_input_peak_bytes": 6142,
+        "barch_output_peak_bytes": 17414,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39796736
+      },
+      "after": {
+        "used_memory": 57650082,
+        "used_memory_peak": 57681826,
+        "used_memory_dataset": 18176,
+        "maxmemory_used": 16427,
+        "used_memory_rss": 41500672,
+        "used_memory_malloc": 35650464,
+        "used_memory_malloc_uncounted": 34623486,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14784118784,
+        "barch_input_peak_bytes": 12158,
+        "barch_output_peak_bytes": 17414,
+        "barch_output_bytes": 0,
+        "rss_high_water": 41500672
+      },
+      "commands": {
+        "mset": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 3251200,
+          "heap_peak_bytes": 12288,
+          "scratch_written_bytes": 0
+        },
+        "mget": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 10856324,
+          "heap_peak_bytes": 49240,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 128,
+      "value_bytes": 128
+    },
+    {
+      "case": "batch",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 3776.2,
+      "median_us": 255.5,
+      "p99_us": 378.9,
+      "before": {
+        "used_memory": 41887005,
+        "used_memory_peak": 41898395,
+        "used_memory_dataset": 17088,
+        "maxmemory_used": 16673,
+        "used_memory_rss": 39665664,
+        "used_memory_malloc": 35603712,
+        "used_memory_malloc_uncounted": 34611171,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14786842624,
+        "barch_input_peak_bytes": 10676,
+        "barch_output_peak_bytes": 16645,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39665664
+      },
+      "after": {
+        "used_memory": 41904763,
+        "used_memory_peak": 41918501,
+        "used_memory_dataset": 17088,
+        "maxmemory_used": 16673,
+        "used_memory_rss": 41459712,
+        "used_memory_malloc": 35628960,
+        "used_memory_malloc_uncounted": 34618661,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14794612736,
+        "barch_input_peak_bytes": 10676,
+        "barch_output_peak_bytes": 16645,
+        "barch_output_bytes": 0,
+        "rss_high_water": 41459712
+      },
+      "commands": {
+        "mset": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 793600,
+          "heap_peak_bytes": 3072,
+          "scratch_written_bytes": 0
+        },
+        "mget": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2710030,
+          "heap_peak_bytes": 34548,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 512
+    },
+    {
+      "case": "enumeration",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 443.0,
+      "median_us": 2228.5,
+      "p99_us": 2903.5,
+      "before": {
+        "used_memory": 41835999,
+        "used_memory_peak": 41847094,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39743488,
+        "used_memory_malloc": 35566112,
+        "used_memory_malloc_uncounted": 34624577,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14808989696,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3041,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39743488
+      },
+      "after": {
+        "used_memory": 41836067,
+        "used_memory_peak": 41849499,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 40607744,
+        "used_memory_malloc": 35590192,
+        "used_memory_malloc_uncounted": 34648589,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14841688064,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3041,
+        "barch_output_bytes": 0,
+        "rss_high_water": 40607744
+      },
+      "commands": {
+        "keys": {
+          "calls": 200,
+          "usec": 311721.995,
+          "avg_usec": 1558.61,
+          "heap_allocated_bytes": 365600,
+          "heap_peak_bytes": 496,
+          "scratch_written_bytes": 0
+        },
+        "scan": {
+          "calls": 600,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2758400,
+          "heap_peak_bytes": 4678,
+          "scratch_written_bytes": 0
+        },
+        "range": {
+          "calls": 200,
+          "usec": 11030.437,
+          "avg_usec": 55.1522,
+          "heap_allocated_bytes": 5882200,
+          "heap_peak_bytes": 12896,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "collections",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 1640.6,
+      "median_us": 562.6,
+      "p99_us": 941.0,
+      "before": {
+        "used_memory": 9999178,
+        "used_memory_peak": 10013338,
+        "used_memory_dataset": 9712,
+        "maxmemory_used": 26,
+        "used_memory_rss": 38940672,
+        "used_memory_malloc": 35152224,
+        "used_memory_malloc_uncounted": 34590230,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14827438080,
+        "barch_input_peak_bytes": 4825,
+        "barch_output_peak_bytes": 4805,
+        "barch_output_bytes": 0,
+        "rss_high_water": 38940672
+      },
+      "after": {
+        "used_memory": 10001650,
+        "used_memory_peak": 10015810,
+        "used_memory_dataset": 9712,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39751680,
+        "used_memory_malloc": 35165520,
+        "used_memory_malloc_uncounted": 34601054,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14835507200,
+        "barch_input_peak_bytes": 4825,
+        "barch_output_peak_bytes": 4805,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39751680
+      },
+      "commands": {
+        "rpush": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 163304,
+          "heap_peak_bytes": 868,
+          "scratch_written_bytes": 0
+        },
+        "lpop": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 304204,
+          "heap_peak_bytes": 3072,
+          "scratch_written_bytes": 0
+        },
+        "lrange": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2574432,
+          "heap_peak_bytes": 8400,
+          "scratch_written_bytes": 0
+        },
+        "hscan": {
+          "calls": 400,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 5779600,
+          "heap_peak_bytes": 7954,
+          "scratch_written_bytes": 0
+        },
+        "hmget": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2774400,
+          "heap_peak_bytes": 7936,
+          "scratch_written_bytes": 0
+        },
+        "hgetall": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 5716800,
+          "heap_peak_bytes": 14160,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "sorted",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 746.4,
+      "median_us": 1375.4,
+      "p99_us": 1875.3,
+      "before": {
+        "used_memory": 13162816,
+        "used_memory_peak": 13235238,
+        "used_memory_dataset": 6848,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39133184,
+        "used_memory_malloc": 35172384,
+        "used_memory_malloc_uncounted": 34592480,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14840315904,
+        "barch_input_peak_bytes": 718,
+        "barch_output_peak_bytes": 3035,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39133184
+      },
+      "after": {
+        "used_memory": 13165147,
+        "used_memory_peak": 13237631,
+        "used_memory_dataset": 6848,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39632896,
+        "used_memory_malloc": 35186448,
+        "used_memory_malloc_uncounted": 34604213,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14857809920,
+        "barch_input_peak_bytes": 718,
+        "barch_output_peak_bytes": 3035,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39632896
+      },
+      "commands": {
+        "zrange": {
+          "calls": 800,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 10592000,
+          "heap_peak_bytes": 9424,
+          "scratch_written_bytes": 0
+        },
+        "zdiff": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2340800,
+          "heap_peak_bytes": 4800,
+          "scratch_written_bytes": 0
+        },
+        "zdiffstore": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 9043200,
+          "heap_peak_bytes": 37776,
+          "scratch_written_bytes": 0
+        },
+        "zinterstore": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 9544000,
+          "heap_peak_bytes": 39312,
+          "scratch_written_bytes": 0
+        },
+        "zscan": {
+          "calls": 800,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 7703000,
+          "heap_peak_bytes": 4979,
+          "scratch_written_bytes": 0
+        },
+        "zunionstore": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 15679200,
+          "heap_peak_bytes": 72432,
+          "scratch_written_bytes": 0
+        },
+        "zinter": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 2340800,
+          "heap_peak_bytes": 4800,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32
+    },
+    {
+      "case": "index",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 8675.9,
+      "median_us": 108.0,
+      "p99_us": 190.7,
+      "before": {
+        "used_memory": 93034367,
+        "used_memory_peak": 93048708,
+        "used_memory_dataset": 7476,
+        "maxmemory_used": 26,
+        "used_memory_rss": 41328640,
+        "used_memory_malloc": 36601616,
+        "used_memory_malloc_uncounted": 34793361,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14863491072,
+        "barch_input_peak_bytes": 4975,
+        "barch_output_peak_bytes": 3050,
+        "barch_output_bytes": 0,
+        "rss_high_water": 41328640
+      },
+      "after": {
+        "used_memory": 93034444,
+        "used_memory_peak": 93051131,
+        "used_memory_dataset": 7476,
+        "maxmemory_used": 26,
+        "used_memory_rss": 42160128,
+        "used_memory_malloc": 36604400,
+        "used_memory_malloc_uncounted": 34796068,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14865313792,
+        "barch_input_peak_bytes": 4975,
+        "barch_output_peak_bytes": 3050,
+        "barch_output_bytes": 0,
+        "rss_high_water": 42160128
+      },
+      "commands": {
+        "index": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 6569400,
+          "heap_peak_bytes": 16687,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "graph",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 745.5,
+      "median_us": 1297.3,
+      "p99_us": 2187.4,
+      "before": {
+        "used_memory": 57676788,
+        "used_memory_peak": 60896325,
+        "used_memory_dataset": 19330,
+        "maxmemory_used": 32944,
+        "used_memory_rss": 39575552,
+        "used_memory_malloc": 35664912,
+        "used_memory_malloc_uncounted": 34611228,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14871126016,
+        "barch_input_peak_bytes": 181,
+        "barch_output_peak_bytes": 3059,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39575552
+      },
+      "after": {
+        "used_memory": 57676874,
+        "used_memory_peak": 60898568,
+        "used_memory_dataset": 19330,
+        "maxmemory_used": 328414,
+        "used_memory_rss": 40484864,
+        "used_memory_malloc": 35677840,
+        "used_memory_malloc_uncounted": 34624070,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14891524096,
+        "barch_input_peak_bytes": 181,
+        "barch_output_peak_bytes": 3059,
+        "barch_output_bytes": 0,
+        "rss_high_water": 40484864
+      },
+      "commands": {
+        "graph": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 261680750,
+          "heap_peak_bytes": 75966,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "transaction",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 6771.7,
+      "median_us": 136.1,
+      "p99_us": 259.1,
+      "before": {
+        "used_memory": 43445561,
+        "used_memory_peak": 43446265,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39030784,
+        "used_memory_malloc": 35644720,
+        "used_memory_malloc_uncounted": 34666487,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14893862912,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39030784
+      },
+      "after": {
+        "used_memory": 43445630,
+        "used_memory_peak": 43448603,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39964672,
+        "used_memory_malloc": 35644784,
+        "used_memory_malloc_uncounted": 34666482,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14896726016,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39964672
+      },
+      "commands": {
+        "set": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 44800,
+          "heap_peak_bytes": 192,
+          "scratch_written_bytes": 0
+        },
+        "get": {
+          "calls": 400,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 19200,
+          "heap_peak_bytes": 96,
+          "scratch_written_bytes": 0
+        },
+        "multi": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        },
+        "exec": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 150400,
+          "heap_peak_bytes": 432,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "luau",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 24787.0,
+      "median_us": 38.1,
+      "p99_us": 64.2,
+      "before": {
+        "used_memory": 5832251,
+        "used_memory_peak": 6772274,
+        "used_memory_dataset": 44,
+        "maxmemory_used": 587450,
+        "used_memory_rss": 41213952,
+        "used_memory_malloc": 35719904,
+        "used_memory_malloc_uncounted": 34606245,
+        "used_memory_luau": 587424,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14895595520,
+        "barch_input_peak_bytes": 164,
+        "barch_output_peak_bytes": 3023,
+        "barch_output_bytes": 0,
+        "rss_high_water": 41213952
+      },
+      "after": {
+        "used_memory": 5848661,
+        "used_memory_peak": 6772274,
+        "used_memory_dataset": 44,
+        "maxmemory_used": 603810,
+        "used_memory_rss": 42061824,
+        "used_memory_malloc": 35736336,
+        "used_memory_malloc_uncounted": 34606267,
+        "used_memory_luau": 603784,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14897168384,
+        "barch_input_peak_bytes": 164,
+        "barch_output_peak_bytes": 3023,
+        "barch_output_bytes": 0,
+        "rss_high_water": 42065920
+      },
+      "commands": {
+        "callf": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 22760,
+          "heap_peak_bytes": 16392,
+          "scratch_written_bytes": 0
+        }
+      },
+      "value_bytes": 128
+    },
+    {
+      "case": "http",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 8092.5,
+      "median_us": 117.9,
+      "p99_us": 201.3,
+      "before": {
+        "used_memory": 13272040,
+        "used_memory_peak": 13275013,
+        "used_memory_dataset": 546,
+        "maxmemory_used": 4846658,
+        "used_memory_rss": 47824896,
+        "used_memory_malloc": 40190832,
+        "used_memory_malloc_uncounted": 34783112,
+        "used_memory_luau": 4846632,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14901841920,
+        "barch_input_peak_bytes": 249,
+        "barch_output_peak_bytes": 3031,
+        "barch_output_bytes": 0,
+        "rss_high_water": 47824896
+      },
+      "after": {
+        "used_memory": 13225287,
+        "used_memory_peak": 13291943,
+        "used_memory_dataset": 546,
+        "maxmemory_used": 4797578,
+        "used_memory_rss": 47886336,
+        "used_memory_malloc": 40149472,
+        "used_memory_malloc_uncounted": 34788505,
+        "used_memory_luau": 4797552,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14902628352,
+        "barch_input_peak_bytes": 249,
+        "barch_output_peak_bytes": 3031,
+        "barch_output_bytes": 0,
+        "rss_high_water": 47886336
+      },
+      "commands": {},
+      "value_bytes": 128
+    },
+    {
+      "case": "websocket",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 16605.8,
+      "median_us": 55.4,
+      "p99_us": 95.8,
+      "before": {
+        "used_memory": 13842340,
+        "used_memory_peak": 13875250,
+        "used_memory_dataset": 546,
+        "maxmemory_used": 5401362,
+        "used_memory_rss": 48107520,
+        "used_memory_malloc": 40770912,
+        "used_memory_malloc_uncounted": 34792892,
+        "used_memory_luau": 5401336,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14909444096,
+        "barch_input_peak_bytes": 249,
+        "barch_output_peak_bytes": 3031,
+        "barch_output_bytes": 0,
+        "rss_high_water": 48107520
+      },
+      "after": {
+        "used_memory": 13861027,
+        "used_memory_peak": 13875250,
+        "used_memory_dataset": 546,
+        "maxmemory_used": 5417722,
+        "used_memory_rss": 48144384,
+        "used_memory_malloc": 40790512,
+        "used_memory_malloc_uncounted": 34793805,
+        "used_memory_luau": 5417696,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14910492672,
+        "barch_input_peak_bytes": 249,
+        "barch_output_peak_bytes": 3031,
+        "barch_output_bytes": 0,
+        "rss_high_water": 48144384
+      },
+      "commands": {},
+      "value_bytes": 128
+    },
+    {
+      "case": "queue",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 1883.0,
+      "median_us": 528.5,
+      "p99_us": 674.1,
+      "before": {
+        "used_memory": 9041367,
+        "used_memory_peak": 9645257,
+        "used_memory_dataset": 404,
+        "maxmemory_used": 587450,
+        "used_memory_rss": 42053632,
+        "used_memory_malloc": 35805456,
+        "used_memory_malloc_uncounted": 34628409,
+        "used_memory_luau": 587424,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14909997056,
+        "barch_input_peak_bytes": 187,
+        "barch_output_peak_bytes": 3027,
+        "barch_output_bytes": 0,
+        "rss_high_water": 42053632
+      },
+      "after": {
+        "used_memory": 8999286,
+        "used_memory_peak": 9651730,
+        "used_memory_dataset": 405,
+        "maxmemory_used": 542466,
+        "used_memory_rss": 43008000,
+        "used_memory_malloc": 35782560,
+        "used_memory_malloc_uncounted": 34647594,
+        "used_memory_luau": 542440,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14917246976,
+        "barch_input_peak_bytes": 187,
+        "barch_output_peak_bytes": 3027,
+        "barch_output_bytes": 0,
+        "rss_high_water": 43008000
+      },
+      "commands": {
+        "get": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        },
+        "queue": {
+          "calls": 400,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 209682200,
+          "heap_peak_bytes": 603944,
+          "scratch_written_bytes": 0
+        }
+      },
+      "value_bytes": 128
+    },
+    {
+      "case": "resp2",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 5000.8,
+      "median_us": 187.3,
+      "p99_us": 308.0,
+      "before": {
+        "used_memory": 41829178,
+        "used_memory_peak": 41834199,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39059456,
+        "used_memory_malloc": 35521488,
+        "used_memory_malloc_uncounted": 34586774,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14918852608,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4352,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39059456
+      },
+      "after": {
+        "used_memory": 41829178,
+        "used_memory_peak": 41834199,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39895040,
+        "used_memory_malloc": 35521488,
+        "used_memory_malloc_uncounted": 34586774,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14921797632,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4352,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39895040
+      },
+      "commands": {
+        "get": {
+          "calls": 6400,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "resp3",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 5017.6,
+      "median_us": 194.3,
+      "p99_us": 286.9,
+      "before": {
+        "used_memory": 41830064,
+        "used_memory_peak": 41835085,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39383040,
+        "used_memory_malloc": 35524848,
+        "used_memory_malloc_uncounted": 34589248,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14924259328,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4352,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39383040
+      },
+      "after": {
+        "used_memory": 41830064,
+        "used_memory_peak": 41835085,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 40218624,
+        "used_memory_malloc": 35524848,
+        "used_memory_malloc_uncounted": 34589248,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14928998400,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 4352,
+        "barch_output_bytes": 0,
+        "rss_high_water": 40218624
+      },
+      "commands": {
+        "get": {
+          "calls": 6400,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    },
+    {
+      "case": "mixed",
+      "clients": 4,
+      "operations": 800,
+      "ops_per_s": 17550.5,
+      "median_us": 197.1,
+      "p99_us": 594.0,
+      "before": {
+        "used_memory": 41850601,
+        "used_memory_peak": 41851001,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 39456768,
+        "used_memory_malloc": 35667456,
+        "used_memory_malloc_uncounted": 34711319,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14930968576,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 39456768
+      },
+      "after": {
+        "used_memory": 41853507,
+        "used_memory_peak": 41853907,
+        "used_memory_dataset": 4544,
+        "maxmemory_used": 26,
+        "used_memory_rss": 42745856,
+        "used_memory_malloc": 35670528,
+        "used_memory_malloc_uncounted": 34711485,
+        "used_memory_luau": 0,
+        "used_memory_wasm": 0,
+        "barch_cgroup_current_bytes": 14934843392,
+        "barch_input_peak_bytes": 4815,
+        "barch_output_peak_bytes": 3042,
+        "barch_output_bytes": 0,
+        "rss_high_water": 42745856
+      },
+      "commands": {
+        "set": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        },
+        "get": {
+          "calls": 600,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 0,
+          "heap_peak_bytes": 0,
+          "scratch_written_bytes": 0
+        }
+      },
+      "entries": 32,
+      "value_bytes": 128
+    }
+  ],
+  "server": {
+    "barch_version": "0.5.8",
+    "barch_git_sha1": "af04d7a905994af51ef12474dfb9d1465203bf64",
+    "barch_build_type": "Release",
+    "gcc_version": "12.2.0",
+    "multiplexing_api": "epoll+io_uring",
+    "mem_allocator": "barch-vmm",
+    "maxmemory": 0,
+    "maxmemory_policy": "noeviction",
+    "workers": 8,
+    "shards": 17,
+    "compression": "none"
+  }
+}

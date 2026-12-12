@@ -1,0 +1,71 @@
+{
+  "binary_sha256": "9f14ad9660261a6583daf3fe6eb0eed7a4c4f25b74c8d0a892d5b8062929d98b",
+  "platform": "Linux-7.1.5-76070105-generic-x86_64-with-glibc2.39",
+  "redis_py": "7.1.0",
+  "results": [
+    {
+      "case": "wasm",
+      "clients": 1,
+      "operations": 200,
+      "ops_per_s": 7059.7,
+      "median_us": 138.8,
+      "p99_us": 190.4,
+      "before": {
+        "used_memory": 6052019,
+        "used_memory_peak": 6772274,
+        "used_memory_dataset": 144,
+        "maxmemory_used": 818794,
+        "used_memory_rss": 546553856,
+        "used_memory_malloc": 0,
+        "used_memory_malloc_uncounted": -1333427,
+        "used_memory_luau": 554704,
+        "used_memory_wasm": 264064,
+        "barch_cgroup_current_bytes": 4961001472,
+        "barch_input_peak_bytes": 164,
+        "barch_output_peak_bytes": 3024,
+        "barch_output_bytes": 0,
+        "rss_high_water": 546750464
+      },
+      "after": {
+        "used_memory": 6052076,
+        "used_memory_peak": 6772274,
+        "used_memory_dataset": 144,
+        "maxmemory_used": 818794,
+        "used_memory_rss": 554221568,
+        "used_memory_malloc": 0,
+        "used_memory_malloc_uncounted": -1333484,
+        "used_memory_luau": 554704,
+        "used_memory_wasm": 264064,
+        "barch_cgroup_current_bytes": 4970962944,
+        "barch_input_peak_bytes": 164,
+        "barch_output_peak_bytes": 3024,
+        "barch_output_bytes": 0,
+        "rss_high_water": 554287104
+      },
+      "commands": {
+        "callf": {
+          "calls": 200,
+          "usec": 0.0,
+          "avg_usec": 0.0,
+          "heap_allocated_bytes": 12800,
+          "heap_peak_bytes": 64,
+          "scratch_written_bytes": 0
+        }
+      },
+      "value_bytes": 128
+    }
+  ],
+  "server": {
+    "barch_version": "0.5.8",
+    "barch_git_sha1": "af04d7a905994af51ef12474dfb9d1465203bf64",
+    "barch_build_type": "RelWithDebInfo",
+    "gcc_version": "12.2.0",
+    "multiplexing_api": "epoll+io_uring",
+    "mem_allocator": "barch-vmm",
+    "maxmemory": 0,
+    "maxmemory_policy": "noeviction",
+    "workers": 8,
+    "shards": 17,
+    "compression": "none"
+  }
+}

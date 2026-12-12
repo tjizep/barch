@@ -45,6 +45,9 @@ namespace heap {
     double get_physical_memory_ratio();
 
     extern std::atomic<uint64_t> allocated;
+    uint64_t peak_bytes() noexcept;
+    void resize_accounting(uint64_t before, uint64_t after) noexcept;
+    uint64_t cgroup_current_bytes();
     extern std::atomic<uint64_t> vmm_allocated;
     /**
      * The part of vmm_allocated that is mapped from a named file rather than from

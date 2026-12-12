@@ -64,8 +64,7 @@ void dictionary_compressor::count_dicts() {
     const size_t now = (cdict ? ZSTD_sizeof_CDict(cdict) : 0) + (ddict ? ZSTD_sizeof_DDict(ddict) : 0);
     statistics::zstd_bytes += now;
     statistics::zstd_bytes -= dict_bytes;
-    heap::allocated += now;
-    heap::allocated -= dict_bytes;
+    heap::resize_accounting(dict_bytes, now);
     dict_bytes = now;
 }
 const dictionary_compressor::buffer_type& dictionary_compressor::compress(const buffer_type& data) {

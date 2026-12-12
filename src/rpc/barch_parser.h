@@ -130,6 +130,7 @@ namespace barch {
                             } else {
                                 auto f = ic->second.call;
                                 note_command_call(ic->second);
+                                barch::measurement::scope memory(ic->second.memory);
                                 ++statistics::repl::barch_requests;
                                 r = caller.call(params,f);
                                 replies.clear();

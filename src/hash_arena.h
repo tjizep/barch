@@ -244,13 +244,13 @@ namespace arena {
         void update_usage_stats(int64_t delta, bool named) {
             if (delta >= 0) {
                 const auto d = (uint64_t) delta;
-                heap::allocated += d;
+                heap::resize_accounting(0, d);
                 heap::vmm_allocated += d;
                 if (named)
                     heap::named_vmm_allocated += d;
             } else {
                 const auto d = (uint64_t) -delta;
-                heap::allocated -= d;
+                heap::resize_accounting(d, 0);
                 heap::vmm_allocated -= d;
                 if (named)
                     heap::named_vmm_allocated -= d;

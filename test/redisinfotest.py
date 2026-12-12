@@ -39,6 +39,8 @@ REDIS_FIELDS = [
 
 # the numbers redis has no equivalent for
 BARCH_FIELDS = [
+    "barch_input_bytes", "barch_input_peak_bytes", "barch_output_bytes",
+    "barch_output_peak_bytes", "barch_cgroup_current_bytes",
     "barch_keys", "barch_shards", "barch_pages", "barch_vmm_bytes_allocated",
     "barch_leaf_bytes_logical", "barch_leaf_bytes_physical",
     "barch_interior_bytes_logical", "barch_interior_bytes_physical",
@@ -197,6 +199,8 @@ assert int(after["used_memory_dataset"]) > before_dataset, "dataset did not grow
 assert int(after["barch_keys"]) >= before_keys + written
 assert int(after["barch_keys"]) >= r.dbsize()
 assert int(after["used_memory_peak"]) >= int(after["used_memory"])
+assert int(after["barch_input_peak_bytes"]) > 0
+assert int(after["barch_output_peak_bytes"]) > 0
 
 # the limit and the policy are read straight off the live configuration
 r.execute_command("CONFIG SET max_memory_bytes 1073741824")
@@ -253,6 +257,26 @@ for i in range(8000):
     r.execute_command("SET", "again:%06d" % i, VALUE)
 grown = arena(info_memory(r)) - before
 assert grown <= 0, "the arena grew by %d bytes instead of reusing" % grown
+
+# A small union uses heap storage. A larger one also writes to scratch.
+def union_stats():
+    raw = r.execute_command("INFO COMMANDSTATS ZUNION").decode()
+    return dict(pair.split("=") for pair in raw.strip().split(":", 1)[1].split(","))
+
+
+r.zadd("measure:z", {"member": 1})
+assert r.execute_command("ZUNION", 1, "measure:z") == [b"member"]
+small = union_stats()
+assert int(small["heap_allocated_bytes"]) >= int(small["heap_peak_bytes"]) > 0
+assert int(small["scratch_written_bytes"]) == 0
+r.zadd("measure:z", {f"m{i}": i for i in range(4100)})
+assert len(r.execute_command("ZUNION", 1, "measure:z")) == 4101
+large = union_stats()
+assert int(large["heap_allocated_bytes"]) > int(small["heap_allocated_bytes"])
+assert int(large["scratch_written_bytes"]) > 0
+r.execute_command("CONFIG RESETSTAT")
+r.execute_command("ZUNION", 1, "measure:empty")
+assert int(union_stats()["scratch_written_bytes"]) == 0
 
 r.close()
 barch.stop()

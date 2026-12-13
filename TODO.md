@@ -4407,3 +4407,5 @@
 1095. [Done] HSCAN, ZSCAN and SCAN inside MULTI split in the EXEC reply [13-12-2026] Nr 1041 b39b389
 
 1096. [Done] Soak reads driver failed on TRYAGAIN [13-12-2026] Nr 1042 b39b389
+
+1097. [Done] Cheaper working-memory accounting on the hot path [13-12-2026] Nr 1043 279f148

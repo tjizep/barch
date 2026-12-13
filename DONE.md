@@ -51032,3 +51032,57 @@ replayed the same four faults. Its reads drivers answered 296 of 300
 reads and none failed the check. The log does not say whether any of the
 other 4 met TRYAGAIN. The first attempt failed before round 1: the image
 build could not resolve raw.githubusercontent.com. The retry built fine.
+
+## 1043. Working-memory accounting made cheaper on the hot path [13-12-2026]
+
+TODO 1097. The memtier drop from about 8.5M to 7M ops/s was mostly the
+machine. An A/B run on the same machine, in rotating order over 3 rounds,
+put the code cost at about 4% on fill and 1.5% on mixed. b39b389 did 4.80M
+fill and 6.45M mixed. The tree before this fix did 4.57M and 6.36M.
+
+User-space instructions per SET during fill (perf stat) settled it without
+noise: b39b389 5858, before the fix 6141 (+283). The profile diff put the
+extra cost in three places:
+
+- shared_ptr copies of the request account. Each command scope copied the
+  thread_local handle. That meant a __tls_init call and two atomic refcount
+  changes per command.
+- The global atomics live, peak, request_peak and the over counters sat on
+  one cache line. Six io threads wrote them all the time.
+- vector_stream::grow took the charge path on every resize after a clear.
+
+Changes:
+
+- src/work_memory.h: the current account is a raw pointer plus a pointer to
+  the handle that owns it. binding can borrow a handle the caller keeps
+  alive, or inherit the current account. shared_current() gives a handle
+  when one must outlive the scope. Each global counter has its own cache
+  line (line_counter).
+- src/memory_measurement.h: scope(command&) inherits the current account.
+  A borrow constructor was added.
+- src/rpc/asio_resp_session.h: run_params and run_get_batch borrow the
+  session budget. MULTI still owns a copy, because EXEC resets
+  multi_budget inside the scope.
+- src/vector_stream.h: grow() resizes inline when the stream is local or
+  the capacity is already charged. Otherwise it calls charge_and_grow().
+- Callers that keep the account past the scope now call shared_current():
+  rpc_caller.h, ordered_api.cpp, logical_allocator.h, foreign/pool.cpp,
+  foreign/luau_scheduler.cpp.
+- test/memorypeaktest.cpp: checks that a borrow adds no reference, that
+  shared_current() returns the same account, that a command scope keeps
+  the current account, and that a command with no request gets its own
+  account that ends with it.
+
+Result: 6015 instructions per SET, so 126 of the 283 added are gone (45%).
+Throughput: 4.61M fill and 6.41M mixed. The mixed gap is about halved;
+fill moved little. Cycles per op are too noisy to say more.
+
+The other 157 instructions are the per-request scope itself, about 30
+straight-line instructions per command plus the charges. Cutting them
+would change which request is charged for which allocation. One scope per
+batch was rejected because it would inflate request_peak.
+
+Tests: 81 of 81 passed with BARCH_TEST_ROOT on a fresh dir. That covers
+TestMemoryPeak, TestWorkingSet, TestMemClients, TestRespInfoMemory,
+TestConfig and the Tx, Block, Multi, Luau, Pool, Exec, Park, Zop, Zunion
+and Ordered tests. Elle, Soak and Fuzz did not run.

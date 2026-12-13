@@ -514,7 +514,10 @@ namespace barch {
 
         template<typename Stream>
         void run_params(Stream& ostream, const std::vector<redis::string_param_t>& params,heap::vector<asynch_call_context_ptr> &asynch_calls) {
-            measurement::scope request(caller.multi_budget ? caller.multi_budget : next_budget());
+            // EXEC resets multi_budget inside this scope, so that case owns a copy.
+            measurement::scope request = caller.multi_budget
+                ? measurement::scope(caller.multi_budget)
+                : measurement::scope(next_budget(), work::borrow);
 
             barch::test::jitter("command"); // TODO 805
             std::string_view raw = params[0];
@@ -724,7 +727,7 @@ namespace barch {
             }
             if (should_reset_space)
                 caller.set_kspace(old_spc); // return to old value
-            if (caller.has_blocks()) parked_budget = work::current;
+            if (caller.has_blocks()) parked_budget = work::shared_current();
             ostream.capacity.to_socket();
 
         }
@@ -1114,7 +1117,7 @@ namespace barch {
             if (get_cmd->is_asynch
                 || !is_authorized(get_cmd->cats_for(std::string_view()), caller.get_space_acl()))
                 return 0;
-            measurement::scope batch_budget(next_budget());
+            measurement::scope batch_budget(next_budget(), work::borrow);
             barch::measurement::scope memory(get_cmd->memory);
             barch::sharded_store store(ks, barch::sharded_store::borrow);
             conversion::comparable_key converted[most];
@@ -1886,9 +1889,11 @@ namespace barch {
         redis::redis_parser parser{};
         rpc_caller caller{};
         // Only the socket thread chooses the next account. Reuse it if no
-        // outstanding job, blocked call or transaction holds a handle.
+        // outstanding job, blocked call or transaction holds a handle. A scope
+        // may borrow the result: a nested call either reuses the same account
+        // or replaces it while another holder keeps the old one alive.
         work::handle idle_budget;
-        work::handle next_budget() {
+        const work::handle& next_budget() {
             if (idle_budget.use_count() != 1)
                 idle_budget = std::make_shared<work::account>();
             return idle_budget;

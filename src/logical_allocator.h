@@ -1159,7 +1159,7 @@ public:
             std::shared_lock guard(latch);
             arena = main.get_arena(); // the arena is a relatively small object which does not take long to copy
         }
-        auto work =[this,&arena,&latch,held,workers_n,&found_page,&stop,budget=barch::work::current](unsigned iwork) {
+        auto work =[this,&arena,&latch,held,workers_n,&found_page,&stop,budget=barch::work::shared_current()](unsigned iwork) {
             barch::measurement::scope worker_budget(budget);
             // safely iterate over arena
             iterate_arena(arena, [&]( size_t page, size_t) -> void {

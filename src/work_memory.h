@@ -9,33 +9,82 @@
 
 namespace barch::work {
 
+// One counter per cache line. Every io thread adds to `live` on each reply
+// batch. The limits and peaks are read just as often but rarely change, so
+// they must not share a line with it - TODO 1097.
+struct alignas(64) line_counter : std::atomic<uint64_t> {
+    using std::atomic<uint64_t>::atomic;
+    using std::atomic<uint64_t>::operator=;
+};
+
 // These are reporting thresholds. A zero threshold disables that comparison.
-inline std::atomic<uint64_t> request_limit{4u << 20}, shared_limit{32u << 20};
-inline std::atomic<uint64_t> live{0}, peak{0}, request_peak{0};
-inline std::atomic<uint64_t> request_over{0}, shared_over{0};
+inline line_counter request_limit{4u << 20}, shared_limit{32u << 20};
+inline line_counter live{0}, peak{0}, request_peak{0};
+inline line_counter request_over{0}, shared_over{0};
 
 inline void high_water(std::atomic<uint64_t>& counter, uint64_t value) noexcept {
     auto old = counter.load(std::memory_order_relaxed);
     while (old < value && !counter.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
 }
 
-struct account {
+struct account : std::enable_shared_from_this<account> {
     std::atomic<uint64_t> bytes{0};
 };
 using handle = std::shared_ptr<account>;
-inline thread_local handle current;
 
-// Copy the handle into a job. Bind it only while that job runs on this thread.
-struct binding {
-    handle previous;
-    explicit binding(handle owner) noexcept : previous(std::exchange(current, std::move(owner))) {}
-    binding(const binding&) = delete;
-    ~binding() { current = std::move(previous); }
-};
+// The account this thread charges, and the handle that keeps it alive. Both
+// are plain pointers. A thread_local shared_ptr costs a TLS init call on each
+// access and a refcount change on each bind - TODO 1097.
+inline thread_local account* current = nullptr;
+inline thread_local const handle* current_owner = nullptr;
+
+// A handle to the current account, for storage or a job that outlives the bind.
+inline handle shared_current() {
+    if (!current) return {};
+    if (current_owner && current_owner->get() == current) return *current_owner;
+    return current->shared_from_this();
+}
 
 inline handle inherit() {
-    return current ? current : std::make_shared<account>();
+    auto h = shared_current();
+    return h ? h : std::make_shared<account>();
 }
+
+struct borrow_t { explicit borrow_t() = default; };
+inline constexpr borrow_t borrow{};
+struct inherit_t { explicit inherit_t() = default; };
+inline constexpr inherit_t inherit_current{};
+
+// Bind an account only while a job runs on this thread. The binding may not
+// move: current_owner points at its handle.
+struct binding {
+    account* const previous = current;
+    const handle* const previous_owner = current_owner;
+    handle owned;
+    // Own the handle for the binding's life.
+    explicit binding(handle owner) noexcept : owned(std::move(owner)) { set(&owned); }
+    // The caller keeps `owner` alive and unchanged until the binding ends.
+    binding(const handle& owner, borrow_t) noexcept { set(&owner); }
+    // Keep the current account. Make a new one only if there is none.
+    explicit binding(inherit_t) {
+        if (!current) [[unlikely]] own_new();
+    }
+    binding(const binding&) = delete;
+    binding& operator=(const binding&) = delete;
+    ~binding() {
+        current = previous;
+        current_owner = previous_owner;
+    }
+private:
+    [[gnu::noinline]] void own_new() {
+        owned = std::make_shared<account>();
+        set(&owned);
+    }
+    void set(const handle* owner) noexcept {
+        current = owner->get();
+        current_owner = owner;
+    }
+};
 
 inline void release(account* owner, uint64_t size) noexcept {
     if (!size) return;

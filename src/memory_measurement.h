@@ -49,19 +49,22 @@ struct scope {
     scope* const previous = current;
     command* result;
     work::binding budget;
-    work::account* const account = work::current.get();
+    work::account* const account = work::current;
     uint64_t reserved = 0;
     static constexpr uint64_t explicit_bit = uint64_t{1} << 63;
     uint64_t id = 0, live = 0, peak = 0, allocated = 0, scratch_written = 0;
 
-    explicit scope(command& result) : result(&result), budget(work::inherit()) { current = this; }
-    explicit scope(work::handle owner) noexcept : result(nullptr), budget(std::move(owner)) {
+    explicit scope(command& result) : result(&result), budget(work::inherit_current) { current = this; }
+    explicit scope(work::handle owner) noexcept : result(nullptr), budget(std::move(owner)) { enter(); }
+    // The caller keeps `owner` alive and unchanged until the scope ends.
+    scope(const work::handle& owner, work::borrow_t b) noexcept : result(nullptr), budget(owner, b) { enter(); }
+    scope(const scope&) = delete;
+    scope& operator=(const scope&) = delete;
+    void enter() noexcept {
         // A job may run inline. Keep the enclosing command's statistics then.
         if (!account) current = nullptr;
         else if (!previous || previous->account != account) current = this;
     }
-    scope(const scope&) = delete;
-    scope& operator=(const scope&) = delete;
     ~scope() {
         current = previous;
         work::release(account, reserved);

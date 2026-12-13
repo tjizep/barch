@@ -1829,7 +1829,7 @@ struct rpc_caller : caller {
         bool in_tx;
         std::string name;
         std::string key;        // the lock it's parked on now
-        barch::work::charge arguments{barch::work::current, barch::work::argument_bytes(args)};
+        barch::work::charge arguments{barch::work::shared_current(), barch::work::argument_bytes(args)};
     };
     void park_on_lock(const std::shared_ptr<parked_lock>& p, const barch::tx_lock_busy& busy) {
         p->key = busy.key;

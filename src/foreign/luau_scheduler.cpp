@@ -936,7 +936,7 @@ struct parked_call {
 };
 
 struct call_job {
-    barch::work::handle budget = barch::work::current;
+    barch::work::handle budget = barch::work::shared_current();
     function_states_ptr cache{};
     space_state* st{nullptr};
     /** points at this job's coroutine for as long as the call runs */

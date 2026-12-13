@@ -1407,7 +1407,7 @@ static int ZOPER(
         return out;
     };
 
-    barch::work::charge member_strings(barch::work::current, 0);
+    barch::work::charge member_strings(barch::work::shared_current(), 0);
     heap::map<std::string, acc> gathered;
     size_t gathered_bytes = 0;
     std::optional<barch::scratch::map<std::string, std::string>> spilled;
@@ -1441,7 +1441,7 @@ static int ZOPER(
         }
     };
     auto note = [&](art::value_type member, double score, size_t which) {
-        barch::work::charge temporary(barch::work::current, barch::work::string_bytes(member.size));
+        barch::work::charge temporary(barch::work::shared_current(), barch::work::string_bytes(member.size));
         std::string id(member.chars(), member.size);
         if (spilled) {
             auto cur = spilled->get(id);
@@ -1484,7 +1484,7 @@ static int ZOPER(
         // set is looked up. Looking them up from inside each_member held one set's
         // read lock while waiting for another's, and with writers queued on both
         // shards two of these in opposite orders waited on each other - TODO 468
-        barch::work::charge first_strings(barch::work::current, 0);
+        barch::work::charge first_strings(barch::work::shared_current(), 0);
         heap::std_vector<zrange_row> first;
         std::optional<barch::scratch::map<std::string, uint64_t>> snapshot;
         size_t first_bytes = 0;

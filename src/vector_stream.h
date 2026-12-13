@@ -44,21 +44,26 @@ struct vector_stream  {
         other.pos = 0;
         return *this;
     }
+    // Every reply write lands here. Only the first write after a clear, or one
+    // that outgrows the buffer, changes a charge - TODO 1097.
     void grow(size_t n) {
-        if (kind == usage::local) {
+        if (kind == usage::local || (n <= buf.capacity() && capacity.size())) [[likely]] {
             buf.resize(n);
             return;
         }
+        charge_and_grow(n);
+    }
+    [[gnu::noinline]] void charge_and_grow(size_t n) {
         // Keep the old charge until reserve has copied and released the old block.
         if (n > buf.capacity()) {
             const size_t next = std::max(n, buf.size() * 2);
-            barch::work::charge replacement(barch::work::current, next);
+            barch::work::charge replacement(barch::work::shared_current(), next);
             barch::work::explicit_buffer separate;
             buf.reserve(next);
             replacement.resize(buf.capacity());
             capacity = std::move(replacement);
         } else if (!capacity.size()) {
-            capacity = barch::work::charge(barch::work::current, buf.capacity());
+            capacity = barch::work::charge(barch::work::shared_current(), buf.capacity());
         }
         buf.resize(n);
     }

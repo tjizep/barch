@@ -52,7 +52,7 @@ static void budgets() {
     {
         scope parent(a);
         auto* p = heap::allocate(75);
-        std::thread child([owner = work::current] {
+        std::thread child([owner = work::shared_current()] {
             scope resumed(owner);
             auto* q = heap::allocate(50);
             check(owner->bytes == 125 && work::live == 125, "one allowance across workers");
@@ -79,6 +79,24 @@ static void budgets() {
     check(!a->bytes && work::live == socket.buf.capacity(), "queue owns reply after call");
     socket.clear();
     check(!work::live, "drain releases shared reservation");
+    {
+        // A borrowed bind changes no refcount. A job still gets a handle - TODO 1097.
+        check(a.use_count() == 1, "only the test holds the account");
+        scope request(a, work::borrow);
+        check(work::current == a.get() && a.use_count() == 1, "borrow keeps the count");
+        auto held = work::shared_current();
+        check(held == a && a.use_count() == 2, "a job shares the borrowed account");
+        barch::measurement::command stats;
+        scope command(stats);
+        check(work::current == a.get(), "a command scope keeps the current account");
+    }
+    check(!work::current && a.use_count() == 1, "the bind ends with the scope");
+    {
+        barch::measurement::command stats;
+        scope command(stats);
+        check(work::current && work::current != a.get(), "a command without a request gets its own account");
+    }
+    check(!work::current, "that account ends with its command");
 }
 
 int main() {

@@ -1,4 +1,5 @@
 #include "luau_internal.h"
+#include "memory_measurement.h"
 
 #ifdef BARCH_HAS_LUAU
 
@@ -935,6 +936,7 @@ struct parked_call {
 };
 
 struct call_job {
+    barch::work::handle budget = barch::work::current;
     function_states_ptr cache{};
     space_state* st{nullptr};
     /** points at this job's coroutine for as long as the call runs */
@@ -1088,6 +1090,7 @@ static void pump_slices(const std::shared_ptr<call_job>& job, int narg);
 
 /** pump_slices, with every way out finishing the job - TODO 873 */
 static void pump_call(std::shared_ptr<call_job> job, int narg) {
+    barch::measurement::scope resumed(job->budget);
     try {
         pump_slices(job, narg);
     } catch (const std::exception& e) {

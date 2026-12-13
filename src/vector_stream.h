@@ -5,6 +5,7 @@
 #ifndef VECTOR_STREAM_H
 #define VECTOR_STREAM_H
 #include "sastam.h"
+#include "work_memory.h"
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -18,28 +19,48 @@ struct vector_stream  {
     }
     size_t pos{};
     heap::std_vector<uint8_t> buf{};
+    enum class usage { local, reply };
+    usage kind = usage::local;
+    barch::work::charge capacity;
     vector_stream() = default;
+    explicit vector_stream(usage kind) : kind(kind) {}
     vector_stream(const vector_stream&) = default;
     vector_stream& operator=(const vector_stream&) = default;
     vector_stream(art::value_type vt) {
         buf.insert(buf.end(), vt.begin(), vt.end());
     }
-    vector_stream(vector_stream&& other) {
-        pos = other.pos;
-        buf = std::move(other.buf);
-        other.pos = 0;
-    }
+    vector_stream(vector_stream&& other) noexcept { *this = std::move(other); }
     vector_stream& operator=(art::value_type& other) {
         clear();
         buf.insert(buf.end(), other.begin(), other.end());
         return *this;
     }
 
-    vector_stream& operator=(vector_stream&& other) {
+    vector_stream& operator=(vector_stream&& other) noexcept {
         pos = other.pos;
         buf = std::move(other.buf);
+        kind = other.kind;
+        capacity = std::move(other.capacity);
         other.pos = 0;
         return *this;
+    }
+    void grow(size_t n) {
+        if (kind == usage::local) {
+            buf.resize(n);
+            return;
+        }
+        // Keep the old charge until reserve has copied and released the old block.
+        if (n > buf.capacity()) {
+            const size_t next = std::max(n, buf.size() * 2);
+            barch::work::charge replacement(barch::work::current, next);
+            barch::work::explicit_buffer separate;
+            buf.reserve(next);
+            replacement.resize(buf.capacity());
+            capacity = std::move(replacement);
+        } else if (!capacity.size()) {
+            capacity = barch::work::charge(barch::work::current, buf.capacity());
+        }
+        buf.resize(n);
     }
     [[nodiscard]] bool empty() const {
         return buf.empty();
@@ -51,7 +72,7 @@ struct vector_stream  {
         }
 
         if (buf.size() < pos + size)
-            buf.resize(pos + size);
+            grow(pos + size);
 
         memcpy(buf.data() + pos, data, size);
         pos += size;
@@ -61,7 +82,7 @@ struct vector_stream  {
     /** room for size more bytes at pos, which moves past them */
     char* claim(size_t size) {
         if (buf.size() < pos + size)
-            buf.resize(pos + size);
+            grow(pos + size);
         char* r = (char*) buf.data() + pos;
         pos += size;
         return r;
@@ -90,6 +111,7 @@ struct vector_stream  {
     void clear() {
         pos = 0;
         buf.clear();
+        capacity = {};
     }
 
     bool good() const {

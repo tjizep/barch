@@ -22,6 +22,65 @@ static uint64_t reported_peak(Caller& client) {
     return std::stoull(text.substr(pos + field.size()));
 }
 
+static void budgets() {
+    namespace work = barch::work;
+    using barch::measurement::scope;
+    auto a = std::make_shared<work::account>();
+    auto b = std::make_shared<work::account>();
+    work::request_limit = 100;
+    work::shared_limit = 150;
+    check(work::live == 0, "no charges before budget tests");
+    std::barrier both(2);
+    std::atomic<int> accepted{0};
+    auto contend = [&](work::handle owner) {
+        both.arrive_and_wait();
+        const bool ok = work::reserve(owner.get(), 90, false);
+        if (ok) ++accepted;
+        both.arrive_and_wait();
+        check(work::live == 90 && accepted == 1, "one request fits, two do not");
+        check(owner->bytes == (ok ? 90 : 0), "shared refusal rolls back request bytes");
+        both.arrive_and_wait();
+        if (ok) work::release(owner.get(), 90);
+    };
+    std::thread worker(contend, a);
+    contend(b);
+    worker.join();
+    check(!work::reserve(a.get(), 101, false) && !work::live && !a->bytes,
+          "local refusal leaves no charge");
+
+    work::request_over = work::shared_over = 0;
+    {
+        scope parent(a);
+        auto* p = heap::allocate(75);
+        std::thread child([owner = work::current] {
+            scope resumed(owner);
+            auto* q = heap::allocate(50);
+            check(owner->bytes == 125 && work::live == 125, "one allowance across workers");
+            heap::free(q, 50);
+        });
+        child.join();
+        check(work::request_over == 1 && !work::shared_over, "only local threshold crossed");
+        heap::free(p, 75);
+        { scope::pending cancelled(60); }
+        check(!a->bytes && !work::live, "cancel before allocation releases both charges");
+    }
+    vector_stream socket{vector_stream::usage::reply};
+    {
+        scope parent(a);
+        vector_stream reply{vector_stream::usage::reply};
+        reply.claim(80);
+        check(work::live == 80 && a->bytes == 80, "reply capacity counted once");
+        reply.claim(1);
+        check(work::shared_over == 1 && work::live == reply.buf.capacity(),
+              "old and replacement buffers overlap only during growth");
+        reply.capacity.to_socket();
+        socket = std::move(reply);
+    }
+    check(!a->bytes && work::live == socket.buf.capacity(), "queue owns reply after call");
+    socket.clear();
+    check(!work::live, "drain releases shared reservation");
+}
+
 int main() {
     using barch::measurement::scope;
     using barch::measurement::command;
@@ -81,4 +140,5 @@ int main() {
         check(parent.live == 0, "a block can outlive its scope");
     }
     check(outer.peak == 40 && inner.peak == 17, "nested calls keep separate peaks");
+    budgets();
 }

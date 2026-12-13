@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include "work_memory.h"
 
 namespace barch::measurement {
 
@@ -46,37 +47,69 @@ struct command {
 struct scope {
     static inline thread_local scope* current = nullptr;
     scope* const previous = current;
-    command& result;
+    command* result;
+    work::binding budget;
+    work::account* const account = work::current.get();
+    uint64_t reserved = 0;
+    static constexpr uint64_t explicit_bit = uint64_t{1} << 63;
     uint64_t id = 0, live = 0, peak = 0, allocated = 0, scratch_written = 0;
 
-    explicit scope(command& result) noexcept : result(result) { current = this; }
+    explicit scope(command& result) : result(&result), budget(work::inherit()) { current = this; }
+    explicit scope(work::handle owner) noexcept : result(nullptr), budget(std::move(owner)) {
+        // A job may run inline. Keep the enclosing command's statistics then.
+        if (!account) current = nullptr;
+        else if (!previous || previous->account != account) current = this;
+    }
     scope(const scope&) = delete;
     scope& operator=(const scope&) = delete;
     ~scope() {
         current = previous;
+        work::release(account, reserved);
+        if (!result) return;
         if (allocated) {
-            result.allocated.fetch_add(allocated, std::memory_order_relaxed);
-            observe(result.peak, peak);
+            result->allocated.fetch_add(allocated, std::memory_order_relaxed);
+            observe(result->peak, peak);
         }
         if (scratch_written)
-            result.scratch_written.fetch_add(scratch_written, std::memory_order_relaxed);
+            result->scratch_written.fetch_add(scratch_written, std::memory_order_relaxed);
     }
 
-    static uint64_t acquire(uint64_t bytes) noexcept {
-        if (!current) return 0;
+    // A failed malloc or realloc gives back the reservation. On success the
+    // block's existing owner tag identifies the scope that will release it.
+    struct pending {
+        scope* const target = current;
+        uint64_t bytes;
+        explicit pending(uint64_t size) noexcept : bytes(target && !work::explicit_storage ? size : 0) {
+            if (bytes) work::reserve(target->account, bytes);
+        }
+        pending(const pending&) = delete;
+        ~pending() { if (bytes) work::release(target->account, bytes); }
+        uint64_t commit(uint64_t size) noexcept {
+            if (!target) return 0;
+            target->reserved += bytes;
+            bytes = 0;
+            return target->acquire(size);
+        }
+    };
+
+    uint64_t acquire(uint64_t bytes) noexcept {
         static std::atomic<uint64_t> next{1};
-        if (!current->id) current->id = next.fetch_add(1, std::memory_order_relaxed);
-        current->live += bytes;
-        current->allocated += bytes;
-        current->peak = std::max(current->peak, current->live);
-        return current->id;
+        if (!id) id = next.fetch_add(1, std::memory_order_relaxed);
+        live += bytes;
+        allocated += bytes;
+        peak = std::max(peak, live);
+        return id | (work::explicit_storage ? explicit_bit : 0);
     }
 
     static void release(uint64_t owner, uint64_t bytes) noexcept {
         if (!owner) return;
         for (auto* s = current; s; s = s->previous) {
-            if (s->id == owner) {
+            if (s->id == (owner & ~explicit_bit)) {
                 s->live -= bytes;
+                if (!(owner & explicit_bit)) {
+                    s->reserved -= bytes;
+                    work::release(s->account, bytes);
+                }
                 break;
             }
         }

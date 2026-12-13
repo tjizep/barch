@@ -3,6 +3,7 @@
 //
 
 #include "ordered_api.h"
+#include <bit>
 #include <cstdlib>
 #include <cctype>
 #include <optional>
@@ -187,19 +188,20 @@ using zrange_row = std::pair<std::string, double>;
  * log can't refuse these writes partway - TODO 471. Something else still can
  * (memory, say), and then the destination is cleared out of the same held room.
  */
-static void store_ordered(const barch::shard_ptr& t, art::value_type dest,
-                          const heap::std_vector<zrange_row>& rows) {
+template<class Rows>
+static void store_ordered(const barch::shard_ptr& t, art::value_type dest, const Rows& rows) {
     auto d = conversion::convert(dest);
-    // built once: they size the room, then they're written
-    struct member_keys { composite score_key, member_key; };
-    heap::std_vector<member_keys> keys(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) {
-        art::value_type member{rows[i].first};
-        conversion::comparable_key sc(rows[i].second);
-        conversion::comparable_key mk(member);
-        keys[i].score_key.create(art::ts_ordered_map, {d, sc, mk});
-        keys[i].member_key.create(art::ts_ordered_map, {IX_MEMBER, d, mk});
-    }
+    // The snapshot is independent of dest, even for a store into its own input.
+    // Replay it for log sizing only when needed. Keep just one pair of keys.
+    composite score_key, member_key;
+    auto each_key = [&](auto&& visit) {
+        rows([&](art::value_type member, double score) {
+            conversion::comparable_key sc(score), mk(member);
+            score_key.create(art::ts_ordered_map, {d, sc, mk});
+            member_key.create(art::ts_ordered_map, {IX_MEMBER, d, mk});
+            visit(score_key, member_key);
+        });
+    };
 
     // held until this returns, through the fallback clear as well
     std::optional<barch::aof::log::reservation> held;
@@ -209,23 +211,23 @@ static void store_ordered(const barch::shard_ptr& t, art::value_type dest,
         for (const auto& k : barch::container_keys(t, dest)) {
             bytes += barch::aof::log::record_bytes(space, k.size(), 0);
         }
-        for (auto& k : keys) {
-            const size_t sk = k.score_key.create().size;
-            const size_t mk = k.member_key.create().size;
+        each_key([&](composite& score, composite& member) {
+            const size_t sk = score.key_buffer.size();
+            const size_t mk = member.key_buffer.size();
             // the score key and the index that points at it, then erasing both
             bytes += barch::aof::log::record_bytes(space, sk, 0)
                    + barch::aof::log::record_bytes(space, mk, sk)
                    + barch::aof::log::record_bytes(space, sk, 0)
                    + barch::aof::log::record_bytes(space, mk, 0);
-        }
+        });
         held.emplace(*log, bytes);    // throws with nothing written yet
     }
 
     try {
         barch::remove_container(t, dest);
-        for (auto& k : keys) {
-            insert_ordered(t, k.score_key, k.member_key, {});
-        }
+        each_key([&](composite& score, composite& member) {
+            insert_ordered(t, score, member, {});
+        });
     } catch (...) {
         try {
             barch::remove_container(t, dest);
@@ -1185,7 +1187,9 @@ int ZRANGESTORE(caller& call, const arg_t& argv) {
     // never held together and there's no order to get wrong. Clearing and filling
     // the destination happen under one lock - TODO 463
     auto t = kstore.write_locked(dest);
-    store_ordered(t, dest, rows);
+    store_ordered(t, dest, [&](auto&& visit) {
+        for (const auto& [id, score] : rows) visit(art::value_type{id}, score);
+    });
     return call.push_ll((long long) rows.size());
 }
 int cmd_ZRANGESTORE(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -1371,9 +1375,7 @@ static int ZOPER(
 
     // member bytes to the score it has earned so far, and how many inputs it came from.
     // the encoded member is the identity here, exactly as it is in the store.
-    // Small results stay in a local std::map; large ones spill into a server-managed
-    // scratch::map so big ZUNION/ZINTER/ZDIFF calls stay under the arena/memory limits
-    // instead of growing unbounded malloc'd nodes - TODO 1087.
+    // Move large snapshots and results to managed scratch storage.
     struct acc { double score{}; size_t seen{}; };
     static constexpr size_t spill_threshold = 4096;
     static constexpr size_t spill_bytes_threshold = 1u << 20; // 1 MiB cap per active worker - TODO 1089
@@ -1405,6 +1407,7 @@ static int ZOPER(
         return out;
     };
 
+    barch::work::charge member_strings(barch::work::current, 0);
     heap::map<std::string, acc> gathered;
     size_t gathered_bytes = 0;
     std::optional<barch::scratch::map<std::string, std::string>> spilled;
@@ -1415,7 +1418,8 @@ static int ZOPER(
         for (const auto& [k, v] : gathered) {
             spilled->set(k, encode_acc(v));
         }
-        gathered.clear();
+        decltype(gathered){}.swap(gathered);
+        member_strings.resize(0);
         gathered_bytes = 0;
     };
     auto should_spill = [&](size_t next_key_bytes) -> bool {
@@ -1429,11 +1433,15 @@ static int ZOPER(
         if (spilled) {
             spilled->set(id, encode_acc(a));
         } else {
+            const auto prior = member_strings.size();
+            member_strings.resize(prior + barch::work::string_bytes(id.size()));
             auto [it, inserted] = gathered.insert_or_assign(id, a);
+            if (!inserted) member_strings.resize(prior);
             if (inserted) gathered_bytes += id.size() + sizeof(acc);
         }
     };
     auto note = [&](art::value_type member, double score, size_t which) {
+        barch::work::charge temporary(barch::work::current, barch::work::string_bytes(member.size));
         std::string id(member.chars(), member.size);
         if (spilled) {
             auto cur = spilled->get(id);
@@ -1454,6 +1462,7 @@ static int ZOPER(
                 spilled->set(id, encode_acc(acc{weighted(score, which), 1}));
             } else {
                 gathered_bytes += id.size() + sizeof(acc);
+                member_strings.resize(member_strings.size() + barch::work::string_bytes(id.size()));
                 gathered[id] = acc{weighted(score, which), 1};
             }
         } else {
@@ -1462,6 +1471,7 @@ static int ZOPER(
         }
     };
 
+    long long cardinality = 0;
     if (operate == onion) {
         for (size_t k = 0; k < spec.keys.size(); ++k) {
             each_member(kstore, spec.keys[k], [&](art::value_type m, double sc) {
@@ -1474,11 +1484,27 @@ static int ZOPER(
         // set is looked up. Looking them up from inside each_member held one set's
         // read lock while waiting for another's, and with writers queued on both
         // shards two of these in opposite orders waited on each other - TODO 468
-        heap::std_vector<std::pair<std::string, double>> first;
+        barch::work::charge first_strings(barch::work::current, 0);
+        heap::std_vector<zrange_row> first;
+        std::optional<barch::scratch::map<std::string, uint64_t>> snapshot;
+        size_t first_bytes = 0;
         each_member(kstore, spec.keys[0], [&](art::value_type m, double sc) {
+            first_bytes += m.size + sizeof(zrange_row);
+            if (!snapshot && (first.size() >= spill_threshold || first_bytes >= spill_bytes_threshold)) {
+                snapshot.emplace();
+                for (const auto& [id, score] : first)
+                    snapshot->set(id, std::bit_cast<uint64_t>(score));
+                decltype(first){}.swap(first);
+                first_strings.resize(0);
+            }
+            if (snapshot) {
+                snapshot->set(m.to_string(), std::bit_cast<uint64_t>(sc));
+                return;
+            }
+            first_strings.resize(first_strings.size() + barch::work::string_bytes(m.size));
             first.emplace_back(std::string(m.chars(), m.size), sc);
         });
-        for (const auto& [id, sc] : first) {
+        auto consider = [&](const std::string& id, double sc) {
             art::value_type m{id};
             size_t found = 0;
             double total = weighted(sc, 0);
@@ -1494,14 +1520,20 @@ static int ZOPER(
             bool keep = (operate == intersect) ? (found == spec.keys.size() - 1)
                                                : (found == 0);
             if (keep) {
-                put_acc(id, acc{total, seen});
+                if (card) ++cardinality;
+                else put_acc(id, acc{total, seen});
             }
+        };
+        if (snapshot) {
+            for (const auto& [id, bits] : *snapshot) consider(id, std::bit_cast<double>(bits));
+        } else {
+            for (const auto& [id, score] : first) consider(id, score);
         }
     }
 
     const size_t total_count = spilled ? spilled->size() : gathered.size();
     if (card) {
-        long long n = (long long) total_count;
+        long long n = cardinality;
         if (spec.limit > 0 && n > spec.limit) n = spec.limit;
         return call.push_ll(n);
     }
@@ -1511,10 +1543,11 @@ static int ZOPER(
     // string copies). On the spilled path we order through a second scratch::map.
     auto emit_or_store = [&](auto&& for_each_sorted) -> int {
         if (store.empty()) {
-            call.start_array();
-            for_each_sorted([&](const std::string& id, double sc) {
+            const bool flat_scores = spec.has_withscores && call.get_protocol() < 3;
+            call.start_sized_array(total_count * (flat_scores ? 2 : 1));
+            for_each_sorted([&](art::value_type id, double sc) {
                 if (spec.has_withscores) call.start_pair();   // TODO 948
-                call.push_encoded_key(art::value_type{id});
+                call.push_encoded_key(id);
                 if (spec.has_withscores) {
                     call.push_double(sc);
                     call.end_pair();
@@ -1528,12 +1561,7 @@ static int ZOPER(
         // held, so this is the only lock taken here. Clearing and filling happen under
         // it together - TODO 463
         auto t = kstore.write_locked(store);
-        heap::std_vector<zrange_row> rows;
-        rows.reserve(total_count);
-        for_each_sorted([&](const std::string& id, double sc) {
-            rows.emplace_back(id, sc);
-        });
-        store_ordered(t, store, rows);
+        store_ordered(t, store, for_each_sorted);
         (void) removal;
         return call.push_ll((long long) total_count);
     };
@@ -1550,7 +1578,7 @@ static int ZOPER(
                 return *a.first < *b.first;
             });
         return emit_or_store([&](auto&& fn) {
-            for (const auto& [idp, sc] : ordered) fn(*idp, sc);
+            for (const auto& [idp, sc] : ordered) fn(art::value_type{*idp}, sc);
         });
     }
 
@@ -1568,8 +1596,7 @@ static int ZOPER(
             if (score_bytes.size() >= sizeof(double)) {
                 std::memcpy(&sc, score_bytes.data(), sizeof(double));
             }
-            std::string id = sk.substr(8);
-            fn(id, sc);
+            fn(art::value_type{sk}.sub(8), sc);
         }
     });
 }
@@ -1935,13 +1962,14 @@ int ZSCAN(caller& call, const arg_t& argv) {
             if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
             auto sk = l->get_value();
             if (sk.size < score_prefix.size + numeric_key_size) continue;
-            if (page.at() == barch::scan_page_core::step::resume) {
+            const auto member = sk.sub(score_prefix.size + numeric_key_size);
+            const auto cost = sizeof(std::string) + member.size + (noscores ? 0 : sizeof(double));
+            if (page.at(cost) == barch::scan_page_core::step::resume) {
                 // more to come: the next page starts at this key
                 next.assign(k.chars(), k.size);
                 complete = false;
                 return;
             }
-            auto member = sk.sub(score_prefix.size + numeric_key_size);
             if (!match.empty()) {
                 // the member is still encoded; give it a composite lead so the key
                 // renderer gives the text back, as HSCAN does
@@ -1955,7 +1983,7 @@ int ZSCAN(caller& call, const arg_t& argv) {
                 }
             }
             members.emplace_back(member.chars(), member.size);
-            scores.emplace_back(conversion::enc_bytes_to_dbl(sk.sub(score_prefix.size, numeric_key_size)));
+            if (!noscores) scores.emplace_back(conversion::enc_bytes_to_dbl(sk.sub(score_prefix.size, numeric_key_size)));
         }
     });
 
@@ -1973,7 +2001,7 @@ int ZSCAN(caller& call, const arg_t& argv) {
         cursor->buffer.assign(next.begin(), next.end());
         call.push_string(std::to_string(cursor->id));
     }
-    call.start_array();
+    call.start_sized_array(members.size() + scores.size());
     for (size_t x = 0; x < members.size(); ++x) {
         call.push_encoded_key(art::value_type{members[x]});
         if (!noscores) {

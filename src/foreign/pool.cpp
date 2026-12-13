@@ -1,4 +1,5 @@
 #include "pool.h"
+#include "memory_measurement.h"
 #include "configuration.h"
 #include "lzr_log.h"
 #include "statistics.h"
@@ -60,6 +61,12 @@ void start_pool(pool& s, uint64_t threads) {
 }
 
 void put(pool& s, uint64_t threads, std::function<void()> job) {
+    if (work::current && job) {
+        job = [budget = work::current, run = std::move(job)] {
+            measurement::scope worker_budget(budget);
+            run();
+        };
+    }
     std::call_once(s.started, [&] { start_pool(s, threads); });
     {
         std::lock_guard lk(s.mu);

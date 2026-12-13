@@ -7,7 +7,8 @@
  * it. Repeats are allowed. COUNT says how much work a call does.
  *
  * HSCAN and ZSCAN walk keys in order from a saved key. A page takes up to COUNT
- * live entries. The first live entry it does not take is the saved key, and the
+ * live entries or a page of encoded data. The first live entry it does not
+ * take is the saved key, and the
  * next page starts at it, inclusive. So nothing between two pages is skipped.
  *
  * The order must not move an element while it stays. A hash walks field names.
@@ -25,14 +26,19 @@ namespace barch::scan_page_core {
     };
 
     struct page {
+        static constexpr unsigned long long byte_target = 256 * 1024;
         long long count;
         long long taken = 0;
+        unsigned long long bytes = 0;
 
         explicit page(long long count) : count(count) {}
 
         /** at each live entry, in walk order */
-        step at() {
-            if (taken >= count) return step::resume;
+        step at(unsigned long long cost = 0) {
+            // One large item must advance the cursor even when it fills a page.
+            if (taken >= count || (taken && (bytes >= byte_target || cost > byte_target - bytes)))
+                return step::resume;
+            bytes += cost;
             ++taken;
             return step::take;
         }

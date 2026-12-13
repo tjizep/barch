@@ -4399,3 +4399,11 @@
 1091. [Done] Measure memory between samples and during commands [12-12-2026] Nr 1037 af04d7a
 
 1092. [Done] Establish the memory baseline for normal use [12-12-2026] Nr 1038 af04d7a
+
+1093. [Done] Report per-request and shared working memory [12-12-2026] Nr 1039 b39b389
+
+1094. [Done] Reduce the working set in phase 4 [12-12-2026] Nr 1040 b39b389
+
+1095. [Done] HSCAN, ZSCAN and SCAN inside MULTI split in the EXEC reply [13-12-2026] Nr 1041 b39b389
+
+1096. [Done] Soak reads driver failed on TRYAGAIN [13-12-2026] Nr 1042 b39b389

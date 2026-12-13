@@ -209,6 +209,11 @@ def snapshot(r, pid):
               'barch_cgroup_current_bytes', 'barch_input_peak_bytes', 'barch_output_peak_bytes',
               'barch_output_bytes')
     result = {k: m[k] for k in fields}
+    # Older baseline binaries predate the reporting budgets.
+    for key in ('barch_work_mode', 'barch_work_bytes', 'barch_work_peak_bytes',
+                'barch_request_work_peak_bytes', 'barch_request_work_over', 'barch_shared_work_over'):
+        if key in m:
+            result[key] = m[key]
     status = Path(f'/proc/{pid}/status')
     if status.exists():
         result['rss_high_water'] = int(re.search(r'VmHWM:\s+(\d+)', status.read_text())[1]) * 1024
@@ -227,6 +232,7 @@ def measure(binary, name, count, size, iterations, profile):
         settings['workers'] = int(re.search(r'resp service threads\s*\[\s*(\d+)', startup)[1])
         settings['shards'] = int(re.search(r'shards\s*\[\s*(\d+)', startup)[1])
         settings['compression'] = r.config_get('compression')['compression']
+        settings.update(r.config_get('*work_bytes'))
         operation = prepare(name, r, stack, cwd, count, size)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=clients))
         barrier = threading.Barrier(clients, timeout=30)

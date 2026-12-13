@@ -371,6 +371,12 @@ int INFO(caller& call, const arg_t& argv) {
         "lazyfreed_objects:"+tos(as.keys_evicted)+"\n"
         // barch specific memory detail - the numbers redis has no equivalent for
         "barch_keys:"+tos(keys)+"\n"
+        "barch_work_mode:report\n"
+        "barch_work_bytes:"+tos(barch::work::live.load())+"\n"
+        "barch_work_peak_bytes:"+tos(barch::work::peak.load())+"\n"
+        "barch_request_work_peak_bytes:"+tos(barch::work::request_peak.load())+"\n"
+        "barch_request_work_over:"+tos(barch::work::request_over.load())+"\n"
+        "barch_shared_work_over:"+tos(barch::work::shared_over.load())+"\n"
         "barch_cgroup_current_bytes:"+tos(heap::cgroup_current_bytes())+"\n"
         "barch_input_bytes:"+tos(barch::measurement::input.live.load())+"\n"
         "barch_input_peak_bytes:"+tos(barch::measurement::input.peak.load())+"\n"

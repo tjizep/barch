@@ -17,6 +17,7 @@
 #include "key_type.h"
 #include "configuration.h"
 #include "queue_service.h"
+#include "scan_page_core.h"
 #include "art/iterator.h"
 static thread_local composite hash_query;
 extern "C"{
@@ -603,7 +604,7 @@ int HQUERY(caller& call,const arg_t& argv, bool fancy,
             return;
         }
     }
-    if (as_array) call.start_array();
+    if (as_array) call.start_sized_array(argv.size() - fields_start);
     for (size_t arg = fields_start; arg < argv.size(); ++arg) {
         auto k = argv[arg];
         if (key_ok(k) != 0) {
@@ -1117,20 +1118,21 @@ int HSCAN(caller& call, const arg_t& argv) {
         art::value_type start = from.empty() ? prefix : art::value_type{from};
         art::node_ptr lb = t->lower_bound(start);
         if (lb.null() || !lb.is_leaf) return;
-        long long examined = 0;
+        barch::scan_page_core::page page(count);
         for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
             auto k = i.key();
             if (!k.starts_with(prefix)) return;
             const art::leaf *l = i.l();
             if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
-            if (examined >= count) {
+            const auto field = k.sub(plen);
+            const auto v = novalues ? art::value_type{} : l->get_value();
+            const auto cost = sizeof(std::string) + field.size + (novalues ? 0 : sizeof(std::string) + v.size);
+            if (page.at(cost) == barch::scan_page_core::step::resume) {
                 // more to come: remember where to pick up
                 next.assign(k.chars(), k.size);
                 complete = false;
                 return;
             }
-            ++examined;
-            std::string field(k.chars() + plen, k.size - plen);
             if (!match.empty()) {
                 // the slice is still encoded - a component carries its own type byte and
                 // terminator - so matching the pattern against it compared the pattern to
@@ -1142,15 +1144,14 @@ int HSCAN(caller& call, const arg_t& argv) {
                 std::string decodable;
                 decodable.push_back((char) art::tcomposite);
                 decodable.push_back('\x01');
-                decodable.append(field);
+                decodable.append(field.chars(), field.size);
                 std::string text = encoded_key_as_string(art::value_type{decodable});
                 if (1 != glob::stringmatchlen(art::value_type{match}, art::value_type{text}, 0)) {
                     continue;
                 }
             }
-            fields.emplace_back(field);
-            auto v = l->get_value();
-            values.emplace_back(v.chars(), v.size);
+            fields.emplace_back(field.chars(), field.size);
+            if (!novalues) values.emplace_back(v.chars(), v.size);
         }
     });
 
@@ -1168,7 +1169,7 @@ int HSCAN(caller& call, const arg_t& argv) {
         cursor->buffer.assign(next.begin(), next.end());
         call.push_string(std::to_string(cursor->id));
     }
-    call.start_array();
+    call.start_sized_array(fields.size() + values.size());
     for (size_t x = 0; x < fields.size(); ++x) {
         call.push_encoded_key(art::value_type{fields[x]});
         if (!novalues) {

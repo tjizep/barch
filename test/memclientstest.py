@@ -80,7 +80,9 @@ try:
     # max_memory (its own ceiling, keys_api.cpp), so set first it would cut these short
     r.execute_command("CONFIG", "SET", "max_memory_bytes", str(held + HEADROOM))
     buffers = stat(r, "connection_buffer_bytes")
-    clients_mem = r.info("memory")["mem_clients_normal"]
+    memory = r.info("memory")
+    clients_mem = memory["mem_clients_normal"]
+    assert memory["barch_work_bytes"] > HEADROOM, "queued replies lost their working charge"
     print(f"{STALLED} stalled clients hold {buffers} bytes; INFO mem_clients_normal "
           f"{clients_mem}; data {held}, limit {held + HEADROOM}")
     assert clients_mem > HEADROOM, f"INFO shows mem_clients_normal:{clients_mem}"
@@ -103,6 +105,7 @@ try:
     wait_for("writes to be taken again",
              lambda: stat(r, "connection_buffer_bytes"), lambda v: v < 4096)
     assert r.set("after", "x" * 100) is True, "a SET was still refused after the clients went"
+    wait_for("reply reservations to drain", lambda: r.info("memory")["barch_work_bytes"], lambda v: v == 0)
     r.close()
     # nothing connected at all: every session's share has to have come back out
     wait_for("the total to reach exactly 0",

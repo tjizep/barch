@@ -78,6 +78,7 @@ uint64_t heap::random_range(uint64_t lower, uint64_t upper) {
 static inline void *allocate_block(size_t size, bool zeroed) {
     const size_t extra = padding + check_size + sizeof(uint64_t);
     if (!size || size > SIZE_MAX - extra) return nullptr;
+    barch::measurement::scope::pending reservation(size);
     void *r = nullptr;
     if (use_malloc == 1) {
         r = malloc(size + extra);
@@ -95,7 +96,7 @@ static inline void *allocate_block(size_t size, bool zeroed) {
             memcpy((uint8_t *) r + size + padding, &ax32, sizeof(ax32));
             heap::check_ptr(r, size);
         }
-        const auto owner = barch::measurement::scope::acquire(size);
+        const auto owner = reservation.commit(size);
         memcpy((uint8_t*)r + size + padding + check_size, &owner, sizeof owner);
         heap::resize_accounting(0, size);
     }
@@ -138,11 +139,12 @@ static constexpr size_t counted_header = 16;   // keeps malloc's 16 byte alignme
 
 void *heap::counted_alloc(std::atomic<uint64_t>& count, size_t size) {
     if (size > SIZE_MAX - counted_header) return nullptr;
+    barch::measurement::scope::pending reservation(size);
     auto *r = static_cast<uint8_t *>(malloc(size + counted_header));
     if (!r)
         return nullptr;
     memcpy(r, &size, sizeof size);
-    const auto owner = barch::measurement::scope::acquire(size);
+    const auto owner = reservation.commit(size);
     memcpy(r + sizeof size, &owner, sizeof owner);
     count += size;
     resize_accounting(0, size);
@@ -156,6 +158,7 @@ void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size
     auto *b = static_cast<uint8_t *>(ptr) - counted_header;
     size_t was = 0;
     memcpy(&was, b, sizeof was);
+    barch::measurement::scope::pending reservation(size);
     auto *r = static_cast<uint8_t *>(realloc(b, size + counted_header));
     if (!r)
         return nullptr;                     // the old block is still there, still counted
@@ -163,7 +166,7 @@ void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size
     uint64_t owner;
     memcpy(&owner, r + sizeof size, sizeof owner);
     barch::measurement::scope::release(owner, was);
-    owner = barch::measurement::scope::acquire(size);
+    owner = reservation.commit(size);
     memcpy(r + sizeof size, &owner, sizeof owner);
     if (size > was) count += size - was;
     else count -= was - size;

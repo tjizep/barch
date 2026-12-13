@@ -207,6 +207,8 @@ public:
         return 0;
     }
     virtual int start_array() = 0;
+    // A hint from a known result count. The caller still counts what it emits.
+    virtual int start_sized_array(size_t) { return start_array(); }
     virtual int end_array() = 0;
     /** this connection's view of the replicated spaces, when it has one - TODO 613 */
     virtual barch::cluster::session* cluster_session() { return nullptr; }
@@ -462,21 +464,25 @@ public:
 typedef std::function<int(caller& call,const arg_t& argv)> call_type;
 struct command {
     command(const call_type& call, const std::vector<std::string_view>& args_,barch::key_space_ptr space) : call(call),space(space) {
+        args.reserve(args_.size());
         for (auto& a: args_) {
             args.emplace_back(a);
         }
     }
     command(const call_type& call, const std::vector<std::string>& args_,barch::key_space_ptr space) : call(call),space(space) {
+        args.reserve(args_.size());
         for (auto& a: args_) {
             args.emplace_back(a);
         }
     }
     command(const call_type& call, const heap::vector<std::string>& args_,barch::key_space_ptr space) : call(call),space(space) {
+        args.reserve(args_.size());
         for (auto& a: args_) {
             args.emplace_back(a);
         }
     }
     command(const call_type& call, arg_t args_, barch::key_space_ptr space) : call(call), space(space) {
+        args.reserve(args_.size());
         for (auto a : args_) {
             args.push_back(a.to_string());
         }

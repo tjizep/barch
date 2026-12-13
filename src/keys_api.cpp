@@ -2486,7 +2486,7 @@ int MGET(caller& call, const arg_t& argv) {
         return barch::foreign::mget(call, argv);
     }
     barch::sharded_store store(call.kspace());
-    call.start_array();
+    call.start_sized_array(argv.size() - 1);
     // a run of keys at a time, so the shard locks and the reads in flight are
     // bounded. with_keys_read takes the same size of run - TODO 827
     enum { run = 32 };

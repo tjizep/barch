@@ -29,6 +29,7 @@ EXPECTED = {
     "function_deadline_max_ms", "function_slice_max_insns", "function_wall_factor",
     "function_slice_insns", "function_log_insns", "function_wasm_insns",
     "function_wasm_max_mb", "tx_overlay_pool_bytes",
+    "request_work_bytes", "shared_work_bytes",
     "function_overtime_max", "function_overtime_threads", "function_overtime_max_ms",
     "tx_max_keys", "tx_max_bytes", "tx_max_age_ms", "tx_lock_wait_ms",
     "internal_shards", "iteration_worker_count", "listen_port", "log_page_access_trace",
@@ -113,6 +114,8 @@ NEW_VALUE = {
     "function_overtime_max_ms": "60000",
     # how much a kept transaction overlay may have mapped, 0 for none kept - TODO 711
     "tx_overlay_pool_bytes": "16777216",
+    "request_work_bytes": "2097152",
+    "shared_work_bytes": "16777216",
     # a transaction's limits, 0 for none - TODO 701
     "tx_max_keys": "5000",
     "tx_max_bytes": "1048576",
@@ -239,6 +242,16 @@ for name in sorted(EXPECTED):
         f"{name} read differently on its own ({single[name]!r}) than through '*' ({everything[name]!r})"
 
 # --- set each one, read it back, put it back -------------------------------------
+for name in ("request_work_bytes", "shared_work_bytes"):
+    for bad in ("-1", "4mb", "18446744073709551616"):
+        try:
+            r.config_set(name, bad)
+        except redis.ResponseError:
+            pass
+        else:
+            raise AssertionError(f"{name} accepted {bad}")
+        assert config_get(r, name)[name] == everything[name]
+
 missing_value = (EXPECTED - NOT_WRITTEN - SECRETS) - set(NEW_VALUE)
 assert not missing_value, f"no test value chosen for {sorted(missing_value)}"
 

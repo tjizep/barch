@@ -1,5 +1,6 @@
 import scale
 import re
+import time
 import redis
 import barch
 
@@ -39,6 +40,8 @@ REDIS_FIELDS = [
 
 # the numbers redis has no equivalent for
 BARCH_FIELDS = [
+    "barch_work_bytes", "barch_work_peak_bytes", "barch_request_work_peak_bytes",
+    "barch_request_work_over", "barch_shared_work_over",
     "barch_input_bytes", "barch_input_peak_bytes", "barch_output_bytes",
     "barch_output_peak_bytes", "barch_cgroup_current_bytes",
     "barch_keys", "barch_shards", "barch_pages", "barch_vmm_bytes_allocated",
@@ -277,6 +280,52 @@ assert int(large["scratch_written_bytes"]) > 0
 r.execute_command("CONFIG RESETSTAT")
 r.execute_command("ZUNION", 1, "measure:empty")
 assert int(union_stats()["scratch_written_bytes"]) == 0
+
+# Two outstanding transactions fit alone, but exceed the shared threshold
+# together. Reporting has to leave both clients' replies intact.
+# Use a fresh observer. Reusing the 4,101-member union's reply buffer for
+# CONFIG RESETSTAT would itself charge more than the test threshold.
+r.close()
+r = redis.Redis(host="127.0.0.1", port=PORT, protocol=2)
+assert info_memory(r)["barch_work_mode"] == "report"
+assert r.config_set("request_work_bytes", 1048576)
+assert r.config_set("shared_work_bytes", 49152)
+payload = b"x" * 32768
+
+
+def wait_for_work(low, high):
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        sample = info_memory(r)
+        if low <= int(sample["barch_work_bytes"]) <= high:
+            return sample
+        time.sleep(.01)
+    raise AssertionError((low, high, sample["barch_work_bytes"]))
+
+
+with redis.Redis(port=PORT, protocol=2, single_connection_client=True) as one:
+    r.execute_command("CONFIG RESETSTAT")
+    assert one.execute_command("MULTI") == b"OK"
+    assert one.execute_command("ECHO", payload) == b"QUEUED"
+    first = wait_for_work(len(payload), 49152)
+    assert int(first["barch_shared_work_over"]) == 0
+    with redis.Redis(port=PORT, protocol=2, single_connection_client=True) as two:
+        assert two.execute_command("MULTI") == b"OK"
+        assert two.execute_command("ECHO", payload) == b"QUEUED"
+        both = wait_for_work(2 * len(payload), 100000)
+        assert int(both["barch_shared_work_over"]) > 0
+        assert int(both["barch_request_work_over"]) == 0
+    # Disconnecting the second client cancels its queued work.
+    wait_for_work(len(payload), 49152)
+    assert one.execute_command("EXEC") == [payload]
+wait_for_work(0, 0)
+assert r.config_set("shared_work_bytes", 0)
+assert r.config_set("request_work_bytes", 8192)
+r.execute_command("CONFIG RESETSTAT")
+assert r.echo(payload) == payload
+reported = wait_for_work(0, 0)
+assert int(reported["barch_request_work_over"]) > 0
+assert int(reported["barch_shared_work_over"]) == 0
 
 r.close()
 barch.stop()

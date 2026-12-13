@@ -272,6 +272,7 @@ namespace barch {
                         return;
                     }
                     waiter_deadline = 0;
+                    measurement::scope resumed(parked_budget);
                     int r = caller.call_blocks();
                     // the waiter looked and there was nothing for it. Stay parked: the
                     // blocks are still on the caller, but call_unblock took this session
@@ -353,14 +354,17 @@ namespace barch {
 
         struct asynch_call_context {
             asynch_call_context(const rpc_caller& caller, barch_function f, const std::vector<redis::string_param_t>& params, const std::string &cn )
-                : caller(caller), f(std::move(f)), params(params.begin(), params.end()), cn(cn) {
+                : arguments(budget, work::argument_bytes(params)), caller(caller), f(std::move(f)),
+                  params(params.begin(), params.end()), cn(cn) {
                 // off the I/O thread, a leader read may wait for a read index - TODO 785
                 this->caller.reads_wait = true;
                 this->caller.read_defer = false;
             }
+            work::handle budget = work::inherit();
+            work::charge arguments;
             rpc_caller caller{};
             barch_function f{};
-            vector_stream stream{}; // the stream buffer needs to stau alive while the call completes
+            vector_stream stream{vector_stream::usage::reply};
             std::vector<std::string> params{};
             std::string cn;
             // waits on a Raft commit, so it runs on raft_workers - TODO 626
@@ -510,6 +514,7 @@ namespace barch {
 
         template<typename Stream>
         void run_params(Stream& ostream, const std::vector<redis::string_param_t>& params,heap::vector<asynch_call_context_ptr> &asynch_calls) {
+            measurement::scope request(caller.multi_budget ? caller.multi_budget : next_budget());
 
             barch::test::jitter("command"); // TODO 805
             std::string_view raw = params[0];
@@ -719,6 +724,8 @@ namespace barch {
             }
             if (should_reset_space)
                 caller.set_kspace(old_spc); // return to old value
+            if (caller.has_blocks()) parked_budget = work::current;
+            ostream.capacity.to_socket();
 
         }
         /**
@@ -1107,6 +1114,7 @@ namespace barch {
             if (get_cmd->is_asynch
                 || !is_authorized(get_cmd->cats_for(std::string_view()), caller.get_space_acl()))
                 return 0;
+            measurement::scope batch_budget(next_budget());
             barch::measurement::scope memory(get_cmd->memory);
             barch::sharded_store store(ks, barch::sharded_store::borrow);
             conversion::comparable_key converted[most];
@@ -1172,6 +1180,7 @@ namespace barch {
                 // nothing was written for it: it runs the usual way and says why
             }
             if (done > 0) {
+                stream.capacity.to_socket();
                 parser.consume_get_run(ends[done - 1], done);
                 calls_recv.fetch_add(done, std::memory_order_relaxed);
                 statistics::local_calls += done;
@@ -1234,6 +1243,7 @@ namespace barch {
                     std::vector<std::string> h = std::move(held);
                     held.clear();
                     std::vector<redis::string_param_t> hp(h.begin(), h.end());
+                    auto arguments = std::move(held_charge);
                     run_params(stream, hp, asynch_calls);
                     if (caller.has_blocks())
                         break;
@@ -1254,6 +1264,7 @@ namespace barch {
                 ++calls_recv;
                 if (park::holds(!asynch_calls.empty(),
                                 park::changes_connection(rpc_caller::upper_name(params[0])))) {
+                    held_charge = work::charge({}, work::argument_bytes(params));
                     held.assign(params.begin(), params.end());
                     parse_pending = true;   // the batch's end runs it, as kept bytes
                     break;
@@ -1331,6 +1342,7 @@ namespace barch {
                 pass_the_turn(d.space, d.shard_index, d.key);
         }
         void do_block_to() {
+            measurement::scope resumed(parked_budget);
             waiter_deadline = 0;
             wake_at_timeout_for_test();
             // kept past the erase in case the waiter parks again - TODO 745, 874
@@ -1402,6 +1414,7 @@ namespace barch {
                 return false;
             if (!n) return true;
             stream_pending.write(data, n);
+            stream_pending.capacity.to_socket();
             stream_backlog += n;
             publish_stream_queue_locked();
             if (stream_core::posts_next(stream_busy)) {
@@ -1512,8 +1525,7 @@ namespace barch {
                         return;
                     case stream_core::on_next::swap:
                         // swapped rather than copied; only this thread touches stream_writing
-                        std::swap(stream_writing.buf, stream_pending.buf);
-                        std::swap(stream_writing.pos, stream_pending.pos);
+                        std::swap(stream_writing, stream_pending);
                         stream_pending.clear();
                         stream_written = 0;
                         publish_stream_queue_locked();
@@ -1601,15 +1613,16 @@ namespace barch {
          */
         void send(vector_stream& out) {
             if (out.empty()) return;
+            out.capacity.to_socket();
             if (write_busy) {
                 queued.write((const char*) out.buf.data(), out.buf.size());
+                queued.capacity.to_socket();
                 out.clear();
                 publish_send_queue();
                 return;
             }
             // swapped rather than copied, so both buffers keep their capacity
-            std::swap(sending.buf, out.buf);
-            std::swap(sending.pos, out.pos);
+            std::swap(sending, out);
             out.clear();
             start_send();
         }
@@ -1634,8 +1647,7 @@ namespace barch {
                         stream_write_ctr += length;
                         bytes_sent += length;
                         if (!queued.empty()) {
-                            std::swap(sending.buf, queued.buf);
-                            std::swap(sending.pos, queued.pos);
+                            std::swap(sending, queued);
                             queued.clear();
                             start_send();
                             resume_if_drained();
@@ -1689,6 +1701,7 @@ namespace barch {
             auto self(this->shared_from_this());
             asio::post((*batch)[at]->raft ? raft_workers : workers, [this, self, batch, at]() {
                 auto ctx = (*batch)[at];
+                measurement::scope request(ctx->budget);
                 // this copy runs here, on the pool, so it may stream - TODO 488
                 ctx->caller.stream_to_socket = true;
                 // replies encoded before this call (a sync GET in the same
@@ -1771,6 +1784,7 @@ namespace barch {
          * once the block is done, because the replies still owe the client their order.
          */
         void suspend_for_blocks(asynch_batch_ptr batch, size_t at) {
+            parked_budget = (*batch)[at]->budget;
             caller.adopt_blocks((*batch)[at]->caller);
             chain = phase_batch{park_read_out(), std::move(batch), at};
             start_block_to();
@@ -1782,6 +1796,7 @@ namespace barch {
          * the rest of the batch that was interrupted or by reading again
          */
         void resume_after_blocks() {
+            parked_budget.reset();
             auto* b = std::get_if<phase_batch>(&chain);
             if (park::after_block(b && b->pending_batch != nullptr) == park::after_answer::rest_of_batch) {
                 auto batch = std::move(b->pending_batch);
@@ -1801,6 +1816,7 @@ namespace barch {
          * told whether the write worked.
          */
         void write_then(asynch_call_context_ptr ctx, const std::function<void(bool)>& then) {
+            ctx->stream.capacity.to_socket();
             if (ctx->stream.empty()) {
                 then(true);
                 return;
@@ -1808,6 +1824,7 @@ namespace barch {
             auto self(this->shared_from_this()); // see TODO 196
             write_all(ctx->stream.buf.data(), ctx->stream.buf.size(),
                 [this, self, ctx, then](std::error_code ec, std::size_t length){
+                    ctx->stream.clear();
                     if (!ec){
                         net_stat stat;
                         stream_write_ctr += length;
@@ -1868,10 +1885,20 @@ namespace barch {
         char data_[rpc_io_buffer_size];
         redis::redis_parser parser{};
         rpc_caller caller{};
-        vector_stream stream{};
+        // Only the socket thread chooses the next account. Reuse it if no
+        // outstanding job, blocked call or transaction holds a handle.
+        work::handle idle_budget;
+        work::handle next_budget() {
+            if (idle_budget.use_count() != 1)
+                idle_budget = std::make_shared<work::account>();
+            return idle_budget;
+        }
+        work::handle parked_budget;
+        work::charge held_charge;
+        vector_stream stream{vector_stream::usage::reply};
         // the write queue - see send()
-        vector_stream sending{};
-        vector_stream queued{};
+        vector_stream sending{vector_stream::usage::reply};
+        vector_stream queued{vector_stream::usage::reply};
         bool write_busy{false};
         // read/park/batch state machine - replaces the six separate flags (TODO 984)
         chain_state chain{phase_reading{}};
@@ -1883,8 +1910,8 @@ namespace barch {
         // stream_writing and stream_written, which only the socket's thread touches
         std::mutex stream_mut{};
         std::condition_variable stream_cv{};
-        vector_stream stream_pending{};
-        vector_stream stream_writing{};
+        vector_stream stream_pending{vector_stream::usage::reply};
+        vector_stream stream_writing{vector_stream::usage::reply};
         size_t stream_written{0};
         uint64_t stream_backlog{0};         // queued or being written, not yet taken
         uint64_t stream_progress{0};        // bumped on every piece the client takes

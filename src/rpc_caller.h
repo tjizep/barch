@@ -191,7 +191,7 @@ struct rpc_caller : caller {
      * whatever the call holds. A read holds its space's tx_gate, so every COMMITTX in
      * that space waited on a client that had stopped reading.
      */
-    vector_stream socket_tail{};
+    vector_stream socket_tail{vector_stream::usage::reply};
     bool write_encoded(const vector_stream& encoded) {
         socket_tail.write((const char*) encoded.buf.data(), encoded.buf.size());
         reply_sent = true;
@@ -201,7 +201,7 @@ struct rpc_caller : caller {
     bool send_socket_tail() {
         if (socket_tail.empty()) return true;
         const bool ok = write_socket_bytes((const char*) socket_tail.buf.data(), socket_tail.buf.size());
-        socket_tail = vector_stream{};
+        socket_tail = vector_stream{vector_stream::usage::reply};
         return ok;
     }
 
@@ -497,6 +497,10 @@ struct rpc_caller : caller {
         temp.emplace_back();
         return 0;
     }
+    int start_sized_array(size_t count) override {
+        temp.emplace_back().reserve(count);
+        return 0;
+    }
     enum aggregate_kind { aggregate_array, aggregate_map, aggregate_set };
     /**
      * close the aggregate on top of the stack into whichever value its kind calls for.
@@ -508,28 +512,18 @@ struct rpc_caller : caller {
     int close_aggregate(aggregate_kind kind) {
         if (temp.empty()) return this->error();
 
-        auto b = temp.back();
+        auto items = std::move(temp.back());
         temp.pop_back();
-        variable_t closed;
+        // Both wrappers expose their variant. Move the vector into the final
+        // slot so closing a nested reply never copies its children.
+        variable_t& closed = temp.empty()
+            ? static_cast<variable_t&>(results.emplace_back())
+            : temp.back().emplace_back().var;
         switch (kind) {
-            case aggregate_map: {
-                map_t m;
-                m.items = b;
-                closed = m;
-                break;
-            }
-            case aggregate_set: {
-                set_t s;
-                s.items = b;
-                closed = s;
-                break;
-            }
-            default:
-                closed = b;
-                break;
+            case aggregate_map: closed = map_t{std::move(items)}; break;
+            case aggregate_set: closed = set_t{std::move(items)}; break;
+            default: closed = std::move(items); break;
         }
-        if (!temp.empty()) temp.back().emplace_back(closed);
-        else results.emplace_back(closed);
 
         return 0;
     }
@@ -684,6 +678,9 @@ struct rpc_caller : caller {
     }
     call_type fexec = EXEC;
     commands_t commands;
+    barch::work::handle multi_budget;
+    barch::work::charge queued_arguments;
+    barch::work::charge queued_commands;
     /**
      * Read a Raft space here even when this node doesn't lead it - TODO 610.
      * The cluster's own bookkeeping reads its local copy of `cluster` this way;
@@ -806,7 +803,23 @@ struct rpc_caller : caller {
             return 0;
         }
         if (is_buffering() && !name_is(params[0], "EXEC")) {
-            commands.emplace_back(f, params, ks);
+            {
+                barch::work::explicit_buffer separate;
+                if (commands.size() == commands.capacity()) {
+                    const size_t next = std::max<size_t>(1, commands.size() * 2);
+                    barch::work::charge replacement(multi_budget, next * sizeof(command));
+                    commands.reserve(next);
+                    queued_commands = std::move(replacement);
+                }
+                const auto old = queued_arguments.size();
+                queued_arguments.resize(old + barch::work::argument_bytes(params));
+                try {
+                    commands.emplace_back(f, params, ks);
+                } catch (...) {
+                    queued_arguments.resize(old);
+                    throw;
+                }
+            }
             // redis answers +QUEUED for a command it has taken into a transaction. This
             // used to return with nothing pushed, and an empty results vector is written
             // as a RESP null - so every queued command answered $-1, and a client that
@@ -1775,6 +1788,9 @@ struct rpc_caller : caller {
     void start_call_buffer() override {
         if (!call_buffering) {
             commands.clear();
+            multi_budget = barch::work::inherit();
+            queued_arguments = barch::work::charge(multi_budget, 0);
+            queued_commands = barch::work::charge(multi_budget, commands.capacity() * sizeof(command));
         }
         call_buffering = true;
     }
@@ -1813,6 +1829,7 @@ struct rpc_caller : caller {
         bool in_tx;
         std::string name;
         std::string key;        // the lock it's parked on now
+        barch::work::charge arguments{barch::work::current, barch::work::argument_bytes(args)};
     };
     void park_on_lock(const std::shared_ptr<parked_lock>& p, const barch::tx_lock_busy& busy) {
         p->key = busy.key;
@@ -1916,10 +1933,18 @@ struct rpc_caller : caller {
             } else {
                 if (results.empty()) {
                     buffered_results.emplace_back(nullptr);
-                }else {
+                } else if (results.size() == 1) {
+                    buffered_results.emplace_back(std::move(results.front()));
+                } else {
+                    // The writer sends several top-level results as one array. A scan
+                    // pushes its cursor, then its page. EXEC must wrap them the same way,
+                    // or each one becomes its own reply - TODO 1095.
+                    heap::vector<wrapped_variable_t> items;
+                    items.reserve(results.size());
                     for (auto& r: results) {
-                        buffered_results.emplace_back(r);
+                        items.emplace_back().var = std::move(static_cast<variable_t&>(r));
                     }
+                    static_cast<variable_t&>(buffered_results.emplace_back()) = std::move(items);
                 }
             }
         }
@@ -2021,6 +2046,17 @@ struct rpc_caller : caller {
     }
 
     void finish_call_buffer() override {
+        // Release even if a queued call or its reply throws.
+        struct finish_queue {
+            rpc_caller& self;
+            ~finish_queue() {
+                self.commands.clear();
+                self.queued_arguments = {};
+                self.queued_commands = {};
+                self.multi_budget.reset();
+                self.collecting_exec = false;
+            }
+        } cleanup{*this};
         // every wake the queued commands raise waits until this scope ends, which is
         // what makes a transaction invisible to a blocked client. See DONE 125
         barch::defer_wakes hold_wakes;
@@ -2038,8 +2074,6 @@ struct rpc_caller : caller {
             results.clear();
             temp.clear();
             ks = original;
-            commands.clear();
-            collecting_exec = false;
             errors.clear();
             push_error(failed.c_str());
             return;
@@ -2052,15 +2086,13 @@ struct rpc_caller : caller {
         // aggregate keeps it an array of whatever length it is
         results.clear();
         temp.clear();
-        start_array();
+        start_sized_array(buffered_results.size());
         for (auto& r: buffered_results) {
-            temp.back().emplace_back(r);
+            temp.back().emplace_back().var = std::move(static_cast<variable_t&>(r));
         }
         end_array();
         buffered_results.clear();
         ks = original;
-        commands.clear();
-        collecting_exec = false;
     }
     void sort_pushed_results() override {
         std::sort(results.begin(), results.end());

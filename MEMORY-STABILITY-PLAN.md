@@ -7,7 +7,8 @@ should be able to use the server after a request runs out of working space.
 Start with one read, one write and one sorted set operation. Follow each from
 the first input buffer until the client drains the reply. Use the same checks
 for the other workloads below. Phase 1 describes the counters. Phase 2 links
-to the measured baseline. Phases 3 through 6 describe the work ahead.
+to the measured baseline. Phase 3 reports budget use. Phase 4 records the
+first reductions. Phases 5 and 6 describe the work ahead.
 
 ## 1. Measure what happens between samples
 
@@ -121,6 +122,73 @@ resident count alone does not establish a leak.
 
 ## 3. Set a shared working memory budget
 
+### Read and adjust the reporting thresholds
+
+`barchd` reports how much working memory requests use together and how much
+one request holds. Crossing a threshold records an event. It does not refuse
+work, evict keys or change `max_memory_bytes`.
+
+```text
+CONFIG GET *work_bytes
+CONFIG SET request_work_bytes 4194304
+CONFIG SET shared_work_bytes 33554432
+INFO MEMORY
+```
+
+Both settings take unsigned decimal bytes. Set either to zero to stop that
+comparison. Changes apply on the next reservation, including work already
+in progress. `CONFIG RESETSTAT` clears the event counts for all clients.
+It keeps active charges and high points.
+
+| `INFO MEMORY` field | Meaning |
+| --- | --- |
+| `barch_work_mode` | `report` |
+| `barch_work_bytes` | Current shared reservations, including active reply buffers and queued arguments |
+| `barch_work_peak_bytes` | Highest shared total since startup |
+| `barch_request_work_peak_bytes` | Highest total for one request, including its workers |
+| `barch_request_work_over` | Reservations that put or kept one request above its threshold |
+| `barch_shared_work_over` | Reservations that put or kept the shared total above its threshold |
+
+One call may record several events. An allocation can cross both thresholds.
+`INFO` itself also needs working memory. Use the before and after fields from
+`test/memory_baseline.py` to compare workloads.
+
+### Starting values and scope
+
+The largest measured release command peak in phase 2 was 1,492,744 bytes.
+The 4 MiB starting threshold leaves 2,701,560 bytes above that observation.
+Eight such requests give a 32 MiB shared threshold on the eight-worker test
+host. These are trial values. The release run used no `maxmemory` limit and
+did not measure the spare physical memory of a production deployment.
+
+The counters include scoped Barch heap and counted library allocations,
+active RESP reply capacity, copied async and transaction arguments and
+selected sorted set member strings. A resize reserves the replacement before
+releasing the old block. Active replies keep their shared charge until the
+write finishes or the connection drops. Empty cached buffers leave this
+working total. A queued `MULTI` keeps its account through `EXEC` or disconnect.
+
+Worker jobs and resumed calls share a request handle. Ordinary heap charges
+end on a matching free or at scope exit. A free on a different thread can
+leave the charge high until scope exit. The counters exclude idle capacity,
+most system allocator calls, direct arena mappings and the parser's input
+storage. Check phase 1's queue, arena and process figures alongside these
+numbers. The totals overlap. Keep separate headroom for the dataset, runtime
+states, connection pools, background work and error handling before enforcement.
+
+### Reporting run, 12 December 2026
+
+The phase 2 release runner completed 4,600 timed operations across 20 cases
+with the trial thresholds. Every case ended with zero active reservations
+and zero pending reply bytes. No timed reservation crossed either threshold.
+
+HTTP and WebSocket setup each reached 4,837,677 bytes for one request and
+recorded 90 reservations above 4 MiB before the runner reset the counters.
+These are events during setup, not 90 failed calls. Include service startup
+when choosing a threshold. A hard 4 MiB limit would affect this workload.
+
+### Conditions for enforcement
+
 Use the baseline to choose a per-request allowance and a server-wide allowance
 for concurrent work. Leave room for the dataset, connections, runtimes,
 background work and allocator overhead. Record the measured headroom and the
@@ -162,6 +230,55 @@ that preserves command semantics.
 **Pass when:** compare results before and after each change, including order,
 duplicates, scores and stored values. Test both sides of each switch point.
 Record the change in peak bytes and latency against the phase 2 baseline.
+
+### Changes, 12 December 2026
+
+- `HSCAN` and `ZSCAN` end a page at about 256 KiB of entries as well as at
+  `COUNT`. A page always takes at least one entry, so the cursor advances
+  past an entry larger than the target. `NOVALUES` and `NOSCORES` skip the
+  values they do not return.
+- `MGET`, `HMGET`, `LRANGE`, `HSCAN`, `ZSCAN`, `EXEC` and the `ZOPER` family
+  reserve their reply arrays from a known count.
+- Closing a nested reply moves its children. `EXEC` moves each queued reply.
+- `ZINTER`, `ZDIFF` and `ZINTERCARD` move their first input to scratch
+  storage at 4,096 members or 1 MiB. `ZINTERCARD` counts and keeps no result.
+- The store forms build one score key and one member key at a time. They no
+  longer copy the result into a row list before writing it.
+
+### Results, 12 December 2026
+
+`test/workingsettest.py` checks 224 results under RESP2 and RESP3. It covers
+first inputs of 4,095, 4,096 and 4,097 members and of just under and over
+1 MiB. It checks order, ties, scores, `WEIGHTS`, `AGGREGATE`, `LIMIT`, stores
+into their own input and every entry of a full scan. All pass. The 210 raw
+replies with fixed content, 46 MB in all, match a build from before phase 4
+byte for byte. The old build fails the two page size checks, as expected.
+
+The release runner passed all 20 cases three times. Every case ended with
+zero work bytes and zero pending reply bytes. Heap peaks against phase 2:
+
+| Command | Phase 2 | Phase 4 |
+| --- | ---: | ---: |
+| `ZUNION`, 4,100 members | 1,492,744 | 686,158 to 706,645 |
+| `ZUNION`, 32 members | 9,504 | 4,896 |
+| `ZUNIONSTORE` | 72,432 | 5,616 |
+| `ZINTERSTORE` | 39,312 | 5,904 |
+| `ZDIFFSTORE` | 37,776 | 4,368 |
+| `HGETALL` | 14,160 | 7,248 |
+| `LRANGE` | 8,400 | 3,792 |
+| `MGET`, 32 × 512 B | 34,548 | 40,788 |
+
+`MGET` rose 3 to 18 percent. A build without its reserved array gave the
+same peaks, so the rise comes from phase 3's reply buffer accounting.
+
+Every row ran faster than in phase 2, including `GET` and `SET`, which did
+not change. `GET` p50 fell from 41.5 to 31.9 µs, so the host was faster.
+`ZUNION` of 4,100 members fell from 14,435 to 10,817 µs at p50, about the
+same ratio. Treat latency as unchanged until a run on one host shows
+otherwise.
+
+`HSCAN` inside `MULTI` adds an extra element to the `EXEC` reply. The build
+from before phase 4 does the same. TODO 1095 tracks it.
 
 ## 5. Make failure predictable
 

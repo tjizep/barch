@@ -43,6 +43,8 @@ def main():
             r.close()
         except redis.ResponseError as e:
             text = str(e)
+            if isinstance(e, redis.exceptions.TryAgainError):
+                text = "TRYAGAIN " + text      # redis-py drops the word
             at.check(text.startswith(("NOTLEADER", "TRYAGAIN")),
                      "a follower read after CLUSTER AFTER is answered or redirected",
                      {"host": host, "error": text})

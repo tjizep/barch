@@ -4,6 +4,8 @@
 
 #include "../external/include/valkeymodule.h"
 #include "configuration.h"
+#include "work_memory.h"
+#include <charconv>
 #include "data_dir.h"
 #include "sharded_store.h"
 #include <cstdlib>
@@ -3130,6 +3132,15 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
         }
     }
 
+    if (name == "request_work_bytes" || name == "shared_work_bytes") {
+        uint64_t bytes{};
+        const auto end = val.data() + val.size();
+        const auto parsed = std::from_chars(val.data(), end, bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return VALKEYMODULE_ERR;
+        auto& limit = name == "request_work_bytes" ? work::request_limit : work::shared_limit;
+        limit.store(bytes, std::memory_order_relaxed);
+        return VALKEYMODULE_OK;
+    }
     if (name == "compression") {
         int r = SetCompressionType(val);
         if (r == VALKEYMODULE_OK) {
@@ -4061,6 +4072,7 @@ const std::vector<std::string>& barch::configuration_names() {
         "function_overtime_max", "function_overtime_threads", "function_overtime_max_ms",
         "function_deadline_ms", "function_max_depth",
         "tx_overlay_pool_bytes", "tx_max_keys", "tx_max_bytes", "tx_max_age_ms", "tx_lock_wait_ms",
+        "request_work_bytes", "shared_work_bytes",
         "function_deadline_max_ms", "function_slice_max_insns", "function_wall_factor",
         "foreign_timeout_ms",
         "internal_shards", "iteration_worker_count", "listen_port", "log_page_access_trace",
@@ -4083,6 +4095,8 @@ static bool get_native_configuration_value(const std::string& name, std::string&
     std::lock_guard lock(state().config_mutex);
     const auto& c = cfg();
     if (name == "active_defrag")                    value = cfg_bool(c.active_defrag);
+    else if (name == "request_work_bytes")          value = std::to_string(barch::work::request_limit.load());
+    else if (name == "shared_work_bytes")           value = std::to_string(barch::work::shared_limit.load());
     else if (name == "compression")                 value = state().compression_type.c_str();
     else if (name == "db_number_prefix")            value = state().db_number_prefix.c_str();
     else if (name == "internal_shards")             value = state().internal_shards.c_str();

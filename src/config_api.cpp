@@ -130,6 +130,8 @@ int CONFIG(caller& call, const arg_t& argv) {
         // the counters that count events, and the per command call counts INFO reports
         // as commandstats. Gauges are left alone - see statistics::reset_statistics
         statistics::reset_statistics();
+        barch::work::request_over.store(0, std::memory_order_relaxed);
+        barch::work::shared_over.store(0, std::memory_order_relaxed);
         for (auto& f : *functions_by_name()) {
             reset_command_stats(f.second);
         }

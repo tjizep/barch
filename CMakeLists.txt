@@ -3248,6 +3248,13 @@ else()
         set_tests_properties(TestZscan PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # phase 4 keeps results around its storage and page switches - TODO 1094
+        add_test(NAME TestWorkingSet
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/workingsettest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestWorkingSet PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # names that look like numbers keep their bytes - TODO 952
         add_test(NAME TestNumericName
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/numericnametest.py

@@ -50934,3 +50934,101 @@ with glibc. Disabling io_uring reduced uncounted malloc by 32.15 MiB, close
 to the size of the eight receive pools. The report explains the limits of
 the command counters and why these numbers need repeated runs before use
 as budgets.
+
+## 1039. Report per-request and shared working memory [12-12-2026]
+
+TODO 1093. Added 4 MiB request and 32 MiB shared reporting thresholds.
+`INFO MEMORY` shows current reservations, peaks and over-threshold events.
+The heap reserves before allocating. Request handles follow worker jobs,
+paused calls and MULTI queues. Replies transfer their active capacity to the
+socket until drain or disconnect. The plan records coverage and exclusions.
+
+Built the release server, library and Python module. All 14 targeted tests
+passed after reruns. TestTxExec, TestTxLockPark and TestBlockWake aborted
+with an invalid node type using existing data and passed with fresh test
+directories. The INFO test needed a fresh observer because reusing a large
+ZUNION reply buffer crossed its 48 KiB test threshold. Verified rollback,
+concurrent reservations, worker sharing, cancellation, queue drain and client
+disconnect. All 20 baseline cases ended at zero work bytes. HTTP and WebSocket
+setup exceeded 4 MiB, but none of the 4,600 timed operations crossed either
+threshold. The server reports these events without rejecting requests.
+
+## 1040. Reduce the working set in phase 4 [12-12-2026]
+
+TODO 1094. An earlier session made the source changes and stopped before
+testing them. HSCAN and ZSCAN pages now end near 256 KiB. Replies reserve
+arrays from known counts. Nested replies and EXEC move their children.
+ZINTER, ZDIFF and ZINTERCARD move a large first input to scratch storage.
+The store forms write keys one at a time without a row list.
+
+Reviewed the changes. ZINTERCARD now counts instead of building a result.
+Only the intersect path takes the card flag, so the count stays correct.
+Added `test/workingsettest.py` and `TestWorkingSet`. It checks 224 results
+against a model on both sides of the 4,096 member and 1 MiB switches, and
+checks full scans with entries above the page target. All pass. The 210
+fixed replies, 46 MB, match the UBSan build from before phase 4 byte for
+byte. That build fails only the two page size checks and the EXEC check.
+
+The EXEC failure predates phase 4. HSCAN inside MULTI adds an EXEC element.
+The test leaves HSCAN out of its EXEC case. TODO 1095 tracks the bug.
+
+36 related ctest tests pass. 12 of them first failed on stale data in
+`test/build/t` and passed with `BARCH_TEST_ROOT` set to an empty directory.
+The release build tree was not reconfigured, so ctest does not list
+TestWorkingSet yet. Ran it by hand.
+
+The release runner passed three times with zero work and reply bytes at
+the end. ZUNION of 4,100 members fell from 1,492,744 to about 700,000 peak
+bytes. ZUNIONSTORE fell from 72,432 to 5,616. MGET rose up to 18 percent.
+A build without its reserve gave the same MGET peaks, which points at
+phase 3. All latencies fell about 25 percent, GET included, so the host was
+faster. The plan records the table.
+
+## 1041. Scans inside MULTI split in the EXEC reply [13-12-2026]
+
+TODO 1095. HSCAN, ZSCAN and SCAN all had the bug, not only HSCAN. A scan
+pushes two top-level results: the cursor, then the page. The direct writer
+sends several top-level results as one array. `run_queued` in
+`src/rpc_caller.h` added each result to EXEC as its own element instead.
+So each scan added one element.
+
+`run_queued` now wraps a command's results into one array when there are
+two or more. One result moves in as it is. None stays a null.
+
+The EXEC case in `test/workingsettest.py` now queues HSCAN, ZSCAN, SCAN and
+PING with the other five commands. On the old binary, EXEC answered 12
+elements instead of 9 under both RESP2 and RESP3. With the fix, both match
+the direct replies byte for byte. The rest of the test still passes.
+65 transaction, scan, pipeline and RESP3 ctests pass from an empty
+`BARCH_TEST_ROOT`.
+
+## 1042. Soak reads driver failed on TRYAGAIN [13-12-2026]
+
+TODO 1096. The weekly soak (run 48996777511, seed 1797092362, commit
+b39b389) failed in round 3. The round opened with a split, then a kill,
+a pause and an overlap fault. n2 then led but had not applied the entries
+from before its term. It answered "TRYAGAIN the new leader is still
+applying what came before it". That answer is correct.
+
+The reads driver accepts errors that start with NOTLEADER or TRYAGAIN.
+redis-py raises TryAgainError and drops the word TRYAGAIN from the message.
+So the check could never pass on TRYAGAIN. `barch_at.call()` already puts
+the word back. The reads driver catches ResponseError itself and did not.
+No other driver does that.
+
+The memory stability work did not cause it. The driver had not changed
+since 10-12-2026. Earlier runs never sent a follower read to a leader still
+catching up.
+
+`soak_testing/test/v1/barch/parallel_driver_reads` now adds "TRYAGAIN "
+back to a TryAgainError's text. Checked against redis-py 8.1's own error
+parser: the old check fails on this TRYAGAIN, the new one passes. NOTLEADER
+still passes. Other errors still fail.
+
+Ran the soak locally with the CI settings: clang, SDK, 10 rounds, seed
+1797092362, images built from the working tree. It passed all 10 rounds
+with 0 anomalies. Elle did not run; no jar is installed here. Round 3
+replayed the same four faults. Its reads drivers answered 296 of 300
+reads and none failed the check. The log does not say whether any of the
+other 4 met TRYAGAIN. The first attempt failed before round 1: the image
+build could not resolve raw.githubusercontent.com. The retry built fine.

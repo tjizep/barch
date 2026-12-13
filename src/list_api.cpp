@@ -1040,9 +1040,9 @@ extern "C"{
         if (from < 0) from = 0;
         if (to >= len) to = len - 1;
 
-        cc.start_array();
+        cc.start_sized_array(from <= to ? size_t(to - from) + 1 : 0);
+        composite li;
         for (int64_t i = from; i <= to && i < len; ++i) {
-            composite li;
             li.create(art::ts_list, {container, conversion::comparable_key(first + i)});
             auto e = t->search(li.create());
             if (e.null()) continue;

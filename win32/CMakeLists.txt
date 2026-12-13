@@ -283,9 +283,10 @@ target_compile_options(simdjson_amalg PRIVATE -w)
 FetchContent_Declare(
         crow
         # the same fork commit as the Linux build; its barch branch holds the
-        # SO_REUSEADDR (TODO 599), TCP_NODELAY and deferred end() fixes - TODO 1054
+        # SO_REUSEADDR (TODO 599), TCP_NODELAY, deferred end() and default
+        # request (TODO 1101) fixes - TODO 1054
         GIT_REPOSITORY https://github.com/tjizep/Crow.git
-        GIT_TAG 9da2cf56ad56d7c59f978e1c7d4e896640f955c6)
+        GIT_TAG b78461a3af85b5793c9be080be03256b080cc134)
 FetchContent_GetProperties(crow)
 if (NOT crow_POPULATED)
     FetchContent_Populate(crow)

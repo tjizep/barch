@@ -722,9 +722,10 @@ if (ADD_LUAU)
                 crow
                 # the barch branch of the fork: v1.2.1.2 plus TCP_NODELAY on accept
                 # (TODO 234), a deferred end() that keeps its connection (TODO 911)
-                # and no SO_REUSEADDR on Windows (TODO 599) - TODO 1054
+                # no SO_REUSEADDR on Windows (TODO 599) and a default request
+                # with its flags set (TODO 1101) - TODO 1054
                 GIT_REPOSITORY https://github.com/tjizep/Crow.git
-                GIT_TAG 9da2cf56ad56d7c59f978e1c7d4e896640f955c6
+                GIT_TAG b78461a3af85b5793c9be080be03256b080cc134
         )
         if (POLICY CMP0169)
             cmake_policy(SET CMP0169 OLD)
@@ -2043,6 +2044,20 @@ else()
             set_tests_properties(TestSaveViewShard PROPERTIES LABELS "short")
             if (TARGET barch)
                 add_dependencies(barch saveviewshardtest)
+            endif ()
+        endif ()
+
+        # AUTH lets the users store go before set_acl - TODO 1099
+        if (NOT SANITIZE AND NOT COVERAGE AND TARGET lbarch AND TARGET fmt::fmt)
+            add_executable(authlocktest test/authlocktest.cpp)
+            target_include_directories(authlocktest PRIVATE src)
+            target_link_libraries(authlocktest PRIVATE lbarch fmt::fmt)
+            add_test(NAME TestAuthLock
+                    COMMAND ${SANITIZER_RUN} $<TARGET_FILE:authlocktest>
+                    WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+            set_tests_properties(TestAuthLock PROPERTIES LABELS "short")
+            if (TARGET barch)
+                add_dependencies(barch authlocktest)
             endif ()
         endif ()
 

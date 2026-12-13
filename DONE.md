@@ -51086,3 +51086,107 @@ Tests: 81 of 81 passed with BARCH_TEST_ROOT on a fresh dir. That covers
 TestMemoryPeak, TestWorkingSet, TestMemClients, TestRespInfoMemory,
 TestConfig and the Tx, Block, Multi, Luau, Pool, Exec, Park, Zop, Zunion
 and Ordered tests. Elle, Soak and Fuzz did not run.
+
+## 1044. TestWorkingSet failed with zstd compression [13-12-2026]
+
+TODO 1098.
+
+What CI showed: TestWorkingSet failed in the ASan and TSan jobs. Both run
+`ctest -L short` with `BARCH_COMPRESSION=zstd`. Locally it failed 4 of 4 runs
+with zstd and passed 4 of 4 without it. `BARCH_COMPRESSION` is read through the
+generic `BARCH_<option>` lookup in configuration.cpp, so a grep for the name
+finds nothing in src.
+
+Cause: the cold-key pass compressed container entries. `may_compress` in
+shard.cpp skipped meta keys, function keys and hashed leaves. It did not skip
+container leads (sorted sets, hashes, lists). The container APIs read the value
+as stored and never call `dictionary::decompress`. So ZINTER and ZDIFF got wrong
+scores through `member_score`, ZSCAN returned compressed bytes, and ZREM by the
+stored score key failed with "key contains a null interior byte".
+
+`SPACES MERGE ... COMPRESS` had the same hole. It compressed every leaf it
+copied, containers and meta keys included.
+
+Fix, in src/shard.cpp:
+- New `read_raw(leaf)`: true for meta keys, container keys, function keys and
+  hashed leaves. Those are read raw somewhere, so they are never compressed.
+- `may_compress` now asks `read_raw`.
+- The merge COMPRESS path skips leaves where `read_raw` is true.
+
+Test: test/mergecompresstest.py (TestMergeCompress) now puts two sorted sets, a
+hash and a list into the source, merges with COMPRESS, and checks ZRANGE,
+ZINTER scores, ZDIFF, ZSCAN, ZSCORE, HGETALL, LRANGE and ZREM in the target. On
+the old code ZINTER, ZSCAN, ZSCORE, HGETALL and LRANGE failed and ZREM raised.
+On the new code all pass. The merge path is used because it is deterministic;
+the cold pass samples random pages on a timer.
+
+Checked: TestWorkingSet with zstd passes 3 of 3. Seventeen short tests that
+touch compression, dictionaries, sorted sets, hashes, lists, merge and scan pass
+with zstd.
+
+Not handled: data saved by an older build with compression on may already hold
+compressed container entries. Nothing repairs those on load.
+
+## 1045. TestClusterUsers hang: AUTH and get_auth waited on each other [13-12-2026]
+
+TODO 1099.
+
+What CI showed: TestClusterUsers hung now and then in the cluster ASan job. A
+follower went silent for about 60 s and ignored SIGTERM.
+
+Repro: six copies at once on ports below 32768 hung once in 36 runs. The
+thread stacks showed a lock cycle, not a raft or snapshot problem.
+
+Cause: an ABBA deadlock on the users store.
+
+- AUTH held a read lock on the users shard while it called `set_acl`.
+- `set_acl` reads the space overrides through `get_auth()`. In a cluster
+  `get_auth()` takes `copy_mu`.
+- Another `get_auth()` already held `copy_mu`. The users blob had changed, so
+  it called `fill()`, which waits for the shard's write latch.
+- The write latch waits for AUTH's read lock. AUTH waits for `copy_mu`.
+
+Every later AUTH queued behind them. AUTH runs in the `resp_session`
+constructor on the accept threads, so new connections stalled too. Shutdown
+joins those threads, which is why SIGTERM did nothing.
+
+Fix: src/auth_api.cpp. AUTH reads the categories and checks the secret under a
+scoped read lock. It calls `set_acl` after the lock is gone. The other
+`get_auth()` callers do not call it while holding the latch.
+
+Test: test/authlocktest.cpp, ctest TestAuthLock (label short). A caller
+overrides `set_acl` and tries the store's write latch from inside it. No
+threads and no timing. It fails on the old auth_api.cpp and passes with the
+fix. It links lbarch, so it builds only in non-sanitizer trees.
+
+Stress: TestClusterUsers in the ubsan tree with the fix, six at a time for 15
+rounds. 90 runs, no hangs. Before the fix the same script hung in round 5.
+
+## 1046. TestWebsocket UBSan error: Crow's default request left bools unset [13-12-2026]
+
+TODO 1101.
+
+What CI showed: TestWebsocket failed in the ASan + UBSan job at d88eb80 with
+"load of value 17, which is not a valid value for type 'bool'" at
+crow/http_request.h:35. The stack ran through `HTTPParser::clear()`. It showed
+in 2 of the last 8 ASan runs (d88eb80 and 9878d82). It never reproduced
+locally: 20 runs in the ubsan tree passed clean.
+
+Cause: Crow's `request()` constructor sets only `method`. It leaves
+`http_ver_major`, `http_ver_minor`, `keep_alive`, `close_connection` and
+`upgrade` unset. `HTTPParser::clear()` move-assigns a `request()` over the
+last one. That reads the unset bools, which is undefined behaviour. The value
+depends on what was on the stack, so it fails only now and then.
+
+Fix: commit b78461a3a on the `barch` branch of tjizep/Crow gives those five
+fields `{}` initialisers. CMakeLists.txt and win32/CMakeLists.txt pin it.
+The user pushed it, since the sandbox proxy refused the push.
+
+Check: a small program builds a `request` over memory filled with 0x11, then
+move-assigns it the way `clear()` does. With UBSan and the old header it fails
+with the same "load of value 17". With the new header it passes. No test went
+into the tree; the check needs Crow's internals and adds nothing barch's own
+tests don't cover once the fields are set.
+
+The ubsan tree was rebuilt offline with the new commit. TestWebsocket, the
+HTTP tests and TestHttps passed (8 tests), with no UBSan reports.

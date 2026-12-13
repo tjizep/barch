@@ -3908,6 +3908,28 @@ void barch::shard::delete_files() {
 void barch::shard::merge(merge_options options) {
     merge(sources(), options);
 }
+/**
+ * True when some reader takes this leaf's value as stored and never
+ * decompresses it. Such a leaf must never be compressed.
+ */
+static bool read_raw(const barch::leaf *l) {
+    auto k = l->get_key();
+    // a meta key is read by barch itself, and the dictionary can't be compressed
+    // with itself - TODO 527
+    if (k.size && art::is_meta_lead(k.bytes[0])) return true;
+    // container entries (sorted sets, hashes, lists) are read by their own APIs.
+    // Those read the value raw: member_score, ZSCAN, ZREM by score key. A
+    // compressed entry gave wrong ZINTER scores and garbage ZSCAN bytes - TODO 1098
+    if (k.size && art::is_container_lead(k.bytes[0])) return true;
+    // a function's source is read raw by whatever loads it (read_source, GETF, sync),
+    // and it's small and read on every load, so it stays as SETF stored it - TODO 767
+    if (barch::functions::is_function_key(k)) return true;
+    // hash values are stored as given; the compression path is for plain keys.
+    // hash_api.cpp:647 says so and the read paths there do not decompress.
+    if (l->is_hashed()) return true;
+    return false;
+}
+
 void barch::shard::merge(const shard_ptr& into, merge_options options, const merge_route& route) {
     if (!into) return;
     auto &lc = get_leaves();
@@ -3956,7 +3978,8 @@ void barch::shard::merge(const shard_ptr& into, merge_options options, const mer
                     opts.set_compressed(false);
                 }
             }
-            if (!opts.is_compressed() && options.is_compressed()) {
+            // a leaf some reader takes raw stays raw - TODO 1098
+            if (!opts.is_compressed() && options.is_compressed() && !read_raw(l)) {
                 auto vcomp = dictionary::compress(to_space, v);
                 if (!vcomp.empty()) {
                     packed.assign(vcomp.chars(), vcomp.size);
@@ -4432,15 +4455,7 @@ void run_sweep_lru_keys(barch::shard *t) {
  * measured against.
  */
 static bool may_compress(const barch::leaf *l) {
-    // a meta key is read by barch itself, and the dictionary can't be compressed
-    // with itself - TODO 527
-    if (auto k = l->get_key(); k.size && art::is_meta_lead(k.bytes[0])) return false;
-    // a function's source is read raw by whatever loads it (read_source, GETF, sync),
-    // and it's small and read on every load, so it stays as SETF stored it - TODO 767
-    if (barch::functions::is_function_key(l->get_key())) return false;
-    // hash values are stored as given; the compression path is for plain keys.
-    // hash_api.cpp:647 says so and the read paths there do not decompress.
-    if (l->is_hashed()) return false;
+    if (read_raw(l)) return false;
     if (l->is_compressed()) return false;
     if (l->deleted() || l->is_tomb() || l->expired()) return false;
     // below this size zstd is asked not to bother, and the dictionary

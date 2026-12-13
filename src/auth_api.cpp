@@ -492,28 +492,38 @@ extern "C"
             call.set_acl("default", get_all_acl());
             return call.push_simple("OK");
         }
-        read_lock read(a);
         catmap cats;
-        std::string key = user_cats(user.to_string());
-        barch::iterator cat_data(a,key);
-        while (cat_data.ok()) {
+        bool matched = false;
+        {
+            read_lock read(a);
+            std::string key = user_cats(user.to_string());
+            barch::iterator cat_data(a,key);
+            while (cat_data.ok()) {
 
-            auto k = cat_data.key();
-            auto v = cat_data.value();
-            if (!k.starts_with(key)) {
-                break;
+                auto k = cat_data.key();
+                auto v = cat_data.value();
+                if (!k.starts_with(key)) {
+                    break;
+                }
+                std::string cat = k.sub(key.size()).pref(1).to_string();
+                cats[cat] = v == "true";
+                cat_data.next();
+
             }
-            std::string cat = k.sub(key.size()).pref(1).to_string();
-            cats[cat] = v == "true";
-            cat_data.next();
-
+            key = SECRET_PREFIX;
+            key += user.to_string();
+            auto s = a->search(key);
+            matched = !s.null() && s.const_leaf()->get_value() == secret;
         }
-        key = SECRET_PREFIX;
-        key += user.to_string();
-        auto s = a->search(key);
-        if (!s.null() && s.const_leaf()->get_value() == secret) {
-            auto acl = cats2vec(cats);
-            call.set_acl(user.to_string(), acl);
+        /*
+         * set_acl after the lock, not under it - TODO 1099. set_acl reads the
+         * space overrides through get_auth(), and in a cluster get_auth() takes
+         * copy_mu. A get_auth() on another thread that held copy_mu waited for
+         * this store's write latch to fill it, while this read lock waited for
+         * copy_mu. Every AUTH on the node then queued behind them for good.
+         */
+        if (matched) {
+            call.set_acl(user.to_string(), cats2vec(cats));
             return call.push_simple("OK");
         }
         return call.push_error("authentication failed");

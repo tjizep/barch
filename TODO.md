@@ -4409,3 +4409,19 @@
 1096. [Done] Soak reads driver failed on TRYAGAIN [13-12-2026] Nr 1042 b39b389
 
 1097. [Done] Cheaper working-memory accounting on the hot path [13-12-2026] Nr 1043 279f148
+
+1098. [Done] zstd compressed sorted-set, hash and list entries [13-12-2026] Nr 1044 d88eb80
+
+1099. [Done] TestClusterUsers hang, AUTH vs get_auth lock cycle [13-12-2026] Nr 1045 d88eb80
+
+1100. The Windows smoke test times out on SAVE in the file-backed arena round trip
+   (50000 keys). Seen at d88eb80 only. The 12 Windows runs before it saved in
+   0.70 to 1.16 s (279f148 did not link). At d88eb80 the in-memory SAVE was
+   also slow, 0.17 s against 0.05 to 0.09 s, which points at a slow runner.
+   Nothing in the save path, hash_arena or the win32 msync shim changed
+   between b39b389 and d88eb80. On Linux the same test saves in 0.08 s with
+   the current tree. TODO 606 saw one SAVE over 10 s on CI that passed on
+   rerun. Settled by a rerun of the Windows job: a pass near 1 s means the
+   runner; a second timeout means a Wine repro of d88eb80 against b39b389.
+
+1101. [Done] Crow default request left bools unset, UBSan in TestWebsocket [13-12-2026] Nr 1046 d88eb80

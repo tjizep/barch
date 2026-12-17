@@ -11,10 +11,32 @@
  *   park   the end of park_call, after the call is marked parked and before the C
  *          function starts what it waits for
  *
+ *   after_reply  the end of rpc_caller::call, when the command has already
+ *                written its reply (GET's bulk, SET's +OK) - TODO 1103
+ *
  * A knob is a point that changes what the server does, and doesn't throw:
  *
  *   old_seed   the cluster's users seed is logged in the spelling before TODO 946,
  *              as an old node wrote it
+ *
+ *   reply_limit  a reply buffer that must grow past request_work_bytes throws
+ *                std::bad_alloc, as a refused reservation would - TODO 1103
+ *
+ *   work_limit   work::need() is strict: a write whose temporaries would take the
+ *                request past request_work_bytes throws std::bad_alloc before it
+ *                changes anything - TODO 1104, 1105
+ *
+ *   no_room_for_error  the error that replaces a failed reply throws
+ *                      std::bad_alloc too, as it would in a full buffer. The
+ *                      session closes the connection - TODO 1115
+ *
+ *   heap_fail  CONFIG SET request_work_bytes N arms a fault and leaves the
+ *              limit alone. The next command to start gets a null from its
+ *              Nth heap block, as from a failed malloc. INFO memory shows
+ *              barch_test_heap_failures - TODO 1117
+ *
+ *   heap_fail_wake  the same, but the next blocked call to wake takes the
+ *                   fault, not the next command - TODO 1118
  */
 #include <cstdlib>
 #include <stdexcept>

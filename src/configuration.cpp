@@ -63,6 +63,11 @@ struct config_lock_t {
 bool barch::config_held_by_this_thread() {
     return config_holds > 0;
 }
+// why the last set on this thread was refused, when a set says - TODO 1121
+static thread_local std::string configuration_refusal;
+std::string barch::take_configuration_refusal() {
+    return std::exchange(configuration_refusal, {});
+}
 
 struct config_state {
     config_state() = default;
@@ -1813,29 +1818,32 @@ static ValkeyModuleString *GetOrderedKeys(const char *unused_arg, void *unused_a
     return ValkeyModule_CreateString(nullptr, state().ordered_keys.c_str(), state().ordered_keys.length());
 }
 
+/*
+ * A default space that holds keys doesn't switch - TODO 1121. The switch moves
+ * no key, and a space with keys in both indexes freed leaves still in use. The
+ * space is switched first, with no config_mutex held: its shard latches are
+ * never taken under it (TODO 847). Then the setting is recorded.
+ */
 static int SetOrderedKeys(std::string test_ordered_keys) {
     // before config_mutex: opening a space takes the registry lock and then
     // config_mutex, so taking them the other way round here can deadlock - TODO 553
     auto spc = open_default_ks();
-    std::lock_guard lock(state().config_mutex);
     std::transform(test_ordered_keys.begin(), test_ordered_keys.end(), test_ordered_keys.begin(), ::tolower);
-
-    if (!check_type(test_ordered_keys, state().valid_ordered_keys)) {
+    {
+        std::lock_guard lock(state().config_mutex);
+        if (!check_type(test_ordered_keys, state().valid_ordered_keys)) {
+            return VALKEYMODULE_ERR;
+        }
+    }
+    const bool on = test_ordered_keys == "on" || test_ordered_keys == "true" || test_ordered_keys == "yes";
+    if (!barch::set_space_ordered(spc, on)) {
+        configuration_refusal = "the default key space holds keys; ordered_keys switches only an empty one";
         return VALKEYMODULE_ERR;
     }
-
+    std::lock_guard lock(state().config_mutex);
     state().ordered_keys = test_ordered_keys;
-    cfg().ordered_keys =
-            state().ordered_keys == "on" || state().ordered_keys == "true" || state().ordered_keys == "yes";
-    live_ordered_keys.store(cfg().ordered_keys, std::memory_order_relaxed);
-    if (!spc)
-        return VALKEYMODULE_OK;
-    barch::sharded_store store(spc);
-    store.each_shard([](const barch::shard_ptr& s) {
-        if (!s)
-            abort_with("invalid shard");
-        s->opt_ordered_keys = cfg().ordered_keys;
-    });
+    cfg().ordered_keys = on;
+    live_ordered_keys.store(on, std::memory_order_relaxed);
     return VALKEYMODULE_OK;
 }
 static int SetOrderedKeys(const char *unused_arg, ValkeyModuleString *val, void *unused_arg,
@@ -1844,13 +1852,8 @@ static int SetOrderedKeys(const char *unused_arg, ValkeyModuleString *val, void 
     return SetOrderedKeys(test_ordered_keys);
 }
 static int ApplyOrderedKeys(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModuleString **unused_arg) {
-    auto spc = open_default_ks();
-    if (!spc)
-        return VALKEYMODULE_OK;
-    spc->opt_ordered_keys = cfg().ordered_keys;
-    barch::sharded_store store(spc);
-    store.each_shard([](const barch::shard_ptr& s) { s->opt_ordered_keys = cfg().ordered_keys; });
-    return VALKEYMODULE_OK;
+    // the set switched the space already; this only repeats it - TODO 1121
+    return barch::set_space_ordered(open_default_ks(), barch::get_ordered_keys()) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }
 
 static ValkeyModuleString *GetHybridKeys(const char *unused_arg, void *unused_arg) {
@@ -3137,6 +3140,14 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
         const auto end = val.data() + val.size();
         const auto parsed = std::from_chars(val.data(), end, bytes);
         if (parsed.ec != std::errc{} || parsed.ptr != end) return VALKEYMODULE_ERR;
+        if (name == "request_work_bytes" && test::knob("heap_fail_wake")) {
+            work::heap_fail_wake_armed.store(bytes, std::memory_order_relaxed);
+            return VALKEYMODULE_OK;
+        }
+        if (name == "request_work_bytes" && test::knob("heap_fail")) {
+            work::heap_fail_armed.store(bytes, std::memory_order_relaxed);
+            return VALKEYMODULE_OK;
+        }
         auto& limit = name == "request_work_bytes" ? work::request_limit : work::shared_limit;
         limit.store(bytes, std::memory_order_relaxed);
         return VALKEYMODULE_OK;

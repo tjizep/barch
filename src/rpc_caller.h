@@ -23,6 +23,8 @@
 #include "rpc/barch_functions.h"
 #include "rpc/redis_parser.h"
 #include "vector_stream.h"
+#include "test_fault.h"
+#include "memory_measurement.h"
 #include "cluster_hooks.h"
 #include "raft_writes.h"
 #include "tx_session.h"
@@ -141,6 +143,9 @@ struct rpc_caller : caller {
     // the session's reply buffer for this call. GET writes a bulk string
     // here from the leaf so the value is not copied into results first
     vector_stream* reply_out{nullptr};
+    // the stream this call's results are written to after it, for reply_room. Set
+    // on the wake path too, where reply_out stays null - TODO 1118
+    vector_stream* reply_room_out{nullptr};
     // inside call()'s plain path, where nothing checks the command after it - see push_ok
     bool plain_call{false};
     // true once write_socket* has put bytes in socket_tail. write_result must
@@ -213,8 +218,14 @@ struct rpc_caller : caller {
         if (!can_write_socket()) return false;
         vector_stream header;
         redis::rwrite_header(header, '*', n);
-        if (!write_encoded(header)) return false;
-        return write_encoded(items);
+        // One claim for both, so a buffer that cannot grow leaves no header
+        // without its items - TODO 1103.
+        const size_t h = header.buf.size(), i = items.buf.size();
+        char* o = socket_tail.claim(h + i);
+        memcpy(o, header.buf.data(), h);
+        if (i) memcpy(o + h, items.buf.data(), i);
+        reply_sent = true;
+        return true;
     }
 
     void create(const std::string& h, uint_least16_t port) {
@@ -493,6 +504,36 @@ struct rpc_caller : caller {
         return 0;
     }
 
+    /** the most bytes rwrite can take for v: 48 covers any header, number or frame */
+    static size_t reply_bound(const variable_t& v) {
+        constexpr size_t frame = 48;
+        if (auto* s = std::get_if<std::string>(&v)) return frame + s->size();
+        if (auto* e = std::get_if<::error>(&v)) return frame + e->size();
+        if (auto* t = std::get_if<verbatim_t>(&v)) return frame + t->text.size();
+        const heap::vector<wrapped_variable_t>* items = std::get_if<heap::vector<wrapped_variable_t>>(&v);
+        if (auto* m = std::get_if<map_t>(&v)) items = &m->items;
+        if (auto* st = std::get_if<set_t>(&v)) items = &st->items;
+        size_t n = frame;
+        if (items) {
+            for (auto& i : *items) n += reply_bound(i.var);
+        }
+        return n;
+    }
+
+    void reply_room() override {
+        // nested or gathered replies are written elsewhere, later
+        if (!reply_room_out || !temp.empty() || collecting_exec || call_buffering || nest_depth != 0)
+            return;
+        size_t n = 48;
+        for (auto& r : results) n += reply_bound(r);
+        reply_room_out->reserve_more(n);
+    }
+
+    /** A call that threw: the arrays it opened go. The ones open before it stay. */
+    void abandon_reply(size_t open) noexcept {
+        if (temp.size() > open)
+            temp.resize(open);
+    }
     int start_array() override {
         temp.emplace_back();
         return 0;
@@ -848,6 +889,8 @@ struct rpc_caller : caller {
             plain_call = true;
             try {
                 r = f(*this, args);
+                if (reply_sent) [[unlikely]]
+                    barch::test::fault("after_reply"); // TODO 1103
             } catch (const std::exception& e) {
                 ++statistics::exceptions_raised;
                 errors.emplace_back(e.what());
@@ -1291,6 +1334,7 @@ struct rpc_caller : caller {
         std::optional<barch::cluster::command_writes> held_writes;
         if (!gather_into && !tx_layer && ks && ks->has_raft())
             held_writes.emplace();
+        const size_t open = temp.size();
         try {
             if (gather_into) {
                 /*
@@ -1353,8 +1397,12 @@ struct rpc_caller : caller {
             } else {
                 cr.call_error = f(*this, args);
             }
+            if (reply_sent) [[unlikely]]
+                barch::test::fault("after_reply"); // TODO 1103
         }catch (const std::exception& e) {
             ++statistics::exceptions_raised;
+            // a nested call's open arrays would take the outer call's next push - TODO 1118
+            abandon_reply(open);
             errors.emplace_back(e.what());
             cr.call_error = -1;
         }
@@ -1560,7 +1608,31 @@ struct rpc_caller : caller {
         } back{*this, ks};
         if (block_space && block_space != ks)
             set_kspace(block_space);
-        block_fun(*this, blocks);
+        // test only: BARCH_TEST_FAULT=heap_fail_wake fails a block of this call - TODO 1118
+        if (auto* s = barch::measurement::scope::current; s && barch::test::fault_config().on) {
+            if (auto at = barch::work::take_wake_heap_fail()) {
+                s->blocks = 0;
+                s->fail_at = at;
+            }
+        }
+        /*
+         * A woken call runs on the connection's thread, outside call(). A throw left
+         * that thread's event loop: io_uring's stopped serving every connection on it,
+         * and asio's ended the process - TODO 1118. It answers an error now, and the
+         * blocks go, as for a timeout. The pops write after they copy, so nothing
+         * changed.
+         */
+        const size_t open = temp.size();
+        try {
+            block_fun(*this, blocks);
+        } catch (const std::exception& e) {
+            ++statistics::exceptions_raised;
+            abandon_reply(open);
+            results.clear();    // cleared on entry: all of it is this call's
+            block_retry = false;
+            blocks_registered_fun = nullptr;
+            errors.emplace_back(e.what());
+        }
         /*
          * The space went away while this waited - TODO 944. A handler that parks again
          * parks on the old space's lists, and a push goes to the space opened under its
@@ -1926,10 +1998,15 @@ struct rpc_caller : caller {
         buffered_results.clear();
         for (auto& cmd: commands) {
             this->ks = cmd.space;
+            // The queue and the replies so far stay on the account, but each
+            // command is held to the request limit on its own - TODO 1114.
+            barch::work::own_work separate(barch::work::current);
             int e = this->call(cmd.args, cmd.call);
             // analyze results
             if (e != 0) {
-                buffered_results.emplace_back(errors[0]);
+                // an error entry, not a simple string: it went out as +WRONGTYPE,
+                // which a client reads as success - TODO 1104
+                buffered_results.emplace_back(::error{errors[0]});
             } else {
                 if (results.empty()) {
                     buffered_results.emplace_back(nullptr);
@@ -2086,6 +2163,9 @@ struct rpc_caller : caller {
         // aggregate keeps it an array of whatever length it is
         results.clear();
         temp.clear();
+        // the last queued command's error is in the array already. Left here, it
+        // went out as EXEC's whole reply - TODO 1104
+        errors.clear();
         start_sized_array(buffered_results.size());
         for (auto& r: buffered_results) {
             temp.back().emplace_back().var = std::move(static_cast<variable_t&>(r));

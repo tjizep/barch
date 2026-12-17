@@ -290,6 +290,13 @@ public:
     virtual bool pop_value(Variable& /*into*/) {
         return false;
     }
+    /**
+     * Make room now for the reply built so far, so writing it out can't run out of
+     * memory. A pop calls it after its reply and before it writes: a failure here
+     * still changes nothing - TODO 1118. A builder that streams as it goes has
+     * nothing to reserve.
+     */
+    virtual void reply_room() {}
     virtual int push_encoded_key(art::value_type key) = 0;
     virtual int push_string(const std::string& value) = 0;
     virtual int set_string(size_t at, const std::string& value) = 0;

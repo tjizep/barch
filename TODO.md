@@ -4414,14 +4414,46 @@
 
 1099. [Done] TestClusterUsers hang, AUTH vs get_auth lock cycle [13-12-2026] Nr 1045 d88eb80
 
-1100. The Windows smoke test times out on SAVE in the file-backed arena round trip
-   (50000 keys). Seen at d88eb80 only. The 12 Windows runs before it saved in
-   0.70 to 1.16 s (279f148 did not link). At d88eb80 the in-memory SAVE was
-   also slow, 0.17 s against 0.05 to 0.09 s, which points at a slow runner.
-   Nothing in the save path, hash_arena or the win32 msync shim changed
-   between b39b389 and d88eb80. On Linux the same test saves in 0.08 s with
-   the current tree. TODO 606 saw one SAVE over 10 s on CI that passed on
-   rerun. Settled by a rerun of the Windows job: a pass near 1 s means the
-   runner; a second timeout means a Wine repro of d88eb80 against b39b389.
+1100. [Done] Windows smoke test SAVE timeout, slow runner [13-12-2026] Nr 1047 d88eb80
 
 1101. [Done] Crow default request left bools unset, UBSan in TestWebsocket [13-12-2026] Nr 1046 d88eb80
+
+1102. [Done] Dec 2 build no faster than now; slowdowns are the machine [13-12-2026] Nr 1048 84333de
+
+1103. [Done] Reply framing when a reply fails part way [14-12-2026] Nr 1049 84333de
+
+1104. [Done] Reserve before a write changes anything [14-12-2026] Nr 1050 84333de
+
+1105. [Done] Reserve in the remaining write commands [15-12-2026] Nr 1051 84333de
+
+1106. [Done] Phase 5 results recorded in MEMORY-STABILITY-PLAN.md [16-12-2026] Nr 1052 84333de
+
+1107. [Done] Phase 6 started: memory label, rounds with a save, spread [16-12-2026] Nr 1053 84333de
+
+1108. [Done] First SAVE no longer maps unwritten arena pages [16-12-2026] Nr 1054 84333de
+
+1109. [Done] Early growth in mixed is per-connection reply buffers [16-12-2026] Nr 1055 84333de
+
+1110. [Done] Reply buffers over 64 KiB freed when cleared [16-12-2026] Nr 1056 84333de
+
+1111. [Done] Cost of the 64 KiB reply cap on large replies [16-12-2026] Nr 1057 84333de
+
+1112. [Done] Cheaper large reply buffers: no zero fill, one step to the last size [16-12-2026] Nr 1058 84333de
+
+1113. [Done] Compare a memory_baseline.py run against saved limits [16-12-2026] Nr 1059 84333de
+
+1114. [Done] Each command in EXEC or a pipelined batch counts its own work [16-12-2026] Nr 1060 84333de
+
+1115. [Done] A reply with no room for its error closes the connection [16-12-2026] Nr 1061 84333de
+
+1116. [Done] Storage growth is not charged to the request [16-12-2026] Nr 1062 84333de
+
+1117. [Done] A write that runs out of heap fails whole; previous() fixed on node48/node256 [16-12-2026] Nr 1063 84333de
+
+1118. [Done] A woken pop out of memory, and pops that write before they reply [17-12-2026] Nr 1064 84333de
+
+1119. [Done] LMOVE writes after it replies, list_take name NUL [17-12-2026] Nr 1065 84333de
+
+1120. [Done] hash_insert makes the new leaf before it frees the old one [17-12-2026] Nr 1066 84333de
+
+1121. [Done] Switching ordered on a space that holds keys is refused [17-12-2026] Nr 1067 84333de

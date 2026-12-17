@@ -104,6 +104,104 @@ static std::function<void()> list_recheck(const barch::key_space_ptr& spc, const
     };
 }
 
+/**
+ * Up to count entries from one end of a list already locked on t: their values,
+ * copied, and what removing them takes. take_entries only copies. commit writes.
+ *
+ * A pop copies, replies, makes room for the reply (caller::reply_room), then
+ * commits. Each step can run out of memory. A failure in the first three changes
+ * nothing. commit writes the header first, and that insert is the only write that
+ * can fail. The removes after it only free. So a pop that fails anywhere leaves the list whole and answers an
+ * error. It used to remove as it went, then reply, then write the header: a
+ * failure lost the values - TODO 1117, 1118.
+ */
+struct list_take {
+    barch::shard_ptr t;
+    heap::vector<uint8_t> key;
+    heap::vector<uint8_t> name;   // ends in a NUL that name_value() leaves out
+
+    /**
+     * convert() reads one byte past the name, as command args carry a NUL there.
+     * Without it the key took a stray byte and missed the entry - TODO 1119
+     */
+    [[nodiscard]] art::value_type name_value() const {
+        return {name.data(), name.size() - 1};
+    }
+    list_header header;
+    bool at_tail = false;
+    int64_t first = 0, last = 0, start = 0, end = 0;
+    heap::std_vector<std::string> values;
+
+    void commit() {
+        art::value_type k{key.data(), key.size()};
+        if (start == end) {
+            t->remove(k);
+        } else {
+            header.start = conversion::make_int64_bytes(start);
+            header.end = conversion::make_int64_bytes(end);
+            // todo: we can set the header directly but that change would not be replicated
+            t->insert(k, header.as_value(), true);
+        }
+        composite li;
+        li.create(art::ts_list, {conversion::convert(name_value())});
+        for (int64_t at = at_tail ? end : first; at < (at_tail ? last : start); ++at) {
+            li.push(conversion::comparable_key(at));
+            t->remove(li.create());
+            li.pop_back();
+        }
+    }
+
+    /**
+     * LMOVE on one list: put the one taken value back at the other end. The new
+     * entry goes in first, then commit writes the header and frees the old entry.
+     * A failed entry or header insert leaves the list as it was: an entry outside
+     * the header's range is never read. Two headers, one for the pop and one for
+     * the push, would undo each other - TODO 1119.
+     */
+    void rotate(bool to_tail) {
+        composite li;
+        li.create(art::ts_list, {conversion::convert(name_value())});
+        li.push(conversion::comparable_key(to_tail ? end++ : --start));
+        t->insert(li.create(), art::value_type{values.front()}, true);
+        commit();
+    }
+};
+
+/**
+ * copy up to count entries of the list `name`. false when it is missing. An empty
+ * list answers true with no values: its commit removes the header
+ */
+static bool take_entries(const barch::shard_ptr& t, art::value_type name,
+                         bool at_tail, int64_t count, list_take& out) {
+    auto container = conversion::convert(name);
+    auto key = list_query.create(art::ts_list, {container});
+    auto value = t->search(key);
+    if (value.null()) return false;
+    out.header = list_header{value.const_leaf()->get_value()};
+    out.start = conversion::dec_bytes_to_int(out.header.start);
+    out.end = conversion::dec_bytes_to_int(out.header.end);
+    out.t = t;
+    out.at_tail = at_tail;
+    out.first = out.start;
+    out.last = out.end;
+    out.key.assign(key.bytes, key.bytes + key.size);
+    out.name.assign(name.bytes, name.bytes + name.size);
+    out.name.push_back(0);
+    composite li;
+    li.create(art::ts_list, {container});
+    for (int64_t i = 0; i < count && out.start != out.end; ++i) {
+        li.push(conversion::comparable_key(at_tail ? --out.end : out.start++));
+        auto held = t->search(li.create());
+        if (!held.null()) {
+            auto vt = held.const_leaf()->get_value();
+            out.values.emplace_back(vt.chars(), vt.size);
+        }
+        li.pop_back();
+    }
+    return true;
+}
+
+
 extern "C"{
     int bpop(caller& cc, const arg_t& args, bool tail, bool blocking = true, bool* popped_any = nullptr) {
         if (args.size() < 3) {
@@ -145,59 +243,48 @@ extern "C"{
         auto open_reply = [&]() {
             if (popped == 0) cc.start_array();
         };
+        // every key is copied, then the reply is made, then every key is written:
+        // a failure before the writes changes nothing - see list_take
+        heap::std_vector<list_take> takes;
         for (size_t ki = 1; ki < args.size() - 1; ++ki) {
             if (key_ok(args[ki]) != 0) {
                 return cc.push_error("invalid key");
             }
             auto t = spc->get(args[ki]);
-
-            composite li;
-            auto container = conversion::convert(args[ki]);
-            auto key = list_query.create(art::ts_list, {container});
-            auto value = t->search(key);
-            if (value.null()) {
+            // a name given twice is copied once: two copies would write one header twice
+            bool again = false;
+            for (auto& d : takes) {
+                again = again || d.name_value() == args[ki];
+            }
+            if (again) continue;
+            list_take take;
+            if (!take_entries(t, args[ki], tail, 1, take) || take.values.empty()) {
+                // missing, or empty with a header already registered for blocking:
+                // no notification is sent for it
                 if (blocking) blocks.emplace_back(args[ki].to_string(),t->get_shard_number());
-                // the key does not exist at all and we must add a block here
                 continue;
             }
-            li.create(art::ts_list, {container});
-
-            list_header header {value.const_leaf()->get_value()};
-            int64_t start = conversion::dec_bytes_to_int(header.start);
-            int64_t end = conversion::dec_bytes_to_int(header.end);
-            if (start == end) {
-                if (blocking) blocks.emplace_back(args[ki].to_string(),t->get_shard_number());
-                continue; // this condition is somewhat strange but a key is already registered for blocking
-                // we do not send a notification in this case
-            }
-            open_reply(); // first thing to say, so the array starts here
-            cc.push_encoded_key(value.cl()->get_key());
-            if (tail) {
-                li.push(conversion::comparable_key(--end));
-                header.end = conversion::make_int64_bytes(end);
-            } else {
-                li.push(conversion::comparable_key(start++));
-                header.start = conversion::make_int64_bytes(start);
-            }
-            ++popped;
-            t->remove(li.create(),[&](const art::node_ptr& old) {
-                if (!old.null())
-                    cc.push_vt(old.const_leaf()->get_value());
-            }); // remove the key
-            li.pop_back();
-
-            if (start == end) {
+            if (take.start == take.end) {
                 // usually the entire key must go (but were blocking so ++blocks)
                 if (blocking) blocks.emplace_back(args[ki].to_string(),t->get_shard_number());
             }
-            // todo: we can set the header directly but that change would not be replicated
-            t->insert(key, header.as_value(), true);
+            takes.emplace_back(std::move(take));
         }
-        if (popped_any) {
-            *popped_any = popped > 0;
+        for (auto& take : takes) {
+            open_reply(); // first thing to say, so the array starts here
+            cc.push_encoded_key(art::value_type{take.key.data(), take.key.size()});
+            cc.push_vt(art::value_type{take.values.front()});
+            ++popped;
         }
         if (popped > 0) {
             cc.end_array();
+            cc.reply_room();
+        }
+        for (auto& take : takes) {
+            take.commit();
+        }
+        if (popped_any) {
+            *popped_any = popped > 0;
         }
         if (!blocks.empty() && popped == 0) {
             cc.add_block(blocks, time_out,[tail](caller& call, const caller::keys_t& keys) {
@@ -249,6 +336,8 @@ extern "C"{
         if (key_ok(args[1]) != 0) {
             return cc.push_null();
         }
+        // room for the element keys before the header is created - TODO 1104
+        barch::work::need_for_args(args);
         barch::sharded_store store(cc.kspace());
         // a name already holding a plain value is not a list to be pushed onto, and
         // neither is one already holding a hash or an ordered set. Checked before the
@@ -371,6 +460,37 @@ extern "C"{
         return pushx(cc, args, true);
     }
     /**
+     * The bytes a pop of up to count values copies out, reserved before it removes any -
+     * TODO 1105. The pop loops copy and remove in one pass, so a refusal half way would
+     * leave the list short. This walks the same entries first and only reads. It uses its
+     * own composites: list_query holds the caller's header key.
+     */
+    static void need_for_pop(const barch::shard_ptr& t, const conversion::comparable_key& container,
+                             bool at_tail, int64_t count) {
+        if (!barch::work::checking()) [[likely]]
+            return;
+        composite q;
+        auto value = t->search(q.create(art::ts_list, {container}));
+        if (value.null()) return;
+        list_header header {value.const_leaf()->get_value()};
+        int64_t start = conversion::dec_bytes_to_int(header.start);
+        int64_t end = conversion::dec_bytes_to_int(header.end);
+        composite li;
+        li.create(art::ts_list, {container});
+        uint64_t bytes = 0;
+        for (int64_t i = 0; i < count && start != end; ++i) {
+            li.push(conversion::comparable_key(at_tail ? --end : start++));
+            auto held = t->search(li.create());
+            if (!held.null()) {
+                bytes += sizeof(std::string) +
+                         barch::work::string_bytes(held.const_leaf()->get_value().size);
+            }
+            li.pop_back();
+        }
+        barch::work::need(bytes);
+    }
+
+    /**
      * LPOP key [count] / RPOP key [count]
      *
      * The count is optional, as in redis, and the reply is what was removed rather than
@@ -406,61 +526,24 @@ extern "C"{
         }
         barch::sharded_store store(cc.kspace());
         auto t = store.write_locked(args[1]);
-        composite li;
-        auto container = conversion::convert(args[1]);
-        auto key = list_query.create(art::ts_list, {container});
-        auto value = t->search(key);
-        if (value.null()) {
+        need_for_pop(t.ptr(), conversion::convert(args[1]), at_tail, count);
+        list_take take;
+        if (!take_entries(t.ptr(), args[1], at_tail, count, take)) {
             return cc.push_null();
         }
-        li.create(art::ts_list, {container});
-
-        list_header header {value.const_leaf()->get_value()};
-        int64_t start = conversion::dec_bytes_to_int(header.start);
-        int64_t end = conversion::dec_bytes_to_int(header.end);
-
-        // the bytes are copied out before the entry is removed, because the leaf they
-        // point at goes away with it
-        heap::std_vector<std::string> popped;
-        for (int64_t i = 0; i < count; ++i) {
-            if (start == end) break;
-            if (at_tail) {
-                li.push(conversion::comparable_key(--end));
-            } else {
-                li.push(conversion::comparable_key(start++));
-            }
-            auto entry = li.create();
-            auto held = t->search(entry);
-            if (!held.null()) {
-                auto vt = held.const_leaf()->get_value();
-                popped.emplace_back(vt.chars(), vt.size);
-            }
-            t->remove(entry);
-            li.pop_back();
-            if (at_tail) {
-                header.end = conversion::make_int64_bytes(end);
-            } else {
-                header.start = conversion::make_int64_bytes(start);
-            }
-        }
-        if (start == end) {
-            t->remove(key);
-        } else {
-            // todo: we can set the header directly but that change would not be replicated
-            t->insert(key, header.as_value(), true);
-        }
-
+        // the reply before the write: see list_take
         if (!has_count) {
-            if (popped.empty()) {
-                return cc.push_null();
+            if (take.values.empty()) cc.push_null();
+            else cc.push_vt(art::value_type{take.values.front()});
+        } else {
+            cc.start_array();
+            for (auto& v : take.values) {
+                cc.push_vt(art::value_type{v});
             }
-            return cc.push_vt(art::value_type{popped.front()});
+            cc.end_array();
         }
-        cc.start_array();
-        for (auto& v : popped) {
-            cc.push_vt(art::value_type{v});
-        }
-        cc.end_array();
+        cc.reply_room();
+        take.commit();
         return cc.ok();
     }
     int LPOP(caller& cc, const arg_t& args) {
@@ -474,46 +557,22 @@ extern "C"{
         return pop(cc, args, true);
     }
 
-    /** pop up to count elements from one list already locked on t. false when it was empty */
-    static bool lmpop_one(const barch::shard_ptr& t, art::value_type name,
-                          bool at_tail, int64_t count,
-                          heap::std_vector<std::string>& out) {
-        auto container = conversion::convert(name);
-        auto key = list_query.create(art::ts_list, {container});
-        auto value = t->search(key);
-        if (value.null()) return false;
-        list_header header {value.const_leaf()->get_value()};
-        int64_t start = conversion::dec_bytes_to_int(header.start);
-        int64_t end = conversion::dec_bytes_to_int(header.end);
-        if (start == end) return false;
-        composite li;
-        li.create(art::ts_list, {container});
-        for (int64_t i = 0; i < count && start != end; ++i) {
-            if (at_tail) {
-                li.push(conversion::comparable_key(--end));
-            } else {
-                li.push(conversion::comparable_key(start++));
-            }
-            auto entry = li.create();
-            auto held = t->search(entry);
-            if (!held.null()) {
-                auto vt = held.const_leaf()->get_value();
-                out.emplace_back(vt.chars(), vt.size);
-            }
-            t->remove(entry);
-            li.pop_back();
-            if (at_tail) {
-                header.end = conversion::make_int64_bytes(end);
-            } else {
-                header.start = conversion::make_int64_bytes(start);
-            }
+    /** copy up to count values from one list already locked on t. false when there were none */
+    static bool take_some(const barch::shard_ptr& t, art::value_type name,
+                          bool at_tail, int64_t count, list_take& out) {
+        return take_entries(t, name, at_tail, count, out) && !out.values.empty();
+    }
+
+    /** the LMPOP reply: the name, then the values */
+    static void reply_popped(caller& cc, art::value_type name, const list_take& take) {
+        cc.start_array();
+        cc.push_vt(name);
+        cc.start_array();
+        for (auto& v : take.values) {
+            cc.push_vt(art::value_type{v});
         }
-        if (start == end) {
-            t->remove(key);
-        } else {
-            t->insert(key, header.as_value(), true);
-        }
-        return !out.empty();
+        cc.end_array();
+        cc.end_array();
     }
 
     /**
@@ -603,16 +662,12 @@ extern "C"{
             } else {
                 t = spc->get(name);
             }
-            heap::std_vector<std::string> popped;
-            if (lmpop_one(t, name, at_tail, count, popped)) {
-                cc.start_array();
-                cc.push_vt(name);
-                cc.start_array();
-                for (auto& v : popped) {
-                    cc.push_vt(art::value_type{v});
-                }
-                cc.end_array();
-                cc.end_array();
+            need_for_pop(t, conversion::convert(name), at_tail, count);
+            list_take take;
+            if (take_some(t, name, at_tail, count, take)) {
+                reply_popped(cc, name, take);   // the reply before the write: see list_take
+                cc.reply_room();
+                take.commit();
                 return cc.ok();
             }
             if (blocking) {
@@ -630,16 +685,11 @@ extern "C"{
                     for (auto& k : keys) {
                         art::value_type name{k.key};
                         auto t = st.write_locked(name);
-                        heap::std_vector<std::string> popped;
-                        if (lmpop_one(t, name, at_tail, count, popped)) {
-                            call.start_array();
-                            call.push_vt(name);
-                            call.start_array();
-                            for (auto& v : popped) {
-                                call.push_vt(art::value_type{v});
-                            }
-                            call.end_array();
-                            call.end_array();
+                        list_take take;
+                        if (take_some(t, name, at_tail, count, take)) {
+                            reply_popped(call, name, take);
+                            call.reply_room();
+                            take.commit();
                             return;
                         }
                     }
@@ -663,32 +713,32 @@ extern "C"{
         return lmpop(cc, args, true);
     }
 
-    static bool list_pop_one(const barch::shard_ptr& t, art::value_type name,
-                             bool at_tail, std::string& out) {
-        heap::std_vector<std::string> popped;
-        if (!lmpop_one(t, name, at_tail, 1, popped) || popped.empty()) return false;
-        out = std::move(popped.front());
-        return true;
+    /** does a value fit in a leaf of the list `name`? Asked before anything is written */
+    static bool list_entry_fits(art::value_type name, size_t bytes) {
+        composite q;
+        auto key = q.create(art::ts_list, {conversion::convert(name)});
+        return fits_in_leaf(key.size + numeric_key_size, bytes);
     }
 
-    static bool list_push_one(const barch::shard_ptr& t, art::value_type name,
+    /**
+     * push one value at an end of the list `name`, made if missing. The entry goes
+     * in before the header. A failed header insert leaves an entry outside the
+     * header's range, which nothing reads. It used to make an empty header first,
+     * and leave it behind when the value did not fit - TODO 1119.
+     */
+    static void list_push_one(const barch::shard_ptr& t, art::value_type name,
                               bool at_tail, art::value_type val) {
         auto container = conversion::convert(name);
         auto key = list_query.create(art::ts_list, {container});
         list_header header;
         auto existing = t->search(key);
-        if (existing.null()) {
-            t->insert(key, header.as_value(), false);
-        } else {
+        if (!existing.null()) {
             header = existing.const_leaf()->get_value();
         }
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
         if (start == end) {
             t->call_unblock(name.to_string());
-        }
-        if (!fits_in_leaf(key.size + numeric_key_size, val.size)) {
-            return false;
         }
         composite li;
         if (at_tail) {
@@ -700,7 +750,6 @@ extern "C"{
         }
         t->insert(li.create(), val, true);
         t->insert(key, header.as_value(), true);
-        return true;
     }
 
     static bool parse_list_side(art::value_type text, bool& at_tail) {
@@ -726,6 +775,12 @@ extern "C"{
      * argument order. The value bytes are copied out before the dest is written,
      * because the same shard can free the leaf being read. Type probes run before
      * those locks; see DONE 42.
+     *
+     * A move copies, replies, makes room for the reply, then writes: the push, then
+     * the pop's header, then the pop's removes, which only free. A failure before
+     * the writes changes nothing. One in the pop's header insert leaves the value
+     * in both lists, never in neither. It used to pop first, so a failed push or
+     * reply lost the value - TODO 1119.
      */
     static int lmove(caller& cc, art::value_type src, art::value_type dst,
                      bool from_tail, bool to_tail, bool blocking, uint64_t time_out,
@@ -753,16 +808,35 @@ extern "C"{
             }
         }
 
-        std::string moved;
         bool had = false;
+        bool too_large = false;
         store.with_two_keys_write(src, dst, [&](const barch::shard_ptr& sf,
                                                 const barch::shard_ptr& st) {
-            if (!list_pop_one(sf, src, from_tail, moved)) return;
-            if (!list_push_one(st, dst, to_tail, art::value_type{moved})) return;
+            need_for_pop(sf, conversion::convert(src), from_tail, 1);
+            list_take take;
+            if (!take_some(sf, src, from_tail, 1, take)) return;
+            const std::string& moved = take.values.front();
+            // refused before the pop: it used to pop, then lose the value here
+            if (!list_entry_fits(dst, moved.size())) {
+                too_large = true;
+                return;
+            }
+            cc.push_vt(art::value_type{moved});
+            cc.reply_room();
+            if (src == dst) {
+                // a value moved to the end it came from stays where it is
+                if (from_tail != to_tail) take.rotate(to_tail);
+            } else {
+                list_push_one(st, dst, to_tail, art::value_type{moved});
+                take.commit();
+            }
             had = true;
         });
         if (had) {
-            return cc.push_vt(art::value_type{moved});
+            return cc.ok();
+        }
+        if (too_large) {
+            return cc.push_error(too_large_message());
         }
         if (blocking) {
             if (cc.has_blocks()) {
@@ -971,6 +1045,19 @@ extern "C"{
             header.end = conversion::make_int64_bytes(end + 1);
             end = end + 1;
         } else {
+            // the shift below copies one value at a time, so the largest one is the
+            // room it needs, reserved before the first move - TODO 1105
+            if (barch::work::checking()) {
+                uint64_t largest = 0;
+                for (int64_t i = at; i < end; ++i) {
+                    composite probe;
+                    probe.create(art::ts_list, {container, conversion::comparable_key(i)});
+                    auto e = t->search(probe.create());
+                    if (!e.null()) largest = std::max<uint64_t>(largest,
+                        barch::work::string_bytes(e.const_leaf()->get_value().size));
+                }
+                barch::work::need(largest);
+            }
             for (int64_t i = end - 1; i >= at; --i) {
                 composite from;
                 from.create(art::ts_list, {container, conversion::comparable_key(i)});

@@ -757,7 +757,6 @@ public:
             barch::log({"freeing from [",main.name,"] size", size,"at",at.address(),"allocated",allocated});
         }
 
-        allocated -= size;
         if (at.address() == 0 || size == 0) {
             barch::log({"failure for",main.name,at.address(), at.page(), at.offset()});
             abort_with("invalid address");
@@ -766,10 +765,13 @@ public:
             barch::log({"failure for",main.name,at.address(), at.page(), at.offset()});
             abort_with("memory address check failure");
         }
+        page_modifications::inc_ticker(at.page());
+        // A copy of the page in a transaction can fail. Nothing has changed
+        // yet when it does - TODO 1117.
+        auto &t = retrieve_page(at.page(), true);   // size and fragmentation change below
+        allocated -= size;
         if (test_memory == 1)
             d1[sz] = 0;
-        page_modifications::inc_ticker(at.page());
-        auto &t = retrieve_page(at.page(), true);   // size and fragmentation change below
         if (t.size == 0) {
             abort();
         }
@@ -821,14 +823,35 @@ public:
                 abort_with("invalid fragmentation");
             }
         } else {
-            emancipated.add(at, size); // add a free allocation for later re-use
+            remember_free(at, size); // for later re-use
             t.size--;
             if (t.fragmentation + size > t.write_position) {
                 abort();
             }
             t.fragmentation += size;
             fragmentation += size;
-            fragmented.insert(at.page());
+            note_fragmented(at.page());
+        }
+    }
+
+    /*
+     * A free must not fail for want of memory. The tree has already let go of
+     * the block. When the free list or the fragmented set cannot grow, the
+     * block stays a hole that is counted as fragmentation but not reused. The
+     * page is still whole - TODO 1117.
+     */
+    void remember_free(logical_address at, unsigned size) noexcept {
+        try {
+            emancipated.add(at, size);
+        } catch (const std::bad_alloc&) {
+            ++statistics::free_list_drops;
+        }
+    }
+    void note_fragmented(size_t page) noexcept {
+        try {
+            fragmented.insert(page);
+        } catch (const std::bad_alloc&) {
+            ++statistics::free_list_drops;
         }
     }
 
@@ -898,10 +921,10 @@ public:
             erased.insert(tail_at.address());
             ++statistics::use_after_free_tracked;
         }
-        emancipated.add(tail_at, tail);
+        remember_free(tail_at, tail);
         t.fragmentation += tail;
         fragmentation += tail;
-        fragmented.insert(at.page());
+        note_fragmented(at.page());
         return tail;
     }
 

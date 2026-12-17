@@ -456,6 +456,27 @@ namespace barch {
         }
     }
 
+    bool set_space_ordered(const key_space_ptr& spc, bool on, bool latched) {
+        if (!spc) return true;
+        if (!latched && config_held_by_this_thread())   // TODO 847
+            throw_exception<std::logic_error>("shard latches taken under config_mutex");
+        // shared is enough: every write takes the latch unique, and the flags are atomic
+        ordered_lock<read_lock> held;
+        if (!latched) held.lock_space(spc);
+        bool same = spc->opt_ordered_keys == on;
+        bool empty = true;
+        for (const auto& s : spc->get_shards()) {
+            if (s->opt_ordered_keys != on) same = false;
+            if (s->get_tree_size() != 0 || s->get_hash_size() != 0) empty = false;
+        }
+        if (same) return true;
+        if (!empty) return false;
+        spc->opt_ordered_keys = on;
+        for (const auto& s : spc->get_shards())
+            s->opt_ordered_keys = on;
+        return true;
+    }
+
     void all_spaces(const std::function<void(const std::string& name, const barch::key_space_ptr&)>& cb ) {
         heap::map<std::string, key_space_ptr> spaces;
         {

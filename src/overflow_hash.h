@@ -44,7 +44,8 @@ namespace oh {
         using key_type = K;
         using hash_type = H;
         using key_compare = EQ;
-        typedef heap::unordered_set<K, H, key_compare> H2;
+        // storage, not request work - TODO 1116
+        typedef heap::storage_unordered_set<K, H, key_compare> H2;
 
         struct data {
             float max_leakage = 0.15f;
@@ -66,8 +67,8 @@ namespace oh {
              * where the tag matches, which skips all but 1 in 255 of the slots
              * that hold some other key. abseil does the same. TODO 839
              */
-            heap::vector<uint8_t> tags{};
-            heap::vector<key_type> keys{};
+            heap::storage_vector<uint8_t> tags{};
+            heap::storage_vector<key_type> keys{};
             H2 h2{};
             size_t rehashed = 0;
             size_t modifier(size_t i) {
@@ -343,12 +344,21 @@ namespace oh {
                 std::swap(size, with.size);
                 std::swap(rehashed, with.rehashed);
             }
+            /**
+             * all or nothing. It grew keys, then tags. A failed tags grow left keys
+             * longer than tags, and the next probe read tags past its end - TODO 1119.
+             * Callers resize an empty set, so the copies cost nothing
+             */
             void resize(size_t new_size) {
                 if (new_size == 0) {
                     new_size = heap::random_range(INI_SIZE/2,INI_SIZE);
                 }
-                keys.resize(new_size);
-                tags.resize(new_size, 0);
+                auto new_keys = keys;
+                new_keys.resize(new_size);
+                auto new_tags = tags;
+                new_tags.resize(new_size, 0);
+                std::swap(keys, new_keys);
+                std::swap(tags, new_tags);
             }
 
             size_t get_size() const {

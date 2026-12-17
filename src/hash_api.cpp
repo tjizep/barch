@@ -48,6 +48,8 @@ int hset_impl(caller& cc, const arg_t& args, hset_mode mode) {
     if (key_ok(args[1]) != 0) {
         return cc.push_null();
     }
+    // room for the encoded fields before the checkpoint or any write - TODO 1104
+    barch::work::need_for_args(args);
     /*
      * A write to the checkpoint key - TODO 1008. Debezium keeps its offsets
      * there and acknowledges the WAL up to them, so they must not get ahead of

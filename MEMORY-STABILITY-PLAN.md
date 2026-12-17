@@ -8,7 +8,8 @@ Start with one read, one write and one sorted set operation. Follow each from
 the first input buffer until the client drains the reply. Use the same checks
 for the other workloads below. Phase 1 describes the counters. Phase 2 links
 to the measured baseline. Phase 3 reports budget use. Phase 4 records the
-first reductions. Phases 5 and 6 describe the work ahead.
+first reductions. Phase 5 records the failure handling. Phase 6 describes
+how to keep the results stable.
 
 ## 1. Measure what happens between samples
 
@@ -295,6 +296,280 @@ rather than send a second reply inside the first one.
 error or connection outcome. Verify stored values, release of locks and
 scratch space, and successful reads and writes from another client.
 
+### Changes, 14 and 15 December 2026
+
+- A reply that fails part way is cut back to where it began. One error takes
+  its place. `vector_stream::truncate()` does the cut. Nothing has reached the
+  socket by then, so the connection stays open.
+- A reply already written stays when a later step fails. The write has
+  committed, so the error is only counted.
+- `KEYS` claims its array header and items in one piece.
+- Writes reserve their temporaries before the first change. `work::need()`
+  and `work::need_for_args()` do this. In report mode they do nothing.
+  `BARCH_TEST_FAULT=work_limit` makes them refuse past `request_work_bytes`.
+- Pops that copy and remove in one loop get a read-only sizing pass first.
+  Collect-then-remove loops reserve each entry before they build it.
+- `SET ... GET` moved to the locked path. The plain path had no safe point
+  before the change.
+- `EXEC` sent a failed command's error as `+message`. It now sends an error
+  entry. When the last queued command failed, `EXEC` sent that error alone
+  and dropped the array. It now sends the array.
+
+A refusal inside the allocator was tried first and dropped. It refused
+storage bookkeeping and maintenance work, not just command temporaries.
+`MSET` wrote part of its keys, `MSETNX` reported a use after free and `ZADD`
+stopped the server.
+
+### Results, 15 December 2026
+
+Two fault knobs drive the tests. `reply_limit` refuses a reply buffer that
+must grow past `request_work_bytes`. `work_limit` makes `work::need()`
+strict. `after_reply` throws after a command has written its reply.
+
+`test/replyframingtest.py` checks `LRANGE`, `MGET` and `EXEC` under RESP2
+and RESP3. The old code failed 6 `reply_limit` checks and 4 `after_reply`
+checks. All pass now.
+
+`test/writereservetest.py` runs each write over 30 limits. A refusal gives
+one error and leaves the old value. A success gives the new value. Another
+client then writes the same keys, so no lock is held. `barch_work_bytes`
+ends where it started. On the old code no limit refused any of the first
+10 writes, and 23 of the next 25 also failed. All 183 checks pass now.
+
+Not covered by reservations:
+
+- Callbacks for woken blocked pops run with nothing to catch a throw.
+- `BLPOP`'s direct pop and `REM` write straight to the reply.
+  `reply_limit` covers them.
+- Writes with no sizable temporaries, such as `INCR`, `DEL` and `HDEL`.
+
+### Per-command accounts in a batch, 16 December 2026
+
+Inside `EXEC` every queued command charged one account. That account held
+the whole queue's arguments and the replies of the commands before it. A
+small `SET` beside a large `MSET` was refused. Each queued command now sets
+the account's floor to what it held when the command began. The request
+limit counts only bytes above the floor. The shared total still counts all
+of it.
+
+A pipelined batch writes its replies into one buffer. When the buffer grew,
+the command that made it grow was charged the whole new block, earlier
+replies too. Those replies now stay on the shared total alone. The command
+is charged only the growth.
+
+`test/writereservetest.py` finds the lowest limit that lets an `MSET`
+through alone. One step above it, `EXEC` of two such `MSET`s and a `SET`
+runs all three, as one transaction and one by one. On the old code all
+three were refused. `test/replyframingtest.py` sends two `LRANGE`s in one
+batch, each about 0.6 of the limit. On the old code the second was
+refused. Both pass now - TODO 1114.
+
+### No room for the error, 16 December 2026
+
+A reply that failed was cut back and replaced with an error. Writing that
+error could fail too. On the synchronous path the exception reached the
+read handler. Its catch wrote a protocol error into the same full buffer.
+The wake, `CALLF` and worker paths had no catch at all.
+
+Now the error write cannot throw. If it fails, the reply is cut back to
+where it began and the session marks the reply lost. Nothing after it in
+the batch runs. The replies before it go out, then the socket closes. The
+server logs the close once and counts it in `request_errors`.
+
+The `no_room_for_error` fault knob makes the error write fail.
+`test/replyframingtest.py` uses it with `reply_limit` on `LRANGE`, `MGET`
+and `EXEC`, over RESP2 and RESP3. Each batch starts with `SET before 1`.
+On the old code the client got `-std::bad_alloc` and then `+PONG`. Now it
+gets `+OK` and a closed connection, and another client still works -
+TODO 1115.
+
+### Storage growth is not request work, 16 December 2026
+
+A write that grew the key index was charged for the resize. The index
+lives on after the request, and maxmemory governs it. Small writes in
+pipelines of 100 reached a request peak of 266 KB for `SET`, 473 KB for
+`HSET` and 5.7 MB for `ZADD`. gdb put the large blocks in the
+`oh::unordered_set` resize and rehash under `shard::insert_unlogged`.
+
+The index set and its overflow vectors now use `heap::storage_allocator`.
+It allocates with `explicit_storage` set, so no request account and no
+shared work total is charged. Command statistics still see the bytes.
+
+Maintenance was already uncharged. Defrag, eviction and save passes run on
+the pool with no request account bound.
+
+`test/storageworktest.py` writes 60,000 `SET`s, `HSET`s and `ZADD`s and
+then `DEL`s the keys, in pipelines of 100. After each case the request
+peak must stay under 64 KB and work bytes must be zero. On the old code
+it failed five checks. Now the peaks are 3.5 KB for `SET` and `HSET`,
+4 KB for `ZADD` and 16 KB after `DEL`. The 16 KB is `INFO`'s own file
+buffers for the cgroup reads - TODO 1116.
+
+### Out of memory inside the engine, 16 December 2026
+
+A test knob makes a heap allocation fail as a real out of memory would. Run
+the server with `BARCH_TEST_FAULT=heap_fail`. Then `CONFIG SET
+request_work_bytes N` makes the next command's Nth heap block come back
+null. `barch_test_heap_failures` in `INFO memory` counts the faults.
+
+`test/heapfailtest.py` sweeps N over 22 writes until a write runs with no
+fault left to hit. After each fault the server must still run, another
+client must read and write, and the keys must hold the old state or the
+new one. `MSET` is checked per key: it takes one lock per key and was
+never atomic across keys. The sweep found four faults:
+
+- `small_vector` copies were `noexcept`. A failed copy stopped the server.
+  `ZADD` hit it on its first block.
+- The tree's lookups caught every exception and logged it. A failed lookup
+  read as a missing key. `INCR` on 41 stored 1. `ZREM` skipped members and
+  answered a short count. Inside a command a `bad_alloc` now goes up to the
+  command, which fails with an error.
+- A free could fail while it recorded the freed page. The free list growth
+  now drops the page from the list and counts it in `free_list_drops`. A
+  free no longer throws.
+- `ZREM`, `ZPOPMIN`, `ZMPOP`, `LPOP`, `RPOP` and `LMPOP` removed members
+  as they copied them. A failed copy left some removed and the reply lost.
+  Each now copies first and removes after. Removes only free.
+
+Copying first made ZPOPMAX walk down the set with the tree iterator's
+`previous()`. The old pop opened a new iterator per member. The walk showed
+four bugs in `previous()`. ZPOPMAX of 600 members gave w599 five times. Of
+5,000 it stopped with 511 left.
+
+- On a node with 48 children it began at the current key byte, so it
+  answered the element it stood on. It never looked at byte 0.
+- That node's `last_index()` answered the slot for the key byte.
+- On a node with 256 children it never reached child 0.
+- From the first key it went back to the first key instead of answering
+  false.
+
+`test/zpopmaxtest.py` pops 14 set sizes from the top. It failed 60 checks
+before the tree fix and passes now.
+
+On the old code the sweep stopped the server on `ZADD`. Without that fault
+it still left partial state in `INCR`, `ZREM`, `ZPOPMIN` and `LPOP`. Now
+all 22 writes pass in about 3 seconds - TODO 1117.
+
+Still open:
+
+- The knob covers blocks from barch's heap allocator. Global `operator new`
+  and arena pages are not covered.
+- Background passes still log a failed lookup and go on. Nothing above them
+  would catch it.
+
+### A woken pop out of memory, 17 December 2026
+
+A blocked `BLPOP`, `BLMPOP`, `BZPOPMAX` or `BZMPOP` pops when a push wakes
+it. That pop runs on the connection's thread, outside any command. Nothing
+caught a throw there. With io_uring the thread's loop caught it, logged
+"io_uring context failed" and stopped. Every connection on that thread hung.
+asio's loop has no catch, so the process would end.
+
+`BARCH_TEST_FAULT=heap_fail_wake` arms the fault for the next woken call
+instead. `test/wakefailtest.py` parks a waiter, arms block N, pushes, and
+reads the reply. On the old code the BLPOP waiter was never answered.
+
+`call_blocks` now catches the throw. The waiter gets an error and the
+blocks go, as on a timeout.
+
+That showed the pops were still not safe. The heapfail fix copied before it
+removed, but it removed before it replied. A failed reply lost the values.
+A list pop also wrote its header after its removes. Every pop now:
+
+1. copies the values,
+2. builds the reply,
+3. reserves stream room for the encoded reply (`caller::reply_room`),
+4. writes. A list writes its header first. The removes only free.
+
+A failure in steps 1 to 3 changes nothing. heapfailtest now also checks
+that an error leaves the old state. It failed 102 checks on `ZPOPMIN`,
+`LPOP`, `RPOP`, `LMPOP` and `ZMPOP` before this.
+
+Step 3 needed one more fix. `redis::rwrite` cast each nested element to a
+`Variable`, which copied it and everything under it. Writing any array
+reply allocated once per element. It now writes the element as held.
+
+The sweep found two more faults:
+
+- ZMPOP's `query_pool` was a `thread_local` that filled a heap set in its
+  constructor. A failed allocation there calls `std::terminate`. It is a
+  bitmask now.
+- A call that threw left the arrays it opened on the caller's stack. A
+  top-level call clears them. A nested call's would take the outer call's
+  next push. The catch now cuts them back.
+
+wakefailtest passes the four pops with 0 failures. heapfailtest passes all
+22 writes - TODO 1118.
+
+Still open:
+
+- A pop that runs on the worker pool, as in a Raft space, has no stream to
+  reserve in. Its reply can still fail after the write.
+- A `BLPOP` key named twice now pops once. It used to pop twice.
+
+### LMOVE out of memory, 17 December 2026
+
+`LMOVE`, `RPOPLPUSH`, `BLMOVE` and `BRPOPLPUSH` popped, then pushed, then
+replied. A failure in the push or the reply lost the value. The woken
+`BLMOVE` case in wakefailtest showed it: an error left the value in neither
+list.
+
+A move now copies, replies, reserves room for the reply, then writes: the
+push, the pop's header, then the pop's removes. A failure before the writes
+changes nothing. A failed pop header leaves the value in both lists, never in
+neither. A move within one list writes one header (`list_take::rotate`).
+Two headers would undo each other.
+
+Two more faults came out of it:
+
+- A value the source held could be too large for the longer destination
+  name. The move popped it, refused the push, answered nil and lost it. It
+  is now refused before the pop, with an error.
+- `oh::unordered_set::resize` grew `keys`, then `tags`. A failed `tags`
+  grow left them at different sizes, and the next lookup in that shard read
+  past the end and crashed. Resize is now all or nothing. Any first insert
+  into a shard could hit this.
+- `list_take` kept the list name without the NUL that command args carry.
+  `convert` reads one byte past the name, so keys built from the copy took a
+  stray byte. A move to the head of the same list wrote its value where no
+  reader looked, and the value was lost. Pops built their removes the same
+  way, so a remove could miss and leave a dead entry. The copy now keeps the
+  NUL. No fault was needed: a plain `LMOVE k k RIGHT LEFT` lost the value.
+
+heapfailtest has three LMOVE cases, the too-large move, and same-list
+rotations with no fault. wakefailtest has BLMOVE - TODO 1119.
+
+Still open:
+
+- The hybrid insert writes the tree, then the hash index. A failed index
+  insert leaves a key the index does not know.
+
+### hash_insert out of memory, 17 December 2026
+
+In an unordered space a SET goes through `shard::hash_insert`. A replace too
+large for the old leaf erased the index slot, freed the old leaf, then made
+the new one. A failed `make_leaf` lost the key: GET answered nil.
+
+The new leaf is now made first. A replace writes the new address into the
+old slot, then frees the old leaf. The key bytes are the same, so the slot's
+hash still holds. A new leaf the index can't take is freed, not leaked. A
+rehash that fails after the place leaves the key stored, and the write
+stands.
+
+The `heap_fail` knob now counts the leaf as one heap block in `hash_insert`.
+heapfailtest has `SET hashed` (a replace) and `SET hashed new` - TODO 1120.
+No test reaches a failed place or rehash: the knob does not cover the
+index's storage.
+
+The first full run found a separate fault. The test flips the default space
+to `ordered_keys no` and back. Its probe key stayed hashed after the flip
+back. A later MSET sweep ran defrag, and defrag aborted with "memory address
+check failure" in `evict`. The old `hash_insert` aborts the same way, so the
+rewrite did not cause it. The flip changed only the flag. Keys stayed in the
+index they were written to, and the next large SET freed a leaf the tree
+still held. The switch is now refused while the space holds keys, on all
+three paths. heapfailtest empties the space before it switches - TODO 1121.
+
 ## 6. Keep the results stable
 
 Run deterministic accounting, result and cleanup checks on each change.
@@ -309,3 +584,250 @@ memory and timing ranges. Record the reason for any baseline change.
 **Release criteria:** all workload rows pass their result checks, tracked work
 stays within both budgets, temporary charges clear after each round, and the
 mixed run stays within the agreed memory and latency ranges.
+
+### Changes, 16 December 2026
+
+- `ctest -L memory` runs the exact checks: `TestMemoryPeak`,
+  `TestScratchContainers`, `TestRespInfoMemory`, `TestMemClients`,
+  `TestWorkingSet`, `TestReplyFraming`, `TestWriteReserve` and
+  `TestMemoryRounds`. The fixture adds the venv install tests, which need the
+  network. Add `-FA barch_env` to skip them when the venv is current.
+- `test/memory_baseline.py --rounds N` repeats the timed work on one server.
+  `--save` runs a `SAVE` beside each round. A round ends when every client
+  has its last reply and `SAVE` has returned.
+- After each round the runner asserts exact values. `barch_work_bytes` and
+  `barch_output_bytes` match their values before the first round. The `GET` and
+  `SET` call counts match what the clients sent. `SAVE` ran once. It
+  records memory and latency per round and asserts nothing about them.
+- `TestMemoryRounds` runs `mixed`, `get` and `set` for 3 rounds with a save.
+  It takes about one second.
+- `test/memory_spread.py` reads several runner outputs. It prints the low,
+  median and high of each figure per case. Limits come from that table.
+
+A server that left the send queue counted after it drained failed
+`TestMemoryRounds` in its first round, as it should.
+
+### Results, 16 December 2026
+
+Five runs of the release build on the shared 16-thread host. Each ran
+`mixed`, `get`, `set`, `zunion`, `sorted` and `batch` for 5 rounds of 200
+operations per client, with a save. The case order rotated between runs.
+All 225 rounds passed the exact checks.
+
+Heap peaks are exact from the second round on. The first round of `MGET` is higher,
+because its reply buffer grows once and then stays. Phase 4's `MGET` figure
+of 40,788 bytes was a first round.
+
+| Command | First round | Later rounds |
+| --- | ---: | ---: |
+| `MGET`, 32 × 128 B | 9,594 | 3,328 |
+| `MGET`, 128 × 128 B | 50,872 | 13,312 |
+| `MGET`, 32 × 512 B | 40,788 | 3,328 |
+| `MSET`, 32 entries | 3,072 | 3,072 |
+| `ZUNION`, 32 members | 4,896 | 4,896 |
+| `ZUNION`, 4,100 members | 656,304 to 719,616 | same range |
+| `ZRANGE`, 32 members | 5,968 | 5,968 |
+| `SAVE` | 748 | 748 |
+
+Settled `used_memory`:
+
+- The first `SAVE` left about 3.15 MB counted after it returned. Later saves
+  added nothing. Without a save, the first round adds about 3 KB. The 3.15 MB
+  is fixed; see "First SAVE mapping" below.
+- `get`, `set`, `sorted`, `zunion` and `batch` settle to the same value in
+  every round after the first, within one byte.
+- `mixed` grows by about 2.5 to 3.6 KB in some early rounds, with or without
+  a save. Over 20 rounds it grew about 15 KB, then stayed flat. The cause is
+  the reply buffers each connection keeps; see "Reply buffers a connection
+  keeps" below.
+- Across runs, settled `used_memory` varies by up to 0.2 percent.
+
+Resident memory varies by up to 4 MB between runs. Latency varies much more:
+
+| Case | p99 low | p99 median | p99 high | ops/s low | ops/s high |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `get` | 61.8 µs | 88.6 µs | 154.3 µs | 17,979 | 31,535 |
+| `set` | 252.3 µs | 301.1 µs | 381.1 µs | 19,172 | 23,208 |
+| `mixed`, 4 clients | 382.3 µs | 469.8 µs | 553.2 µs | 21,788 | 26,548 |
+| `ZUNION`, 4,100 | 10,467 µs | 11,153 µs | 11,728 µs | 96 | 102 |
+| `MGET`/`MSET`, 128 | 783.3 µs | 1,062.0 µs | 2,501.9 µs | 2,290 | 2,615 |
+
+Limits, now checked (see "Compare mode" below):
+
+- Heap peaks after the first round: the exact values above. `ZUNION` of 4,100
+  members: 800,000 bytes.
+- Settled `used_memory`: no more than 32 KB above the first round. `ZUNION`
+  of 4,100 members: 224 KiB.
+- Latency: none yet. This host is shared and the spread is too wide.
+
+Still open:
+
+- Run on a fixed host on a schedule, and set latency ranges from that host.
+
+### Compare mode, 16 December 2026
+
+`test/memory_compare.py` reads a `memory_baseline.py` output and
+`test/memory-limits.json`. It prints each figure beside its limit. It exits 1
+when a limit is broken, 2 when the run has fewer than two rounds, and 0
+otherwise. It checks:
+
+- Each command's heap peak in every round after the first.
+- Settled `used_memory` in each round, against the first round.
+
+A case or command with no limit fails. A new one needs a limit before it
+counts. A run whose build type differs from the limits is skipped. The
+sanitizer trees report RelWithDebInfo, so they skip too. Latency is printed
+and not judged.
+
+The limits came from three runs of six cases, 5 rounds each with a save,
+in rotated order. Heap peaks were exact across runs, apart from `ZUNION` of
+4,100 members (678,424 to 715,939). `mixed` grew up to 9,662 bytes.
+
+`ZUNION` of 4,100 members grew exactly 59,150 bytes in round 1, then stayed
+flat, in all three runs. Without a save it grew 60,942 and then 121,884. Its
+reply is about 57 KB, under the 64 KiB cap. A connection has three reply
+buffers, and each may keep one reply that size. Which buffers grow depends
+on whether a write is still out, so the growth depends on timing. Its limit
+is the design bound: three buffers at the cap plus 32 KiB.
+
+Tests:
+
+- `TestMemoryCompareSelf` (labels `short` and `memory`) gives the compare
+  made-up runs and checks each verdict.
+- `TestMemoryCompare` (label `memory_ranges`) judges `TestMemoryRounds`'
+  output. A fixture runs `TestMemoryRounds` first. It stays out of `memory`,
+  which holds exact checks only.
+
+    ctest -L memory_ranges -FA barch_env
+
+The shared loop that adds `barch_env` to each test replaced
+`FIXTURES_REQUIRED`. It now appends. Before that, the new fixture was lost
+and the compare read a stale file.
+
+### First SAVE mapping, 16 December 2026
+
+A save calls `begin()` on each shard's leaf and node arenas, then `commit()`.
+`begin()` maps a copy-on-write region of at least one 512 KiB page. `commit()`
+grew the main mapping to that size, even when nothing was written.
+
+A shard with one key has a leaf root and an empty node arena. Its first save
+mapped 512 KiB for that node arena. The pages were never touched, so resident
+memory barely moved. `used_memory` and `barch_vmm_bytes_allocated` counted
+them all.
+
+The cost depended on how many shards held exactly one key, not on data size:
+
+| Keys | Added by the first `SAVE` before the fix | After the fix |
+| ---: | ---: | ---: |
+| 0 | 2,951 | 3,094 |
+| 1 | 527,274 | 2,986 |
+| 32 | 2.6 to 3.1 MB | 3,021 |
+| 200 | about 3 KB | 3,042 |
+| 10,000 | about 3 KB | 3,062 |
+
+The fix: `commit()` maps nothing when no page is flagged as modified. Every
+write and every growth during the save sets a flag.
+
+`test/savemappingtest.py` (`TestSaveMapping`, labels `short` and `memory`)
+checks that a save of one key and of 32 keys leaves
+`barch_vmm_bytes_allocated` unchanged. It then writes 2,000 more keys into the
+same shards, saves, restarts and reads them all back. On the old code it
+failed by 524,288 bytes for one key and 4,194,304 bytes for 32 keys.
+
+The remaining 3 KB is the same with or without data. It is not yet named.
+
+### Reply buffers a connection keeps, 16 December 2026
+
+Each RESP session has three reply buffers: `stream`, `sending` and `queued`
+(src/rpc/asio_resp_session.h). `send()` swaps `stream` and `sending` instead
+of copying, so both keep their capacity. A reply ready while a write is still
+out goes to `queued`, which keeps its capacity too. `vector_stream::clear()`
+drops the working-memory charge but not the block. The bytes stay in
+`used_memory` and leave `barch_output_bytes`.
+
+So each buffer grows to the largest reply that passed through it, and stays
+that size until the connection closes. Which buffer a reply lands in depends on
+whether the last write has completed yet. That is why `mixed` grows in steps at
+random rounds:
+
+- The connection that reads `INFO` takes about 3.2 KB per buffer. A heap
+  trace after 30 rounds found one 3,199 byte `INFO` reply block still held,
+  plus a 136 byte `GET` reply block on each of the four clients.
+- The steps stop once each buffer has held the largest reply it will see.
+
+The same holds for large replies. One `MGET` of 128 values of 64 KiB on an
+otherwise idle connection:
+
+| After | `used_memory` added |
+| --- | ---: |
+| One 8 MiB reply | +8,406,364 |
+| A `PING` on the same connection | +8,396,098 |
+| Five more 8 MiB replies | +16,799,142 |
+| Closing the connection | +5,510 |
+
+None of this is in `barch_output_bytes`, so `maxmemory` sees it but the
+working-memory limits do not. A pool of idle connections that each once read
+a large reply holds up to three times that reply each.
+
+The swap is there so a reply does not allocate a new buffer. The cap keeps
+that for small replies. `vector_stream::clear()` frees a reply buffer over
+64 KiB (`reply_keep_bytes`) instead of keeping it. Smaller ones keep their
+block as before. So a connection keeps at most three 64 KiB buffers.
+
+`test/replykeeptest.py` (`TestReplyKeep`, labels `short` and `memory`) runs
+the same `MGET` on an open connection:
+
+| After | Before the cap | With the cap |
+| --- | ---: | ---: |
+| One 8 MiB reply, then a `PING` | +8,392,902 | +3,005 |
+| Six 8 MiB replies | +16,785,806 | +6,028 |
+| A pipeline of four | +16,785,811 | +6,038 |
+
+A reply over 64 KiB now allocates its buffer each time. Measured 16 December
+2026: the same source built with the cap and with `reply_keep_bytes =
+SIZE_MAX`, four rounds in rotated order, a fresh server each time.
+`redis-benchmark` sent `MGET` of 16 KiB values from 6 clients:
+
+| Reply | With the cap, req/s | Without, req/s | Ratio | p50 with | p50 without | Held without the cap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 KiB | 72,317 | 73,242 | 0.99 | 0.039 ms | 0.039 ms | none |
+| 80 KiB | 38,637 | 35,263 | 1.10 | 0.055 ms | 0.051 ms | +1.6 MB |
+| 256 KiB | 10,279 | 12,413 | 0.83 | 0.099 ms | 0.071 ms | +3.1 MB |
+| 1 MiB | 1,447 | 1,949 | 0.74 | 0.675 ms | 0.451 ms | +12.6 MB |
+| 8 MiB | 169 | 254 | 0.67 | 18.6 ms | 4.2 ms | +100.7 MB |
+
+Medians shown. Spread between rounds was up to 30 percent at 256 KiB and
+1 MiB, so the 80 KiB and 256 KiB rows are within noise of each other. The
+1 MiB and 8 MiB rows are not: the cap costs a quarter to a third of the
+throughput there.
+
+Why a fresh buffer costs that much: `heap::allocator` calls
+`heap::allocate`, which zeroes the whole block. The reply then grows from
+empty by doubling (`charge_and_grow`), so an 8 MiB reply allocates, zeroes and
+copies about 16 MB through about 17 steps. The estimate is from the code;
+no profile was taken. Large blocks come from `mmap`, so
+each one also takes fresh page faults.
+
+Two ways to cut it without keeping the memory, both done (TODO 1112):
+
+- `vector_stream::buf` uses `heap::unzeroed_allocator`. The block is not
+  zeroed when allocated, and `resize()` leaves new bytes alone. Every
+  writer fills what it claims.
+- A reply buffer records `last_large`, the bytes its last reply over the
+  cap wrote. The next growth past 64 KiB reserves that size in one step.
+  An overshoot maps pages it never touches, and `clear()` frees it.
+
+Four builds, four rounds in rotated order. Medians in requests/s:
+
+| Reply   | Cap alone | No zero | Size hint | Both | Both / cap |
+|---------|-----------|---------|-----------|------|------------|
+| 32 KiB  | 72,606    | 72,720  | 72,374    | 71,583 | 0.99 |
+| 80 KiB  | 36,915    | 34,010  | 37,753    | 36,735 | 1.00 |
+| 256 KiB | 8,930     | 8,610   | 8,790     | 9,718  | 1.09 |
+| 1 MiB   | 1,444     | 1,501   | 1,686     | 1,586  | 1.10 |
+| 8 MiB   | 157       | 213     | 197       | 230    | 1.46 |
+
+At 8 MiB, p50 fell from 18.8 ms to 8.5 ms. The earlier run without the
+cap gave 1.50x the cap. So both together win back nearly all of it.
+Below 1 MiB the rounds spread too wide to tell the builds apart.
+

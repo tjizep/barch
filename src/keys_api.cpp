@@ -537,7 +537,9 @@ int SET(caller& call,const arg_t& argv) {
     // collection from an ordinary key reliably, which the prefix probe cannot do: a plain
     // key is itself a composite split on a separator, so `SET "1.1 b"` matched the prefix
     // of `{1.1, a}` and deleted it. See TODO 53
-    if (spec.nx || spec.xx) {
+    // GET takes this path too: it copies the old value before the write, and that
+    // copy is reserved under the lock - TODO 1105
+    if (spec.nx || spec.xx || spec.get) {
         // NX and XX never reached storage: key_options carries no such flag and the
         // key_spec conversion drops them, so both were parsed and then ignored, and a
         // SET NX would happily overwrite a key that was already there. The test the
@@ -553,6 +555,7 @@ int SET(caller& call,const arg_t& argv) {
                 if (cl->is_compressed()) {
                     vt = dictionary::decompress(art::space_of(existing), vt);
                 }
+                barch::work::need(barch::work::string_bytes(vt.size));
                 previous.assign(vt.chars(), vt.size);
                 had_previous = true;
             }
@@ -709,6 +712,8 @@ int _APPEND(caller& call, const arg_t& argv, bool pre) {
             ov = dictionary::decompress(art::space_of(n), ov); // the decompression may fail (perhaps panic because format is broken)
         }
         r += ov.size;// the decompressed length is used
+        // room for the joined value before anything is written - TODO 1105
+        barch::work::need(ov.size + v.size);
 
         // threadsafe, non-re-entrant, faster
         thread_local heap::vector<uint8_t> s;
@@ -823,6 +828,9 @@ int SETRANGE(caller& call, const arg_t& argv) {
             reply = call.push_ll(0);
             return;
         }
+
+        // room for the spliced value before anything is written - TODO 1105
+        barch::work::need(std::max<size_t>(ov.size, (size_t) offset + v.size));
 
         // threadsafe, non-re-entrant, as _APPEND does
         thread_local heap::vector<uint8_t> s;
@@ -945,11 +953,11 @@ int GETDEL(caller& call, const arg_t& argv) {
         auto cl = n.const_leaf();
         auto vt = cl->get_value();
         if (cl->is_compressed()) {
-            auto d = dictionary::decompress(art::space_of(n), vt);
-            held.assign(d.chars(), d.size);
-        } else {
-            held.assign(vt.chars(), vt.size);
+            vt = dictionary::decompress(art::space_of(n), vt);
         }
+        // room for the copy before the key changes - TODO 1105
+        barch::work::need(barch::work::string_bytes(vt.size));
+        held.assign(vt.chars(), vt.size);
         had = true;
         t->remove(converted.get_value());
     });
@@ -1020,11 +1028,11 @@ int GETEX(caller& call, const arg_t& argv) {
         auto cl = n.const_leaf();
         auto vt = cl->get_value();
         if (cl->is_compressed()) {
-            auto d = dictionary::decompress(art::space_of(n), vt);
-            held.assign(d.chars(), d.size);
-        } else {
-            held.assign(vt.chars(), vt.size);
+            vt = dictionary::decompress(art::space_of(n), vt);
         }
+        // room for the copy before the key changes - TODO 1105
+        barch::work::need(barch::work::string_bytes(vt.size));
+        held.assign(vt.chars(), vt.size);
         had = true;
         if (!change) {
             return;
@@ -1351,11 +1359,11 @@ int GETSET(caller& call, const arg_t& argv) {
             auto cl = n.const_leaf();
             auto ov = cl->get_value();
             if (cl->is_compressed()) {
-                auto d = dictionary::decompress(art::space_of(n), ov);
-                previous.assign(d.chars(), d.size);
-            } else {
-                previous.assign(ov.chars(), ov.size);
+                ov = dictionary::decompress(art::space_of(n), ov);
             }
+            // room for the copy before the key changes - TODO 1105
+            barch::work::need(barch::work::string_bytes(ov.size));
+            previous.assign(ov.chars(), ov.size);
             had = true;
         }
         t->insert(read_where(opts, t), converted.get_value(), v, true, fc);
@@ -1411,6 +1419,8 @@ int MSETNX(caller& call, const arg_t& argv) {
     ++statistics::set_ops;
     if (argv.size() < 3 || (argv.size() % 2) == 0)
         return call.wrong_arity();
+    // room for the encoded keys before any lock or write - TODO 1104
+    barch::work::need_for_args(argv);
     barch::sharded_store store(call.kspace());
     bool any_present = false;
     /*
@@ -1554,6 +1564,8 @@ static int move_value(barch::sharded_store& store, art::value_type from,
             return;
         }
         auto cl = n.const_leaf();
+        // room for the copy below before the destination changes - TODO 1104
+        barch::work::need(barch::work::string_bytes(cl->get_value().size));
         art::key_options opts = cl->options();
         // the bytes are copied out before anything is written, because writing to the
         // destination can move or free the leaf being read when both are on one shard
@@ -1682,6 +1694,8 @@ int COPY(caller& call, const arg_t& argv) {
         if (replace || st->search(ct.get_value()).null()) {
             auto cl = n.const_leaf();
             art::key_options opts = cl->options();
+            // room for the copy before the other space changes - TODO 1105
+            barch::work::need(barch::work::string_bytes(cl->get_value().size));
             std::string value(cl->get_value().chars(), cl->get_value().size);
             auto fc = [&](const art::node_ptr &) -> void {};
             st->insert(opts, ct.get_value(), art::value_type{value}, true, fc);
@@ -1730,6 +1744,8 @@ int MOVE(caller& call, const arg_t& argv) {
     }
     auto cl = n.const_leaf();
     art::key_options opts = cl->options();
+    // room for the copy before either space changes - TODO 1105
+    barch::work::need(barch::work::string_bytes(cl->get_value().size));
     std::string value(cl->get_value().chars(), cl->get_value().size);
     auto fc = [&](const art::node_ptr &) -> void {};
     st->insert(opts, converted.get_value(), art::value_type{value}, true, fc);
@@ -1902,6 +1918,8 @@ int MSET(caller& call, const arg_t& argv) {
             return call.push_error(too_large_message());
         }
     }
+    // room for the encoded keys before the first pair is written - TODO 1104
+    barch::work::need_for_args(argv);
     for (size_t n = 1; n < argv.size(); n += 2) {
         auto k = argv[n];
         auto v = argv[n + 1];
@@ -2275,7 +2293,9 @@ static int compress_one(caller& call, const arg_t& argv, bool compress) {
         }
 
         // the compressor hands back a buffer it reuses, and insert runs after
-        // the tree has moved things around, so take a copy first
+        // the tree has moved things around, so take a copy first. Its room is
+        // reserved before the key changes - TODO 1105
+        barch::work::need(out.size);
         heap::vector<uint8_t> held(out.bytes, out.bytes + out.size);
         art::key_options options;
         options.set_expiry(cl->expiry_ms());

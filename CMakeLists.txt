@@ -3270,6 +3270,95 @@ else()
         set_tests_properties(TestWorkingSet PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # phase 5: a reply that fails part way leaves no second reply inside it - TODO 1103
+        add_test(NAME TestReplyFraming
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/replyframingtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestReplyFraming PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # phase 5: storage growth is not request work - TODO 1116
+        add_test(NAME TestStorageWork
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/storageworktest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestStorageWork PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # phase 5: a write that runs out of heap fails whole - TODO 1117
+        add_test(NAME TestHeapFail
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/heapfailtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestHeapFail PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # a space with keys may not switch ordered - TODO 1121
+        add_test(NAME TestOrderedSwitch
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/orderedswitchtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestOrderedSwitch PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # phase 5: a woken blocked pop that runs out of heap - TODO 1118
+        add_test(NAME TestWakeFail
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/wakefailtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestWakeFail PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # ZPOPMAX walks down with previous() over every node type - TODO 1117
+        add_test(NAME TestZpopMax
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/zpopmaxtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestZpopMax PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # phase 5: a write refused its working memory leaves the old state - TODO 1104
+        add_test(NAME TestWriteReserve
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/writereservetest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestWriteReserve PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # phase 6: rounds on one server with a SAVE beside each; work and reply
+        # bytes clear and call counts match after every round - TODO 1107
+        add_test(NAME TestMemoryRounds
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/memory_baseline.py
+                        ${CMAKE_BINARY_DIR}/barchd --cases mixed get set --rounds 3 --save
+                        --iterations 100 --output ${CMAKE_BINARY_DIR}/memory-rounds.json
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestMemoryRounds PROPERTIES FIXTURES_SETUP memory_rounds)
+
+        # the compare's verdicts on made-up runs - TODO 1113
+        add_test(NAME TestMemoryCompareSelf
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/memorycomparetest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestMemoryCompareSelf PROPERTIES LABELS "short")
+
+        # TestMemoryRounds' output against test/memory-limits.json - TODO 1113.
+        # Heap peaks and settled used_memory are ranges, so this has its own
+        # label and stays out of `memory`, which holds exact checks only.
+        # `ctest -L memory_ranges` runs TestMemoryRounds first through the fixture.
+        add_test(NAME TestMemoryCompare
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/memory_compare.py
+                        ${CMAKE_BINARY_DIR}/memory-rounds.json
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestMemoryCompare PROPERTIES LABELS "memory_ranges"
+                FIXTURES_REQUIRED memory_rounds)
+
+        # a SAVE with nothing written maps no arena pages - TODO 1108
+        add_test(NAME TestSaveMapping
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/savemappingtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestSaveMapping PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # a connection frees a reply buffer over 64 KiB once it is sent - TODO 1110
+        add_test(NAME TestReplyKeep
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/replykeeptest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestReplyKeep PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # names that look like numbers keep their bytes - TODO 952
         add_test(NAME TestNumericName
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/numericnametest.py
@@ -3877,6 +3966,24 @@ else()
                 # an overdue key is gone before the sweep takes it - TODO 980
                 TestOverdueKeys
                 PROPERTIES LABELS short)
+
+        # Memory stability phase 6: the exact accounting, result and cleanup
+        # checks, run on each change with `ctest -L memory` - TODO 1107. These
+        # assert exact counts and results only. Ranges that depend on the host
+        # live in test/memory_baseline.py. The label is appended, so a test
+        # keeps "short" too. The barch_env fixture pulls in the venv install
+        # tests, which need the network. Add `-FA barch_env` to skip them when
+        # the venv is current.
+        foreach (_barch_memory_test
+                TestMemoryPeak TestScratchContainers TestRespInfoMemory
+                TestMemClients TestWorkingSet TestReplyFraming TestWriteReserve
+                TestMemoryRounds TestSaveMapping
+                TestReplyKeep TestMemoryCompareSelf TestStorageWork TestHeapFail
+                TestWakeFail)
+            if (TEST ${_barch_memory_test})
+                set_property(TEST ${_barch_memory_test} APPEND PROPERTY LABELS memory)
+            endif ()
+        endforeach ()
 
     endif ()
 endif ()
@@ -4551,10 +4658,11 @@ if (BUILD_TESTING OR TEST_OD)
             endif ()
             set_tests_properties(${_t} PROPERTIES
                     ENVIRONMENT "${_env}"
-                    FIXTURES_REQUIRED barch_env
                     # a hung test should fail, not hold the run open for the
                     # 1500s ctest allows by default
                     TIMEOUT 600)
+            # append: TestMemoryCompare also requires memory_rounds - TODO 1113
+            set_property(TEST ${_t} APPEND PROPERTY FIXTURES_REQUIRED barch_env)
             list(FIND _barch_serial_tests ${_t} _serial)
             if (NOT _serial EQUAL -1)
                 set_tests_properties(${_t} PROPERTIES RESOURCE_LOCK legacy_ports)

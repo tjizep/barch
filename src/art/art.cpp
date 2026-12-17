@@ -9,6 +9,7 @@
 #include "../dictionary_compressor.h"
 #include "../../external/include/valkeymodule.h"
 #include "../statistics.h"
+#include "../memory_measurement.h"
 #include "../logical_allocator.h"
 #include "../keys.h"
 #include "../lzr_log.h"
@@ -175,6 +176,15 @@ static bool extend_trace_max
 static thread_local art::trace_list scratch_trace{};
 static art::node_ptr inner_lower_bound(art::trace_list &trace, const art::tree *t, art::value_type key);
 static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_type key);
+// No memory inside a command: rethrow, so the command fails with an error and
+// does not read a missing key or a skipped erase as the answer. Outside a
+// command nothing above would catch it, so log it as before - TODO 1117.
+static void no_memory(const std::exception& e, const char* file, int line) {
+    if (barch::measurement::scope::current) throw;
+    barch::err({e.what(), file, line});
+    ++statistics::exceptions_raised;
+}
+
 art::node_ptr art::search(const art::tree *t, art::value_type key) {
     ++statistics::get_ops;
     try {
@@ -188,6 +198,8 @@ art::node_ptr art::search(const art::tree *t, art::value_type key) {
             return al;
         }
 
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -253,6 +265,8 @@ bool art::update(tree *t, value_type key,
         }
 
 
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -714,8 +728,10 @@ static bool decrement_trace(const art::node_ptr &root, art::trace_list &trace) {
     while (!trace.empty() && last_el(trace) == last_el(trace).parent->first_index()) {
         trace.pop_back();
     }
+    // nothing comes before the first key. It went back to the first key, so a
+    // walk down from it saw that key again - TODO 1117
     if (trace.empty()) {
-        return extend_trace_min(root, trace);
+        return false;
     }
     auto &last = last_el(trace);
     trace.back() = decrement_te(last);
@@ -734,6 +750,8 @@ art::node_ptr art::lower_bound(const art::tree *t, art::value_type key) {
         if (!al.null()) {
             return al;
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -783,6 +801,8 @@ int art::range(const art::tree *t, art::value_type key, art::value_type key_end,
                 }
             } while (increment_trace(t->root, tl));
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -820,6 +840,8 @@ int art::range(const tree *t, value_type key, value_type key_end, LeafCallBack c
                 }
             } while (increment_trace(t->root, tl));
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -863,6 +885,8 @@ art::node_ptr art::find(const tree* t, value_type key) {
             n = n->get_child(at);
             depth++;
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -897,6 +921,8 @@ art::iterator::iterator(barch::shard_ptr t, value_type unfiltered_key) : t(t) {
         } else {
             c = t->get_tree_size() == 1 ? lb : last_node(tl);
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -1273,6 +1299,8 @@ art::node_ptr art::minimum(const art::tree *t) {
         auto l = inner_minimum(t->root);
         if (l.null()) return nullptr;
         return l;
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -1289,6 +1317,8 @@ art::node_ptr art::maximum(const art::tree *t) {
         auto l = inner_maximum(t->root);
         if (l.null()) return nullptr;
         return l;
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -1743,6 +1773,8 @@ void art::erase(art::tree *t, art::value_type key, const art::NodeResult &fc) {
                 fc(l);
             free_node(l);
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -1819,6 +1851,8 @@ int art::iter(art::tree *t, art::CallBack cb, void *data) {
             return -1;
         }
         return recursive_iter(t->root, cb, data);
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -1908,6 +1942,8 @@ int art::iter_prefix(art::tree *t, art::value_type key, art::CallBack cb, void *
             n = find_child(n, key[depth]);
             depth++;
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -2107,6 +2143,8 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
             barch::err({"a value match in", t->name, "skipped", n,
                         "compressed values it could not read"});
         }
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;
@@ -2152,6 +2190,8 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
 
                 return true;
             });
+    } catch (const std::bad_alloc& e) {
+        no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
         barch::err({e.what(), __FILE__, __LINE__});
         ++statistics::exceptions_raised;

@@ -46,6 +46,9 @@
 #include "rpc/restarter.h"
 #include "rpc/redis_parser.h"
 
+// TODO 1121: the switch moves no key, so only an empty space switches
+static const char* ordered_refused = "ERR the key space holds keys; ordered switches only an empty one";
+
 extern "C" {
 #include "../external/include/valkeymodule.h"
 }
@@ -74,7 +77,7 @@ static size_t save(caller& call) {
          list the dependants
     - `KSPACE MERGE {depend[e|a]nt key space} [TO {source key space name}]`
       Merge a dependent named key space to its sources or any other random key space
-    - `KSPACE OPTION [SET|GET] ORDERED [ON|OFF]` sets the current key space to ordered or unordered, option is saved in key space shards
+    - `KSPACE OPTION [SET|GET] ORDERED [ON|OFF]` sets the current key space to ordered or unordered, option is saved in key space shards. Refused while the space holds keys
     - `KSPACE OPTION [SET|GET] LRU [ON|OFF|VOLATILE]` sets the current key space to evict lru
     - `KSPACE OPTION [SET|GET] RANDOM [ON|OFF|VOLATILE]` sets the current key space to evict randomly
     - `KSPACE OPTION GET FOREIGN|MISSING_TTL|FOREIGN_TIMEOUT|FOREIGN_QUERY_TIMEOUT|FOREIGN_INFLIGHT|FOREIGN_POOL_MAX_AGE` reports the foreign-source options read when the space was built. SET of those names is a syntax error.
@@ -336,9 +339,9 @@ int KSPACE(caller& call, const arg_t& argv) {
         barch::sharded_store store(spc);
         ks_unique ul(spc);
         if (parser.name == "ORDERED") {
-            bool on = parser.value == "ON";
-            spc->opt_ordered_keys = on;
-            store.each_shard([on](const barch::shard_ptr& shrd) { shrd->opt_ordered_keys = on; });
+            // refused while the space holds keys; ul holds every latch - TODO 1121
+            if (!barch::set_space_ordered(spc, parser.value == "ON", true))
+                return call.push_error(ordered_refused);
             return call.push_simple("OK");
         }
         if (parser.name == "HYBRID") {
@@ -655,18 +658,15 @@ int KSOPTIONS(caller& call, const arg_t& argv) {
     if (argv.size() != 3)
         return call.wrong_arity();
     if (argv[1] == "SET") {
+        // refused while the space holds keys - TODO 1121
         if (argv[2] == "UNORDERED") {
-            auto spc = call.kspace();
-            spc->opt_ordered_keys = false;
-            barch::sharded_store store(spc);
-            store.each_shard([](const barch::shard_ptr& shard) { shard->opt_ordered_keys = false; });
+            if (!barch::set_space_ordered(call.kspace(), false))
+                return call.push_error(ordered_refused);
             return call.push_simple("OK");
         }
         if (argv[2] == "ORDERED") {
-            auto spc = call.kspace();
-            spc->opt_ordered_keys = true;
-            barch::sharded_store store(spc);
-            store.each_shard([](const barch::shard_ptr& shard) { shard->opt_ordered_keys = true; });
+            if (!barch::set_space_ordered(call.kspace(), true))
+                return call.push_error(ordered_refused);
             return call.push_simple("OK");
         }
         if (argv[2] == "HYBRID") {

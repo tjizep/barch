@@ -35,21 +35,23 @@ static std::atomic<int64_t> counter = art::now() * 1000000;
 
 static thread_local composite cmd_ZADD_q1;
 static thread_local composite cmd_ZADD_qindex;
+/*
+ * Set up on a thread's first sorted set query. A namespace scope thread_local
+ * whose set up throws calls std::terminate. This one filled a heap set of free
+ * ids, so a failed allocation there stopped the server - TODO 1118. A mask
+ * takes no heap.
+ */
 struct query_pool {
+    static_assert(max_queries_per_call <= 64);
     composite query[max_queries_per_call]{};
-    heap::unordered_set<size_t> available{};
-
-    query_pool() {
-        for (size_t i = 0; i < max_queries_per_call; i++) {
-            available.insert(i);
-        }
-    }
+    uint64_t used = 0;
 
     size_t create() {
-        if (!available.empty()) {
-            size_t r = *available.begin();
-            available.erase(r);
-            return r;
+        for (size_t i = 0; i < max_queries_per_call; i++) {
+            if (!(used & (uint64_t{1} << i))) {
+                used |= uint64_t{1} << i;
+                return i;
+            }
         }
         abort();
     }
@@ -62,10 +64,10 @@ struct query_pool {
     }
 
     void release(size_t id) {
-        if (available.contains(id)) {
+        if (id >= max_queries_per_call || !(used & (uint64_t{1} << id))) {
             abort();
         }
-        available.insert(id);
+        used &= ~(uint64_t{1} << id);
     }
 };
 
@@ -296,6 +298,8 @@ int ZADD(caller& call, const arg_t &argv) {
     if (key_ok(key) != 0) {
         return call.push_null();
     }
+    // room for the member and score keys before any write - TODO 1104
+    barch::work::need_for_args(argv);
 
     barch::sharded_store kstore(call.kspace());
     // a name already holding a plain value, a list or a hash is not an ordered set to add
@@ -460,39 +464,53 @@ int ZREM(caller& call, const arg_t& argv) {
     query q1, qmember;
     q1->create(art::ts_ordered_map, {container});
     qmember->create(art::ts_ordered_map, {IX_MEMBER, container});
+    /*
+     * Find every member first, then remove. A lookup can run out of memory. When
+     * that happened between removes, the error came back with some members gone
+     * and the rest still there. Now a failure in the first pass leaves the set as
+     * it was. The removes only free, and a free does not fail - TODO 1117.
+     *
+     * The iterator is a lower bound, so a member that is not there lands on the
+     * member after it. Each lookup checks it found the key it asked for. Without
+     * that check, `ZREM k missing present` removed the wrong member.
+     */
+    heap::vector<uint8_t> keys;
+    std::vector<std::pair<uint32_t, uint32_t>, heap::allocator<std::pair<uint32_t, uint32_t>>> found;
+    auto keep = [&](art::value_type k) {
+        keys.insert(keys.end(), k.bytes, k.bytes + k.size);
+        return (uint32_t) k.size;
+    };
     for (size_t n = 2; n < argv.size(); ++n) {
         auto mem = argv[n];
-
         if (key_ok(mem) != 0) {
             r |= call.push_null();
             ++responses;
             continue;
         }
-
         auto member = conversion::convert(mem);
         qmember->push(member);
         art::value_type wanted = qmember->create();
-        art::iterator byscore(t, wanted);
-        if (byscore.ok()) {
-            auto kscore = byscore.key();
-            // the iterator is a lower bound, so a member that is not there lands on
-            // whichever member comes after it. Two things went wrong with that: the walk
-            // broke out of the whole loop rather than skipping the one member, so
-            // `ZREM k missing present` removed nothing and answered 0; and the key it
-            // landed on was never checked against the one asked for, so the member that
-            // happened to be next could be removed in place of the one that was not there
-            if (kscore == wanted) {
-                auto fkmember = byscore.value();
-                t->remove(fkmember);
-                if (byscore.remove()) {
-                    ++removed;
-                }
+        ++responses;
+        auto leaf = t->search(wanted);
+        if (!leaf.null() && leaf.is_leaf) {
+            auto l = leaf.const_leaf();
+            if (!l->is_tomb() && !l->deleted() && !l->expired()) {
+                const uint32_t mk = keep(wanted);
+                found.emplace_back(mk, keep(l->get_value()));
             }
         }
         qmember->pop(1);
-        ++responses;
     }
-
+    size_t at = 0;
+    for (const auto& [mk, sk] : found) {
+        const art::value_type member_key{(const char*) keys.data() + at, mk};
+        const art::value_type score_key{(const char*) keys.data() + at + mk, sk};
+        at += mk + sk;
+        t->remove(score_key);
+        if (t->remove(member_key)) {
+            ++removed;
+        }
+    }
     return call.push_ll(removed);
 }
 int cmd_ZREM(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -998,6 +1016,10 @@ static int zrange(caller& call, barch::shard_ptr t, const art::zrange_spec &spec
                 }
                 if (!pushed && spec.REMOVE) // scheduled for removal
                 {
+                    // room for this entry before it is built. Nothing is removed until
+                    // all are collected, so a refusal here changes nothing - TODO 1105
+                    barch::work::need(sizeof(ordered_keys) +
+                                      2 * (member.size + encoded_number.size + 32));
                     composite score_key, member_key;
                     score_key.create(art::ts_ordered_map, {container, encoded_number, member});
                     // fyi: member key means lex key
@@ -1186,6 +1208,13 @@ int ZRANGESTORE(caller& call, const arg_t& argv) {
     // the source lock is let go above, before this one is taken, so the two are
     // never held together and there's no order to get wrong. Clearing and filling
     // the destination happen under one lock - TODO 463
+    if (barch::work::checking()) {
+        // room for a member key and a score key per row before the old destination
+        // is cleared, as ZOPER reserves - TODO 1105
+        uint64_t bytes = 0;
+        for (const auto& row : rows) bytes += 2 * (row.first.size() + sizeof(double) + 16);
+        barch::work::need(bytes);
+    }
     auto t = kstore.write_locked(dest);
     store_ordered(t, dest, [&](auto&& visit) {
         for (const auto& [id, score] : rows) visit(art::value_type{id}, score);
@@ -1560,6 +1589,15 @@ static int ZOPER(
         // The inputs were read above, each under its own lock and none of them still
         // held, so this is the only lock taken here. Clearing and filling happen under
         // it together - TODO 463
+        if (barch::work::checking()) {
+            // room for a member key and a score key per member before the old
+            // destination is cleared - TODO 1104
+            uint64_t bytes = 0;
+            for_each_sorted([&](art::value_type id, double) {
+                bytes += 2 * (id.size + sizeof(double) + 16);
+            });
+            barch::work::need(bytes);
+        }
         auto t = kstore.write_locked(store);
         store_ordered(t, store, for_each_sorted);
         (void) removal;
@@ -1723,6 +1761,10 @@ int ZREMRANGEBYSCORE(caller& call, const arg_t& argv) {
         if (open_max && sc == hi) continue;
         auto mem = v.sub(prefix.size + numeric_key_size,
                          v.size - prefix.size - numeric_key_size);
+        // room for this entry before it is copied. Nothing is removed until all are
+        // collected, so a refusal here changes nothing - TODO 1105
+        barch::work::need(sizeof(scored) + barch::work::string_bytes(enc.size) +
+                          barch::work::string_bytes(mem.size));
         doomed.push_back({std::string(enc.chars(), enc.size),
                           std::string(mem.chars(), mem.size)});
     }
@@ -2081,9 +2123,48 @@ static bool refuse_if_not_zset(caller& call, barch::sharded_store& store, art::v
 struct zpopped {
     std::string member;
     std::string score;
+    // the two keys to remove: the score ordered key and the member index
+    std::string key, index;
 };
 
-/** pop up to count members from one set already locked on t. false when it was empty */
+/*
+ * Visit up to count members of one set, smallest or largest first, and change
+ * nothing. f gets each score key and returns false to stop.
+ *
+ * Each step opens a new iterator on the key just seen and steps once, as the
+ * old pop did with one iterator per member. Going down leans on previous(),
+ * which was wrong on node48 and node256 until TODO 1117: ZPOPMAX of 600 gave
+ * w599 five times. test/zpopmaxtest.py covers each node type.
+ */
+template<class F>
+static void walk_zpop(const barch::shard_ptr& t, art::value_type lower, art::value_type upper,
+                      bool want_max, int64_t count, F&& f) {
+    heap::vector<uint8_t> at;
+    for (int64_t n = 0; n < count; ++n) {
+        art::iterator i(t, n ? art::value_type{at.data(), at.size()} : (want_max ? upper : lower));
+        if (want_max) {
+            // the first iterator sits past the set, or nowhere when the set is last
+            if (!n && !i.ok()) i.last();
+            else i.previous();
+        } else if (n) {
+            i.next();
+        }
+        if (!i.ok()) break;
+        auto v = i.key();
+        if (!v.starts_with(lower) || v.size < lower.size + numeric_key_size) break;
+        if (!f(v)) break;
+        at.assign(v.bytes, v.bytes + v.size);
+    }
+}
+
+/**
+ * copy up to count members from one set already locked on t. false when it was empty
+ *
+ * A pop copies, replies, makes room for the reply, then removes with remove_popped.
+ * The first three can run out of memory and change nothing. The removes only free,
+ * and a free does not fail. The pop used to remove before it replied, so a failed
+ * reply lost the members - TODO 1117, 1118.
+ */
 static bool zmpop_one(const barch::shard_ptr& t, art::value_type name,
                       bool want_max, int64_t count,
                       heap::std_vector<zpopped>& out) {
@@ -2091,41 +2172,60 @@ static bool zmpop_one(const barch::shard_ptr& t, art::value_type name,
     query lq, uq;
     auto lower = lq->create(art::ts_ordered_map, {container}, false);
     auto upper = uq->create(art::ts_ordered_map, {container, art::ts_end});
-    for (int64_t n = 0; n < count; ++n) {
-        art::iterator i(t, want_max ? upper : lower);
-        art::value_type v{};
-        if (!want_max) {
-            if (!i.ok()) break;
-            v = i.key();
-            if (!v.starts_with(lower)) break;
-        } else {
-            if (!i.ok()) {
-                i.last();
-                if (!i.ok()) break;
-            }
-            v = i.key();
-            if (!v.starts_with(lower)) {
-                i.previous();
-                if (!i.ok()) break;
-                v = i.key();
-            }
-            if (!v.starts_with(lower)) break;
-        }
-        if (v.size < lower.size + numeric_key_size) break;
+    const size_t start = out.size();
+    walk_zpop(t, lower, upper, want_max, count, [&](art::value_type v) {
         auto encoded_number = v.sub(lower.size, numeric_key_size);
         auto member = v.sub(lower.size + numeric_key_size);
         zpopped one;
         one.member.assign(member.chars(), member.size);
         one.score.assign(encoded_number.chars(), encoded_number.size);
-        // the index first, then the score key: ZPOPMIN used to leave the index behind
+        one.key.assign(v.chars(), v.size);
         composite member_key;
-        member_key.create(art::ts_ordered_map,
-                          {IX_MEMBER, container, art::value_type{one.member}});
-        t->remove(member_key.create());
-        if (!i.remove()) break;
+        auto ix = member_key.create(art::ts_ordered_map,
+                                    {IX_MEMBER, container, art::value_type{one.member}});
+        one.index.assign(ix.chars(), ix.size);
         out.push_back(std::move(one));
+        return true;
+    });
+    return out.size() > start;
+}
+
+/** remove what zmpop_one copied, once its reply is made - TODO 1118 */
+static void remove_popped(caller& call, const barch::shard_ptr& t, const heap::std_vector<zpopped>& popped) {
+    call.reply_room();
+    // the index first, then the score key: ZPOPMIN used to leave the index behind
+    for (auto& one : popped) {
+        t->remove(art::value_type{one.index});
+        t->remove(art::value_type{one.key});
     }
-    return !out.empty();
+}
+
+/*
+ * The bytes zmpop_one copies out for up to count members, reserved before it removes
+ * any - TODO 1105. It walks the same members as the pop and only reads. The woken
+ * callbacks don't call it: nothing there catches a throw.
+ */
+static void need_for_zpop(const barch::shard_ptr& t, art::value_type name,
+                          bool want_max, int64_t count) {
+    if (!barch::work::checking()) [[likely]]
+        return;
+    auto container = conversion::convert(name);
+    query lq, uq;
+    auto lower = lq->create(art::ts_ordered_map, {container}, false);
+    auto upper = uq->create(art::ts_ordered_map, {container, art::ts_end});
+    uint64_t bytes = 0;
+    walk_zpop(t, lower, upper, want_max, count, [&](art::value_type v) {
+        auto member = v.sub(lower.size + numeric_key_size);
+        composite member_key;
+        auto ix = member_key.create(art::ts_ordered_map, {IX_MEMBER, container, member});
+        bytes += sizeof(zpopped) +
+                 barch::work::string_bytes(member.size) +
+                 barch::work::string_bytes(numeric_key_size) +
+                 barch::work::string_bytes(v.size) +
+                 barch::work::string_bytes(ix.size);
+        return true;
+    });
+    barch::work::need(bytes);
 }
 
 // whether zmpop_one would find a member, taking nothing
@@ -2196,10 +2296,9 @@ static int zpop_flat(caller& call, const arg_t& argv, bool want_max) {
         }
     }
     heap::std_vector<zpopped> popped;
-    {
-        auto t = kstore.write_locked(k);
-        zmpop_one(t, k, want_max, count, popped);
-    }
+    auto t = kstore.write_locked(k);
+    need_for_zpop(t.ptr(), k, want_max, count);
+    zmpop_one(t, k, want_max, count, popped);
     // with a count it is a list of pairs, which RESP3 nests; without, one flat
     // pair - TODO 948
     const bool list = argv.size() == 3;
@@ -2211,6 +2310,7 @@ static int zpop_flat(caller& call, const arg_t& argv, bool want_max) {
         call.end_pair(list);
     }
     call.end_array();
+    remove_popped(call, t, popped);
     return call.ok();
 }
 
@@ -2336,8 +2436,10 @@ static int zmpop(caller& call, const arg_t& argv, bool blocking) {
             t = spc->get(name);
         }
         heap::std_vector<zpopped> popped;
+        need_for_zpop(t, name, want_max, count);
         if (zmpop_one(t, name, want_max, count, popped)) {
             reply_zmpop(call, name, popped);
+            remove_popped(call, t, popped);
             return call.ok();
         }
         if (blocking) {
@@ -2358,6 +2460,7 @@ static int zmpop(caller& call, const arg_t& argv, bool blocking) {
                     heap::std_vector<zpopped> popped;
                     if (zmpop_one(t, name, want_max, count, popped)) {
                         reply_zmpop(cc, name, popped);
+                        remove_popped(cc, t, popped);
                         return;
                     }
                 }
@@ -2432,8 +2535,10 @@ static int bzpop(caller& call, const arg_t& argv, bool want_max) {
             t = spc->get(name);
         }
         heap::std_vector<zpopped> popped;
+        need_for_zpop(t, name, want_max, 1);
         if (zmpop_one(t, name, want_max, 1, popped)) {
             reply_bzpop(call, name, popped.front());
+            remove_popped(call, t, popped);
             return call.ok();
         }
         blocks.emplace_back(name.to_string(), t->get_shard_number());
@@ -2452,6 +2557,7 @@ static int bzpop(caller& call, const arg_t& argv, bool want_max) {
                     heap::std_vector<zpopped> popped;
                     if (zmpop_one(t, name, want_max, 1, popped)) {
                         reply_bzpop(cc, name, popped.front());
+                        remove_popped(cc, t, popped);
                         return;
                     }
                 }
@@ -2858,6 +2964,9 @@ int ZREMRANGEBYRANK(caller& call, const arg_t& argv) {
         auto sc = v.sub(prefix.size, numeric_key_size);
         auto mem = v.sub(prefix.size + numeric_key_size,
                          v.size - prefix.size - numeric_key_size);
+        // as ZREMRANGEBYSCORE: reserved as collected, before anything is removed
+        barch::work::need(sizeof(scored) + barch::work::string_bytes(sc.size) +
+                          barch::work::string_bytes(mem.size));
         found.push_back({std::string(sc.chars(), sc.size),
                          std::string(mem.chars(), mem.size)});
         ai.next();

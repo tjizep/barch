@@ -653,6 +653,15 @@ namespace barch {
     /** the opens of a dropped decorated name, 0 if it was never dropped - TODO 945 */
     uint64_t opens_since_drop(const std::string& space_name);
     void all_spaces(const std::function<void(const std::string& name, const barch::key_space_ptr&)>& cb );
+    /**
+     * Sets a space ordered or unordered - TODO 1121. A space that holds a key is
+     * refused: the switch moves no key, and a space with keys in both indexes
+     * freed leaves the tree still used. Asking for what the space already is
+     * succeeds, keys or not. `latched` says the caller holds every shard's
+     * latch; otherwise this takes them, shared, so no write lands between the
+     * check and the switch. False when refused.
+     */
+    bool set_space_ordered(const key_space_ptr& spc, bool on, bool latched = false);
 
 } // barch
 template<typename Locker>

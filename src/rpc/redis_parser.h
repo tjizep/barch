@@ -265,8 +265,14 @@ namespace redis {
         writep(io, CRLF);
     }
 
+    /**
+     * Writes v as it is held. Each element of an array is a wrapped_variable_t. It
+     * was cast to a Variable, which copied it and everything under it, so writing a
+     * reply allocated - TODO 1118. A pop that wrote then replied lost its values
+     * when that failed.
+     */
     template<typename TS>
-    inline void rwrite(TS& io, const Variable& v, int protocol = 2) {
+    inline void rwrite_var(TS& io, const variable_t& v, int protocol) {
         switch (v.index()) {
             case var_bool:
                 rwrite_bool(io, *std::get_if<bool>(&v), protocol);
@@ -289,7 +295,9 @@ namespace redis {
             case var_array:
             case var_map:
             case var_set: {
-                const auto &a = v.elements();
+                const auto &a = v.index() == var_map ? std::get<map_t>(v).items
+                              : v.index() == var_set ? std::get<set_t>(v).items
+                              : std::get<heap::vector<wrapped_variable_t>>(v);
                 // a map counts pairs, not elements, and both fall back to a flat array
                 // on RESP2 - which is exactly how RESP2 has always carried them
                 if (resp3(protocol) && v.index() == var_map) {
@@ -300,7 +308,7 @@ namespace redis {
                     rwrite_header(io, '*', a.size());
                 }
                 for (const auto& el: a) {
-                    rwrite(io, (const Variable&) el, protocol);
+                    rwrite_var(io, el.var, protocol);
                 }
             }
                 break;
@@ -313,6 +321,11 @@ namespace redis {
             default:
                 break;
         }
+    }
+
+    template<typename TS>
+    inline void rwrite(TS& io, const Variable& v, int protocol = 2) {
+        rwrite_var(io, static_cast<const variable_t&>(v), protocol);
     }
 
     template<typename TS>

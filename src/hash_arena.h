@@ -1122,6 +1122,16 @@ namespace arena {
             if (cow == nullptr) {
                 return;
             }
+            // a write or a growth sets a flag; with none set, main needs no
+            // change and must not grow to the CoW size - TODO 1108
+            bool written = false;
+            for (size_t i = 0; i < modified.size() && !written; i++) {
+                written = modified.test(i);
+            }
+            if (!written) {
+                drop_cow();
+                return;
+            }
             alloc_main(cow_size);
             for (size_t i = 0; i < modified.size(); i++) {
                 if (modified.test(i)) {

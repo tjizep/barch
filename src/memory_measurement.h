@@ -53,8 +53,22 @@ struct scope {
     uint64_t reserved = 0;
     static constexpr uint64_t explicit_bit = uint64_t{1} << 63;
     uint64_t id = 0, live = 0, peak = 0, allocated = 0, scratch_written = 0;
+    // test only: the heap block number that fails, and blocks so far - TODO 1117
+    uint64_t fail_at = 0, blocks = 0;
 
-    explicit scope(command& result) : result(&result), budget(work::inherit_current) { current = this; }
+    explicit scope(command& result)
+        : result(&result), budget(work::inherit_current), fail_at(work::take_heap_fail()) { current = this; }
+
+    // True when this block should fail as if memory ran out.
+    static bool test_fail() noexcept {
+        auto* s = current;
+        if (!s || !s->fail_at) [[likely]]
+            return false;
+        if (++s->blocks != s->fail_at)
+            return false;
+        work::heap_failures.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     explicit scope(work::handle owner) noexcept : result(nullptr), budget(std::move(owner)) { enter(); }
     // The caller keeps `owner` alive and unchanged until the scope ends.
     scope(const work::handle& owner, work::borrow_t b) noexcept : result(nullptr), budget(owner, b) { enter(); }

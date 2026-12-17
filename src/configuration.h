@@ -285,6 +285,8 @@ namespace barch {
 
     // whether this thread holds config_mutex. No shard latch is taken under it - TODO 847
     bool config_held_by_this_thread();
+    // why the last set on this thread was refused, or empty; reading clears it - TODO 1121
+    std::string take_configuration_refusal();
 
     uint64_t get_max_scan_iterators();
 

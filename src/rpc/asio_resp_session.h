@@ -273,7 +273,9 @@ namespace barch {
                     }
                     waiter_deadline = 0;
                     measurement::scope resumed(parked_budget);
+                    caller.reply_room_out = &stream;
                     int r = caller.call_blocks();
+                    caller.reply_room_out = nullptr;
                     // the waiter looked and there was nothing for it. Stay parked: the
                     // blocks are still on the caller, but call_unblock took this session
                     // out of the key's list when it woke us, so it has to go back in.
@@ -286,12 +288,18 @@ namespace barch {
                         add_caller_blocks();
                         return;
                     }
-                    write_result(caller, stream, r);
+                    const auto at = stream.tellp();
+                    if (!write_result(caller, stream, r))
+                        lose_reply(stream, at);
                     erase_blocks();
                     pass_the_turn(woken_space, woken_shard, woken_by);
                     // the reply has to be out before anything else starts writing, so
                     // the rest of an interrupted batch waits on this one completing
                     send(stream);
+                    if (reply_lost.load(std::memory_order_relaxed)) {
+                        close_when_sent();      // TODO 1115
+                        return;
+                    }
                     when_sent([this, self]() {
                         resume_after_blocks();
                     });
@@ -336,20 +344,66 @@ namespace barch {
             }
             return true;
         }
+        /*
+         * A failed reply is cut back to `at`, and one error takes its place - TODO
+         * 1103. Writing that error can need the buffer to grow too. When that fails,
+         * the command has no reply the server can send. Anything after it would be
+         * read as its reply, so the session sends what came before and closes - TODO
+         * 1115. False then. BARCH_TEST_FAULT=no_room_for_error fails the error write.
+         */
         template<typename Stream>
-        static void write_result(rpc_caller& local_caller, Stream& local_stream, int32_t r) {
+        static bool replace_with_error(Stream& s, size_t at, const char* why) noexcept {
+            s.truncate(at);
+            try {
+                if (barch::test::knob("no_room_for_error"))
+                    throw std::bad_alloc();
+                redis::rwrite(s, error{why});
+                return true;
+            } catch (...) {
+                s.truncate(at);
+                return false;
+            }
+        }
+        /** the error write in write_result: false when even the error has no room */
+        template<typename Stream>
+        static bool write_error(Stream& s, const std::string& why) noexcept {
+            const auto at = s.tellp();
+            try {
+                redis::rwrite(s, error{why});
+                return true;
+            } catch (...) {
+                s.truncate(at);
+                return false;
+            }
+        }
+        /** false when the reply was lost: see replace_with_error */
+        template<typename Stream>
+        [[nodiscard]] static bool write_result(rpc_caller& local_caller, Stream& local_stream, int32_t r) noexcept {
             if (r < 0) {
                 // a failed call is a call error for monitoring - the rpc_caller
                 // catch already bumped exceptions_raised, this is the reply-side
                 // half of the same event. See TODO 391.
                 ++statistics::repl::request_errors;
-                if (!local_caller.errors.empty())
-                    redis::rwrite(local_stream, error{local_caller.errors[0]});
-                else
-                    redis::rwrite(local_stream, error{"null error"});
+                // The call wrote its reply before it failed. A second reply would
+                // pair every later reply with the wrong request. A write that sent
+                // +OK has committed, so its reply stays - TODO 1103.
+                if (local_caller.reply_sent)
+                    return true;
+                return write_error(local_stream, local_caller.errors.empty()
+                                                     ? std::string("null error") : local_caller.errors[0]);
             } else if (!local_caller.reply_sent) {
-                redis::rwrite(local_stream, local_caller.results, local_caller.get_protocol());
+                // An array can fail part way when the buffer cannot grow. None of it
+                // has gone out yet, so cut it and send one error - TODO 1103.
+                const auto at = local_stream.tellp();
+                try {
+                    redis::rwrite(local_stream, local_caller.results, local_caller.get_protocol());
+                } catch (const std::exception& e) {
+                    ++statistics::exceptions_raised;
+                    ++statistics::repl::request_errors;
+                    return replace_with_error(local_stream, at, e.what());
+                }
             }
+            return true;
         }
 
         struct asynch_call_context {
@@ -525,6 +579,8 @@ namespace barch {
             std::string fn_space;
             key_space_ptr old_spc;
             bool should_reset_space = false;
+            // where this command's reply starts in the batch's buffer - TODO 1103
+            const auto reply_at = ostream.tellp();
             try {
                 /*
                  * The space this connection chose went: DROP or UNLOAD - TODO 945. Its
@@ -654,16 +710,18 @@ namespace barch {
                             asynch_calls.push_back(ctx);
                         } else {
                             caller.reply_out = &ostream;
+                            caller.reply_room_out = &ostream;
                             int32_t r = 0;
                             {
                                 read_defer_scope defer(caller);
                                 r = caller.call(params, fn->call);
                             }
                             caller.reply_out = nullptr;
+                            caller.reply_room_out = nullptr;
                             if (caller.take_read_deferred())
                                 defer_read(fn->call, params, asynch_calls);
-                            else if (!caller.has_blocks())
-                                write_result<Stream>(caller, ostream, r);
+                            else if (!caller.has_blocks() && !write_result<Stream>(caller, ostream, r))
+                                lose_reply(ostream, reply_at);
                         }
                     } else {
                         redis::rwrite(ostream, error{"unknown command"});
@@ -706,16 +764,18 @@ namespace barch {
 
                         barch::measurement::scope memory(ic->second.memory);
                         caller.reply_out = &ostream;
+                        caller.reply_room_out = &ostream;
                         int32_t r = 0;
                         {
                             read_defer_scope defer(caller);
                             r = caller.call(params,f);
                         }
                         caller.reply_out = nullptr;
+                        caller.reply_room_out = nullptr;
                         if (caller.take_read_deferred())
                             defer_read(f, params, asynch_calls);
-                        else if (!caller.has_blocks())
-                            write_result<Stream>(caller, ostream, r);
+                        else if (!caller.has_blocks() && !write_result<Stream>(caller, ostream, r))
+                            lose_reply(ostream, reply_at);
 
                         //ic->second.total_nanos += nanos(current);
 
@@ -723,7 +783,11 @@ namespace barch {
                 }
             }catch (std::exception& e) {
                 caller.reply_out = nullptr;
-                redis::rwrite(ostream, error{e.what()});
+                caller.reply_room_out = nullptr;
+                // Drop any part of this command's reply, so the error is its only
+                // reply. Earlier replies in the batch stay - TODO 1103.
+                if (!replace_with_error(ostream, reply_at, e.what()))
+                    lose_reply(ostream, reply_at);
             }
             if (should_reset_space)
                 caller.set_kspace(old_spc); // return to old value
@@ -881,7 +945,10 @@ namespace barch {
                         publish_query();
                         if (!parked) {
                             send(stream);
-                            continue_reading();
+                            if (reply_lost.load(std::memory_order_relaxed))
+                                close_when_sent();      // TODO 1115
+                            else
+                                continue_reading();
                         }
 
                     }catch (std::exception& e) {
@@ -908,7 +975,14 @@ namespace barch {
                          * not 0, and no read is coming. let_go tells the collector.
                          */
                         barch::err({"error", e.what()});
-                        redis::rwrite(stream, error{std::string("Protocol error: ") + e.what()});
+                        // the connection closes anyway, so a full buffer just goes
+                        // without this error - TODO 1115
+                        const auto at = stream.tellp();
+                        try {
+                            redis::rwrite(stream, error{std::string("Protocol error: ") + e.what()});
+                        } catch (...) {
+                            stream.truncate(at);
+                        }
                         send(stream);
                         when_sent([this, self]() {
                             std::error_code ignored;
@@ -1248,7 +1322,7 @@ namespace barch {
                     std::vector<redis::string_param_t> hp(h.begin(), h.end());
                     auto arguments = std::move(held_charge);
                     run_params(stream, hp, asynch_calls);
-                    if (caller.has_blocks())
+                    if (caller.has_blocks() || reply_lost.load(std::memory_order_relaxed))
                         break;
                     continue;
                 }
@@ -1273,7 +1347,7 @@ namespace barch {
                     break;
                 }
                 run_params(stream, params, asynch_calls);
-                if (caller.has_blocks())
+                if (caller.has_blocks() || reply_lost.load(std::memory_order_relaxed))
                     break;
                 // replies have backed up: leave the rest where it is until they
                 // drain - TODO 490. continue_reading picks it up
@@ -1283,6 +1357,9 @@ namespace barch {
                     break;
                 }
             }
+            // nothing after a lost reply runs or is answered - TODO 1115
+            if (reply_lost.load(std::memory_order_relaxed))
+                return false;
             if (!asynch_calls.empty()) {
                 auto batch = std::make_shared<heap::vector<asynch_call_context_ptr>>(
                     std::move(asynch_calls));
@@ -1351,7 +1428,9 @@ namespace barch {
             // kept past the erase in case the waiter parks again - TODO 745, 874
             auto running = caller.parked_running;
             erase_blocks();
+            caller.reply_room_out = &stream;
             int r = caller.call_blocks();
+            caller.reply_room_out = nullptr;
             /*
              * A CALLF whose wait ran out: its job still runs, on this session's Luau
              * state. It was told to stop, and the session waits for it to end - TODO
@@ -1366,9 +1445,15 @@ namespace barch {
                 add_caller_blocks();
                 return;
             }
-            write_result(caller, stream, r);
+            const auto at = stream.tellp();
+            if (!write_result(caller, stream, r))
+                lose_reply(stream, at);
             auto self(this->shared_from_this());
             send(stream);
+            if (reply_lost.load(std::memory_order_relaxed)) {
+                close_when_sent();      // TODO 1115
+                return;
+            }
             when_sent([this, self]() {
                 resume_after_blocks();
             });
@@ -1718,6 +1803,7 @@ namespace barch {
                     if (park::batch_after_write(ok, false) == park::after_write::stop) return;
                 }
                 auto fn = barch_functions->find(ctx->cn); // not `ic`: that is a member
+                const auto reply_at = ctx->stream.tellp();
                 if (fn != barch_functions->end()) {
                     barch::measurement::scope memory(fn->second.memory);
                     auto current = now();
@@ -1728,8 +1814,8 @@ namespace barch {
                         r = ctx->caller.call(ctx->params, fn->second.call);
                     // a call that registered a block has no answer yet, exactly as on
                     // the synchronous path - the reply is written when it resolves
-                    if (!ctx->caller.has_blocks())
-                        write_result<vector_stream>(ctx->caller, ctx->stream, r);
+                    if (!ctx->caller.has_blocks() && !write_result<vector_stream>(ctx->caller, ctx->stream, r))
+                        lose_reply(ctx->stream, reply_at);
                     note_command_nanos(fn->second, nanos(current));
                 } else if (ctx->f) {
                     // a stored function: it is not in the table, so the context carries
@@ -1737,8 +1823,8 @@ namespace barch {
                     int32_t r = ctx->caller.call(ctx->params, ctx->f);
                     if (ctx->caller.take_read_deferred())
                         r = ctx->caller.call(ctx->params, ctx->f);
-                    if (!ctx->caller.has_blocks())
-                        write_result<vector_stream>(ctx->caller, ctx->stream, r);
+                    if (!ctx->caller.has_blocks() && !write_result<vector_stream>(ctx->caller, ctx->stream, r))
+                        lose_reply(ctx->stream, reply_at);
                 }
                 bool blocked = ctx->caller.has_blocks();
                 // what the call encoded for the socket, sent now that it holds nothing -
@@ -1761,6 +1847,17 @@ namespace barch {
                     const auto next = park::batch_after_write(written, blocked);
                     if (next == park::after_write::stop)
                         return;         // the client is gone, and write_then let it go
+                    // a reply had no room, not even for its error. The replies before
+                    // it are out, the rest of the batch is dropped - TODO 1115. This can
+                    // be a worker, so the socket is shut on its own thread
+                    if (reply_lost.load(std::memory_order_relaxed)) {
+                        post_home([this, self]() {
+                            std::error_code ignored;
+                            socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+                            let_go.store(true, std::memory_order_release);
+                        });
+                        return;
+                    }
                     if (next == park::after_write::park) {
                         /*
                          * On the socket's thread, as a park from the read handler is -
@@ -1872,6 +1969,33 @@ namespace barch {
         // collector only drops its reference, so anything still out keeps the
         // session alive - TODO 489, and stream_wait sets it too - TODO 496
         std::atomic<bool> let_go{false};
+        /*
+         * A command's reply could not be written, not even as an error - TODO 1115.
+         * Nothing more is run or answered: the replies before it go out, then the
+         * connection closes. Set on a worker for an asynchronous call.
+         */
+        std::atomic<bool> reply_lost{false};
+        template<typename Stream>
+        void lose_reply(Stream& s, size_t at) {
+            s.truncate(at);
+            if (!reply_lost.exchange(true, std::memory_order_acq_rel)) {
+                ++statistics::repl::request_errors;
+                try {
+                    barch::err({"closing client", std::to_string(id), "- no room for a reply, not even an error"});
+                } catch (...) {
+                    // the log needs memory too. The close does not
+                }
+            }
+        }
+        /** shut the socket once what send() has is out: the client is let go */
+        void close_when_sent() {
+            auto self(this->shared_from_this());
+            when_sent([this, self]() {
+                std::error_code ignored;
+                socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+                let_go.store(true, std::memory_order_release);
+            });
+        }
         /**
          * The server is stopping and the socket's thread has stopped with it, so
          * nothing queued will go out. A worker waiting for it would wait out the

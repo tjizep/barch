@@ -2178,6 +2178,14 @@ bool barch::shard::hash_erase(logical_address lad) {
     return h.size() == s - 1;
 }
 
+/**
+ * The new leaf is made before the old one is touched. A replace then writes the
+ * new address into the old slot: the key bytes, and so the hash, are the same.
+ * It used to free the old leaf first, and a failed make_leaf lost the key. A
+ * new leaf the set can't take is freed, not leaked. A rehash that fails after
+ * the place leaves the key stored and the set valid, so the write stands -
+ * TODO 1120.
+ */
 bool barch::shard::hash_insert(const key_options &options, value_type key, value_type value, bool update, const NodeResult &fc) {
     if (over_memory_limit()) {
         ++statistics::oom_avoided_inserts;
@@ -2185,38 +2193,54 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
     }
     ++inserts;
     ++statistics::insert_ops;
-    decltype(h)::claim room;
-    auto i = h.find_for_insert(key_query{key}, room);
-    if (i != h.end()) {
-        if (update) {
-            auto n = i->node(this);
-            leaf *dl = n.modify_leaf();
-            fc(n);
-            if (art::is_leaf_direct_replacement(dl, value, options))
-            {
-
-                dl->set_value(value);
-                dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
-                options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
-                dl->set_compressed(options.is_compressed());
-                last_leaf_added = n;
-                ++statistics::keys_replaced;
-                return false;
-            }
-            node_ptr old = logical_address{i->addr,this};
-            h.erase(i);
-            old.free_from_storage();
-            ++statistics::keys_replaced;
-            room = {};  // the erase changed the set, so the claim is stale
-        }else {
+    if (auto i = h.find(key_query{key}); i != h.end()) {
+        if (!update) {
             return false;
         }
-    }else {
-        ++statistics::new_keys_added;
+        auto n = i->node(this);
+        leaf *dl = n.modify_leaf();
+        fc(n);
+        if (art::is_leaf_direct_replacement(dl, value, options)) {
+            dl->set_value(value);
+            dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
+            options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
+            dl->set_compressed(options.is_compressed());
+            last_leaf_added = n;
+            ++statistics::keys_replaced;
+            return false;
+        }
     }
+    // test only: heap_fail counts the leaf as one heap block - TODO 1120
+    if (measurement::scope::test_fail())
+        throw std::bad_alloc();
     node_ptr l = this->make_leaf(key, value, options);
     l.l()->set_hashed();
-    h.insert_claimed(room, l);
+    // found again: making the leaf may have changed the set
+    decltype(h)::claim room;
+    hashed_key* i = nullptr;
+    try {
+        i = h.find_for_insert(key_query{key}, room);
+    } catch (...) {
+        l.free_from_storage();
+        throw;
+    }
+    if (i != h.end()) {
+        node_ptr old = logical_address{i->addr, this};
+        *i = l;
+        old.free_from_storage();
+        ++statistics::keys_replaced;
+        return true;
+    }
+    ++statistics::new_keys_added;
+    try {
+        h.insert_claimed(room, l);
+    } catch (...) {
+        const hashed_key* at = h.find(key_query{key});
+        if (at == h.end() || at->addr != hashed_key{l}.addr) {
+            l.free_from_storage();
+            throw;
+        }
+    }
     return true;
 }
 
@@ -2933,7 +2957,12 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
     // tree size when ordered (hybrid included), hash size when unordered.
     // size+h.size() double-counts hybrid and makes every update look like a new key.
     size_t before = opt_ordered_keys ? size.load(std::memory_order_relaxed) : h.size();
-    if (options.is_hashed() && !hybrid_active()) {
+    /*
+     * The shard's own flag, read under the latch, picks the index - TODO 1121.
+     * The caller's is_hashed() was read before the latch, and a switch of an
+     * empty space in between put the key in the index the space no longer reads.
+     */
+    if (!opt_ordered_keys) {
         hash_insert(options, key, value, update, fc);   // counts its own
     }else {
         // a modification for save_due. This path calls art::insert directly

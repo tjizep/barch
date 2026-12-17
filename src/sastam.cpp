@@ -78,6 +78,7 @@ uint64_t heap::random_range(uint64_t lower, uint64_t upper) {
 static inline void *allocate_block(size_t size, bool zeroed) {
     const size_t extra = padding + check_size + sizeof(uint64_t);
     if (!size || size > SIZE_MAX - extra) return nullptr;
+    if (barch::measurement::scope::test_fail()) [[unlikely]] return nullptr;
     barch::measurement::scope::pending reservation(size);
     void *r = nullptr;
     if (use_malloc == 1) {
@@ -104,6 +105,15 @@ static inline void *allocate_block(size_t size, bool zeroed) {
 }
 
 void *heap::allocate(size_t size) {
+    return allocate_block(size, true);
+}
+
+void *heap::allocate_unzeroed(size_t size) {
+    return allocate_block(size, false);
+}
+
+void *heap::allocate_storage(size_t size) {
+    barch::work::explicit_buffer storage;
     return allocate_block(size, true);
 }
 

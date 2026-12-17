@@ -140,7 +140,12 @@ for cnt in range(1,5):
     assert(r.execute_command("SPACES OPTION GET ORDERED"))
     assert(r.execute_command("SPACES OPTION GET LRU") == False)
     r.execute_command("SPACES OPTION GET RANDOM")
-    r.execute_command("SPACES OPTION SET ORDERED OFF")
+    # the space holds keys, so it may not switch - TODO 1121
+    try:
+        r.execute_command("SPACES OPTION SET ORDERED OFF")
+        assert False, "ORDERED OFF with keys was not refused"
+    except redis.exceptions.ResponseError as e:
+        assert "holds keys" in str(e)
     r.execute_command("SPACES OPTION SET ORDERED ON")
     r.execute_command("SPACES OPTION SET LRU ON")
     r.execute_command("SPACES OPTION SET LRU OFF")

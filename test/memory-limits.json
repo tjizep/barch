@@ -1,0 +1,29 @@
+{
+  "about": [
+    "Limits for test/memory_compare.py - TODO 1113. Set 16-12-2026 from three",
+    "runs of memory_baseline.py --rounds 5 --save, Release, shared 16-thread host.",
+    "Heap peaks count from the second round. They were exact across runs, so the",
+    "limit is the value seen, except ZUNION of 4,100 members (678,424 to 715,939).",
+    "settled_growth_bytes: settled used_memory above the first round. mixed grew",
+    "up to 9,662. zunion 4100 replies about 57 KB, under the 64 KiB reply cap,",
+    "so each of a connection's three reply buffers may keep one; which ones grow",
+    "depends on timing (59,150 with a SAVE, 121,884 without). Its limit is three",
+    "buffers at the cap plus the usual 32 KiB."
+  ],
+  "build_type": "Release",
+  "settled_growth_bytes": 32768,
+  "cases": {
+    "get 32 128": {"heap_peak_bytes": {"get": 0, "save": 748}},
+    "set 32 128": {"heap_peak_bytes": {"set": 0, "save": 748}},
+    "mixed 32 128": {"heap_peak_bytes": {"get": 0, "set": 0, "save": 748}},
+    "zunion 32": {"heap_peak_bytes": {"zunion": 4896, "save": 748}},
+    "zunion 4100": {"heap_peak_bytes": {"zunion": 800000, "save": 748},
+                    "settled_growth_bytes": 229376},
+    "sorted 32": {"heap_peak_bytes": {"zrange": 5968, "zscan": 2099, "zinter": 2688,
+                                      "zinterstore": 5904, "zdiff": 2688, "zdiffstore": 4368,
+                                      "zunionstore": 5616, "save": 748}},
+    "batch 32 128": {"heap_peak_bytes": {"mget": 3328, "mset": 3072, "save": 748}},
+    "batch 128 128": {"heap_peak_bytes": {"mget": 13312, "mset": 12288, "save": 748}},
+    "batch 32 512": {"heap_peak_bytes": {"mget": 3328, "mset": 3072, "save": 748}}
+  }
+}

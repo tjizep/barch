@@ -1,4 +1,11 @@
-"""Phase 2: measure ordinary requests against disposable local barchd instances."""
+"""Phase 2: measure ordinary requests against disposable local barchd instances.
+
+Phase 6 (TODO 1107): --rounds repeats the timed work on one server and --save runs
+a SAVE beside each round. After each round the queues have drained, so the runner
+asserts exact values: tracked work and pending reply bytes are back where they
+started, and each command ran as often as the round sent it. Memory and timing are
+recorded per round, not asserted, because they depend on the host.
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -43,7 +50,9 @@ def server(binary, protocol, profile):
                                  '--no-save-on-exit'], cwd=cwd, stdout=log, stderr=log, env=env)
         try:
             scale.wait_for_port(tcp, proc=proc)
-            with redis.Redis(host=HOST, port=tcp, protocol=protocol, socket_timeout=10) as r:
+            # No read timeout: redis-py 8 resends a timed out command on a new connection.
+            with redis.Redis(host=HOST, port=tcp, protocol=protocol, socket_timeout=None,
+                             retry=None) as r:
                 assert r.ping()
                 # Read through a separate descriptor so the server keeps its file position.
                 startup = Path(log.name).read_text(errors='replace')
@@ -220,7 +229,17 @@ def snapshot(r, pid):
     return result
 
 
-def measure(binary, name, count, size, iterations, profile):
+def expected_calls(name, clients, iterations):
+    """The exact command counts one round of a point case sends, or None."""
+    if name not in ('get', 'set', 'mixed'):
+        return None
+    sets = sum(1 for c in range(clients) for i in range(iterations)
+               if name == 'set' or (name == 'mixed' and (i + c) % 4 == 0))
+    gets = clients * iterations - sets
+    return {k: v for k, v in (('set', sets), ('get', gets)) if v}
+
+
+def measure(binary, name, count, size, iterations, profile, rounds=1, save=False):
     clients = 4 if name == 'mixed' else 1
     with server(binary, 3 if name == 'resp3' else 2, profile) as (r, cwd, startup, pid), ExitStack() as stack:
         info = dict(line.split(':', 1) for line in r.execute_command('INFO SERVER').decode().splitlines()
@@ -234,8 +253,12 @@ def measure(binary, name, count, size, iterations, profile):
         settings['compression'] = r.config_get('compression')['compression']
         settings.update(r.config_get('*work_bytes'))
         operation = prepare(name, r, stack, cwd, count, size)
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=clients))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=clients + save))
         barrier = threading.Barrier(clients, timeout=30)
+        saver = None
+        if save:
+            saver = stack.enter_context(redis.Redis(host=HOST, port=r.connection_pool.connection_kwargs['port'],
+                                                    socket_timeout=None, retry=None))
 
         def run(client):
             samples = []
@@ -247,29 +270,67 @@ def measure(binary, name, count, size, iterations, profile):
                 samples.append(time.perf_counter_ns() - t)
             return start, time.perf_counter_ns(), samples
 
+        def background():
+            barrier.wait()
+            reply = saver.execute_command('SAVE')
+            assert reply in (b'OK', True), reply
+
         def warm(client):
             barrier.wait()
             for i in range(10):
                 operation(i + client)
 
         list(pool.map(warm, range(clients)))
+        # The saver joins only the timed rounds. The closures read this name when they run.
+        barrier = threading.Barrier(clients + save, timeout=30)
         # Prime the reporting connection's own reply buffer before taking the baseline.
         snapshot(r, pid)
         before = snapshot(r, pid)
-        r.execute_command('CONFIG RESETSTAT')
-        runs = list(pool.map(run, range(clients)))
-        after = snapshot(r, pid)
-        stats = {k[8:]: v for k, v in r.info('commandstats').items()
-                 if k not in ('cmdstat_info', 'cmdstat_config', 'cmdstat_client')}
-        if name not in ('http', 'websocket'):
-            assert stats, name
-        samples = sorted(t for _, _, times in runs for t in times)
-        elapsed = max(end for _, end, _ in runs) - min(start for start, _, _ in runs)
+        expected = expected_calls(name, clients, iterations)
+        per_round, samples, spans = [], [], []
+        for number in range(rounds):
+            r.execute_command('CONFIG RESETSTAT')
+            jobs = [pool.submit(run, c) for c in range(clients)]
+            if save:
+                jobs.append(pool.submit(background))
+            # Every client has read its last reply and SAVE has returned: the round is drained.
+            runs = [j.result() for j in jobs][:clients]
+            after = snapshot(r, pid)
+            stats = {k[8:]: v for k, v in r.info('commandstats').items()
+                     if k not in ('cmdstat_info', 'cmdstat_config', 'cmdstat_client')}
+            if name not in ('http', 'websocket'):
+                assert stats, name
+            # Exact checks. Charges taken during the round are gone once it drains.
+            for key in ('barch_work_bytes', 'barch_output_bytes'):
+                if key in before:
+                    assert after[key] == before[key], (name, number, key, before[key], after[key])
+            if expected is not None:
+                calls = {k: stats[k]['calls'] for k in expected if k in stats}
+                assert calls == expected, (name, number, calls, expected)
+            if save:
+                assert stats['save']['calls'] == 1, (name, number, stats.get('save'))
+            times = sorted(t for _, _, ts in runs for t in ts)
+            span = max(end for _, end, _ in runs) - min(start for start, _, _ in runs)
+            samples += times
+            spans.append(span)
+            per_round.append(dict(
+                round=number, ops_per_s=round(len(times) * 1e9 / span, 1),
+                median_us=round(statistics.median(times) / 1000, 1),
+                p99_us=round(times[math.ceil(.99 * len(times)) - 1] / 1000, 1),
+                heap_peak_bytes={k: v['heap_peak_bytes'] for k, v in stats.items()
+                                 if isinstance(v, dict) and 'heap_peak_bytes' in v},
+                settled={k: after[k] for k in ('used_memory', 'used_memory_rss', 'barch_work_bytes',
+                                               'barch_output_bytes', 'barch_work_peak_bytes',
+                                               'barch_output_peak_bytes', 'rss_high_water')
+                         if k in after}))
+        samples.sort()
         result = dict(case=name, clients=clients,
-                      operations=len(samples), ops_per_s=round(len(samples) * 1e9 / elapsed, 1),
+                      operations=len(samples), ops_per_s=round(len(samples) * 1e9 / sum(spans), 1),
                       median_us=round(statistics.median(samples) / 1000, 1),
                       p99_us=round(samples[math.ceil(.99 * len(samples)) - 1] / 1000, 1),
                       before=before, after=after, commands=stats)
+        if rounds > 1 or save:
+            result.update(rounds=per_round, save=save)
         if name not in ('luau', 'wasm', 'http', 'websocket', 'queue'):
             result['entries'] = count
         if name not in ('zunion', 'sorted'):
@@ -284,9 +345,11 @@ def main():
     parser.add_argument('--cases', nargs='+', choices=(*CASES, 'wasm'), default=CASES)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--profile', action='store_true', help='run barchd under glibc libmemusage; affects timings')
+    parser.add_argument('--rounds', type=int, default=1, help='timed rounds on one server, checked after each')
+    parser.add_argument('--save', action='store_true', help='run a SAVE beside each timed round')
     args = parser.parse_args()
-    if not __debug__ or args.iterations < 1:
-        parser.error('enable assertions and run at least one iteration')
+    if not __debug__ or args.iterations < 1 or args.rounds < 1:
+        parser.error('enable assertions and run at least one iteration and one round')
     binary = args.binary.resolve()
     report = dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                   platform=platform.platform(), redis_py=redis.__version__, results=[])
@@ -298,7 +361,8 @@ def main():
             shapes += [(4100, 128)]
         for count, size in shapes:
             profile = {} if args.profile else None
-            settings, row = measure(binary, case, count, size, args.iterations, profile)
+            settings, row = measure(binary, case, count, size, args.iterations, profile,
+                                    args.rounds, args.save)
             if args.profile:
                 row['glibc_heap'] = profile
             assert report.setdefault('server', settings) == settings

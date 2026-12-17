@@ -144,6 +144,7 @@ alignas(Alignment) std::atomic<uint64_t> statistics::zstd_bytes = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::wasm_bytes = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::luau_deadline_checks = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::use_after_free_tracked = 0;
+alignas(Alignment) std::atomic<uint64_t> statistics::free_list_drops = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::luau_slices = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::luau_parks = 0;
 alignas(Alignment) std::atomic<uint64_t> statistics::wasm_slices = 0;

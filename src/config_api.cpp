@@ -85,11 +85,16 @@ int CONFIG(caller& call, const arg_t& argv) {
             std::string msg = "cannot set '" + name + "': " + why;
             return call.push_error(msg.c_str());
         }
+        (void)barch::take_configuration_refusal();   // none left from an earlier set
         int r = barch::set_configuration_value(name, argv[3].to_string());
         if (getenv("BARCH_TRACE_CONFIG"))
             fprintf(stderr, "CFGSET '%s' returned %d\n", name.c_str(), r);
         if (r == 0) {
             return call.push_simple("OK");
+        }
+        if (auto why = barch::take_configuration_refusal(); !why.empty()) {
+            std::string msg = "cannot set '" + name + "': " + why;
+            return call.push_error(msg.c_str());
         }
         return call.push_error("could not set configuration value");
     }

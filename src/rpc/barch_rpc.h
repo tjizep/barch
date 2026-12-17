@@ -272,7 +272,7 @@ namespace barch {
             return !error ;
         }
         bool write(const vector_stream &to_send) {
-            return write(to_send.buf);
+            return write(to_send.buf.data(), to_send.buf.size());
         }
         bool write(const uint8_t* data, size_t size) {
             async_write_to( s, asio::buffer(data, size), error);

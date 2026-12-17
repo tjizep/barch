@@ -452,7 +452,9 @@ namespace art {
             unsigned idx = 255;
             auto &dat = nd();
             while (!dat.keys[idx]) idx--;
-            return {dat.keys[idx] - 1, dat.keys[idx]};
+            // the key byte is idx. It answered the slot, so previous() from the last
+            // child started at the wrong byte - TODO 1117
+            return {dat.keys[idx] - 1, (uint8_t) idx};
         }
 
         [[nodiscard]] std::pair<unsigned, uint8_t> first_index() const override {
@@ -503,11 +505,12 @@ namespace art {
             return {{nullptr, nullptr, 256}, false};
         }
 
+        // the child before te: it began at te.k itself, so it answered te, and it
+        // never looked at key byte 0 - TODO 1117
         [[nodiscard]] trace_element previous(const trace_element &te) const override {
-            unsigned uc = te.k, i;
             auto &dat = this->nd();
-            for (; uc > 0; --uc) {
-                i = dat.keys[uc];
+            for (unsigned uc = te.k; uc-- > 0;) {
+                unsigned i = dat.keys[uc];
                 if (i > 0) {
                     return {this, get_child(i - 1), i - 1, (uint8_t) uc};
                 }
@@ -685,8 +688,8 @@ namespace art {
         }
 
         [[nodiscard]] trace_element previous(const trace_element &te) const override {
-            if (!te.child_ix) return {};
-            for (unsigned i = te.child_ix - 1; i > 0; --i) {
+            // down to child 0: it stopped at 1 - TODO 1117
+            for (unsigned i = te.child_ix; i-- > 0;) {
                 // these aren't sparse so shouldn't take long
                 if (has_child(i)) {
                     // because nodes are ordered accordingly

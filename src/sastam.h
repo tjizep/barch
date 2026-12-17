@@ -66,6 +66,13 @@ namespace heap {
     extern std::atomic<uint64_t> luau_allocated;
 
     void *allocate(size_t size);
+    /** like allocate, but the bytes are left as they are - TODO 1112 */
+    void *allocate_unzeroed(size_t size);
+    /**
+     * For storage that outlives the request, such as the key index. maxmemory
+     * governs it, so no request account is charged - TODO 1116.
+     */
+    void *allocate_storage(size_t size);
 
     template<typename T>
     T *allocate(size_t count) {
@@ -527,7 +534,9 @@ namespace heap {
             }
             return *this;
         }
-        small_vector(const small_vector &other) noexcept {
+        // A copy allocates, so it can throw bad_alloc. It was noexcept, and an out of
+        // memory here stopped the server instead of failing the command - TODO 1117.
+        small_vector(const small_vector &other) {
             *this = other;
         }
 
@@ -535,7 +544,7 @@ namespace heap {
             *this = std::move(other);
         }
 
-        small_vector &operator=(const small_vector &other) noexcept {
+        small_vector &operator=(const small_vector &other) {
             content = other.content;
             ssize = other.ssize;
             scontent = other.scontent;
@@ -863,6 +872,70 @@ namespace heap {
     <K
         ,   allocator<K>
     >;
+
+    /**
+     * For a buffer whose writers fill every byte they claim. The block is not
+     * zeroed when it is allocated, and resize() does not zero the new bytes.
+     * A large reply buffer was zeroed twice before it was written - TODO 1112.
+     */
+    template<class T>
+    struct unzeroed_allocator : allocator<T> {
+        typedef T value_type;
+        template<class U> struct rebind { typedef unzeroed_allocator<U> other; };
+        unzeroed_allocator() noexcept = default;
+        template<class U>
+        unzeroed_allocator(const unzeroed_allocator<U> &) noexcept {}
+        template<class U>
+        bool operator==(const unzeroed_allocator<U> &) const noexcept { return true; }
+        template<class U>
+        bool operator!=(const unzeroed_allocator<U> &) const noexcept { return false; }
+        T *allocate(size_t n) const {
+            if (n == 0) return nullptr;
+            if (n > static_cast<size_t>(-1) / sizeof(T)) throw std::bad_array_new_length();
+            void *const pv = heap::allocate_unzeroed(n * sizeof(T));
+            if (!pv) throw std::bad_alloc();
+            return static_cast<T *>(pv);
+        }
+        // default-initialise: a resize() leaves trivial types as they are
+        template<class U>
+        void construct(U *p) noexcept(std::is_nothrow_default_constructible_v<U>) {
+            ::new(static_cast<void *>(p)) U;
+        }
+        template<class U, class... A>
+        void construct(U *p, A &&... a) {
+            ::new(static_cast<void *>(p)) U(std::forward<A>(a)...);
+        }
+    };
+    template<typename K>
+    using unzeroed_vector = std::vector<K, unzeroed_allocator<K> >;
+
+    /**
+     * For containers that hold stored data. Their growth is storage, so it is
+     * not charged to the request that caused it - TODO 1116.
+     */
+    template<class T>
+    struct storage_allocator : allocator<T> {
+        typedef T value_type;
+        template<class U> struct rebind { typedef storage_allocator<U> other; };
+        storage_allocator() noexcept = default;
+        template<class U>
+        storage_allocator(const storage_allocator<U> &) noexcept {}
+        template<class U>
+        bool operator==(const storage_allocator<U> &) const noexcept { return true; }
+        template<class U>
+        bool operator!=(const storage_allocator<U> &) const noexcept { return false; }
+        T *allocate(size_t n) const {
+            if (n == 0) return nullptr;
+            if (n > static_cast<size_t>(-1) / sizeof(T)) throw std::bad_array_new_length();
+            void *const pv = heap::allocate_storage(n * sizeof(T));
+            if (!pv) throw std::bad_alloc();
+            return static_cast<T *>(pv);
+        }
+    };
+    template<typename K>
+    using storage_vector = std::vector<K, storage_allocator<K> >;
+    template<typename K, typename H = std::hash<K>, typename E = std::equal_to<K>>
+    using storage_unordered_set = ankerl::unordered_dense::set<K, H, E, storage_allocator<K> >;
 
 }
 

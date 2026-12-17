@@ -89,6 +89,8 @@ namespace statistics {
      * at 0 unless `use_after_free_check` is on - TODO 812.
      */
     extern std::atomic<uint64_t> use_after_free_tracked;
+    // frees that left a hole unlisted when memory ran out - TODO 1117
+    extern std::atomic<uint64_t> free_list_drops;
     /**
      * Luau calls that used up a slice and went back on the queue, and calls that
      * parked on something that isn't Lua (I/O, a lock). Counted up and never down,

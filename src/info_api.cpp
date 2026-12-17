@@ -323,6 +323,7 @@ int INFO(caller& call, const arg_t& argv) {
         "luau_native_compiled:"+tos(statistics::luau_native_compiled)+"\n"
         "luau_deadline_checks:"+tos(statistics::luau_deadline_checks)+"\n"
         "use_after_free_tracked:"+tos(statistics::use_after_free_tracked)+"\n"
+        "free_list_drops:"+tos(statistics::free_list_drops)+"\n"
         "luau_slices:"+tos(statistics::luau_slices)+"\n"
         "luau_parks:"+tos(statistics::luau_parks)+"\n"
         "wasm_slices:"+tos(statistics::wasm_slices)+"\n"
@@ -377,6 +378,7 @@ int INFO(caller& call, const arg_t& argv) {
         "barch_request_work_peak_bytes:"+tos(barch::work::request_peak.load())+"\n"
         "barch_request_work_over:"+tos(barch::work::request_over.load())+"\n"
         "barch_shared_work_over:"+tos(barch::work::shared_over.load())+"\n"
+        +(barch::test::knob("heap_fail") || barch::test::knob("heap_fail_wake") ? "barch_test_heap_failures:"+tos(barch::work::heap_failures.load())+"\n" : std::string())+
         "barch_cgroup_current_bytes:"+tos(heap::cgroup_current_bytes())+"\n"
         "barch_input_bytes:"+tos(barch::measurement::input.live.load())+"\n"
         "barch_input_peak_bytes:"+tos(barch::measurement::input.peak.load())+"\n"

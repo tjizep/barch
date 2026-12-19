@@ -180,6 +180,12 @@ namespace barch {
         /** the hash index from the leaves, after a rollback - TODO 679 */
         void rebuild_hash_index();
         /*
+         * Test only: counts the tomb leaves and aborts when the count kept on
+         * the tree differs. Runs when BARCH_TEST_CHECK_TOMBS is set, after a
+         * load, a rollback and a defragmented page - TODO 1141.
+         */
+        void check_tomb_count(const char* where);
+        /*
          * The shard a pull source hangs off, published by `depends()` from a
          * session thread and read by the maintenance thread through `sources()`.
          *
@@ -427,6 +433,7 @@ namespace barch {
         node_ptr from_unordered_set(value_type key, size_t h) const;
         /** leaf in this shard only; tombs stay visible. does not walk DEPENDS. */
         node_ptr raw_leaf(value_type key) override;
+        void raw_leaves(const std::function<void(const leaf&)>& cb) override;
         /**
          * A shard with a source that doesn't hold `key` itself takes the source's leaf
          * as it is - TODO 701 - so a write that depends on what was there (INCR, SET GET,
@@ -771,6 +778,11 @@ namespace barch {
         bool remove(value_type key, const NodeResult &fc) final;
         bool tree_remove(value_type key, const NodeResult &fc) final;
         void tree_insert_tomb(const key_options &options, value_type key) final;
+        /**
+         * Writes a tomb under a filtered key, in the hash or the tree, and counts
+         * it once. Every tomb a write makes goes through here - TODO 1141.
+         */
+        void insert_tomb(const key_options &options, value_type key, bool in_hash);
         bool remove(value_type key) final;
         void merge(const shard_ptr& to, merge_options options, const merge_route& route = {}) final;
         void merge(merge_options options) final;
@@ -823,7 +835,7 @@ namespace barch {
             // tree, never both, so the count is the two. It was the hash alone,
             // and DBSIZE missed every container - TODO 1133
             auto total = (opt_ordered_keys ? get_tree_size() : get_hash_size() + get_tree_size()) + src_size;
-            auto tombs = tomb_stones.load(std::memory_order_relaxed);
+            auto tombs = tomb_count();
             if (tombs > total) {
                 throw_exception<std::runtime_error>("invalid tombstone count");
             }

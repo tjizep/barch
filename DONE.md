@@ -52612,3 +52612,227 @@ TestValkeyDiffFuzz's --valkey path, so that test skips under it. Before
 this it skipped there too, by its SKIP line.
 
 Short suite: 200 of 200 pass, none skipped.
+
+## 1083. A mutation testing plan, with a 5-mutant proof run [19-12-2026]
+
+TODO 1137. The plan is `docs/MUTATION-TESTING.md`. Nothing else in the tree
+changed.
+
+Tool: a home-made source mutator, not Mull. The build is gcc 13 and no clang
+is installed, so Mull would need a download. Mull's runner also expects one
+test program per mutant, and here ctest starts barchd from Python.
+
+Each mutant runs in a bwrap overlay of the checkout with the network off. The
+mutant, the build and the venv all land in a scratch upper directory. The real
+tree is never written.
+
+Found on the way, not predicted:
+
+- `TestBarchInstallPy` fails offline. pip's build step fetches setuptools and
+  the venv has none. The installed `_barch.so` is byte-identical to the built
+  one, so the run copies `_barch.so` and `barch.py` into site-packages instead,
+  and runs ctest with `-E '^TestBarchInstallPy$' -FS '.*'`.
+- The coverage data in `cmake-build-coverage` is from 21-11-2026 and no longer
+  matches the source. gcov reports over 100% of lines run for some functions.
+  CI does not keep `coverage.info`. A fresh coverage build is the first step.
+- `hash_only` and `get_size` are in `src/shard.h`. A change there rebuilds 28
+  objects; `src/art/art.h` rebuilds 155. `src/shard.cpp` and
+  `src/art/art.cpp` rebuild 3.
+
+Timings at `dd6b985`: ninja after touching `src/shard.cpp` 24 s. Short suite,
+199 tests at `-j8`, 63 s with all passing. One mutant end to end 60 to 90 s,
+so 40 to 60 an hour.
+
+Proof run, 5 mutants in `barch::shard::load_hash`, short suite only:
+
+- `src/shard.cpp:4060` `!=` to `==`: killed by TestTxLocal.
+- `src/shard.cpp:4063` `> 0` to `>= 0`: killed by TestTxLocal.
+- `src/shard.cpp:4053` `!old_hash_layout()` to `old_hash_layout()`: killed by
+  TestOldHashedFields.
+- `src/shard.cpp:4040` delete `expiry_seen.store(true, ...)`: survived.
+- `src/shard.cpp:4034` delete `tomb_stones.fetch_add(1, ...)`: survived.
+
+The two survivors look like missing tests for reload then revive a tombstone,
+and reload then expire a TTL key. They were not run against the full suite.
+
+The driver (`run_mutants.py`, `ov.sh`) and `results.tsv` are in the session
+notes folder under `mutation-proof/`, outside the repository.
+
+## 1084. Both proof-run survivors survive the full suite [19-12-2026]
+
+TODO 1138. Ran a full-suite baseline and the two TODO 1137 survivors in the
+offline overlay: `ctest -E '<three pip tests>' -FS '.*' -j8 --timeout 600`,
+372 tests, no stop on failure.
+
+- Baseline: 371 of 372 pass in 145 s. TestForeignMysql fails.
+- `src/shard.cpp:4040`, `expiry_seen.store` deleted: same as the baseline.
+  Survived.
+- `src/shard.cpp:4034`, `tomb_stones.fetch_add` deleted: TestForeignMysql and
+  TestForeignPostgres fail. Survived.
+
+TestForeignPostgres was not a kill. It failed with `FOREIGN timeout`. Run
+alone, it fails both with and without the mutant. Both foreign tests need a
+database on 127.0.0.1, which the overlay's unshared network hides. The
+baseline pass of TestForeignPostgres was luck.
+
+Not predicted: the full suite takes 145 s, only about 2.3 times the short
+suite's 63 s. A full-suite mutant costs about 170 s end to end, about 20 an
+hour. The plan in `docs/MUTATION-TESTING.md` now says so, and says how to treat
+the foreign tests.
+
+Both survivors are real gaps. Missing tests: save a tombstone in an unordered
+space, reload, and write that key again; save a key with a TTL, reload, and
+check that it expires. No TODO is filed for them yet.
+
+The driver is `full_run.py` in the session notes folder under
+`mutation-proof/`.
+
+## 1085. A SET over a hashed tomb takes it off the count; a test for tombs across a load [19-12-2026]
+
+TODO 1139. Asked for a test that kills the TODO 1138 mutant: `load_hash`
+without `tomb_stones.fetch_add` (`src/shard.cpp:4034`).
+
+The test is `test/tombreloadtest.py`, registered as TestTombReload (short). It
+uses an unordered space with the `fake` foreign source. Three misses leave
+three empty tombs in the hash, beside one SET key. It saves and restarts, then
+checks DBSIZE, a SET over a reloaded tomb, and a DEL.
+
+Not predicted: the test failed on the unchanged code, and the restart had
+nothing to do with it. In an unordered space, a SET over a hashed tomb left
+`tomb_stones` one too high. DBSIZE missed the key, and after a DEL every DBSIZE
+in the space threw `invalid tombstone count`. SET NX did the same. Ordered
+spaces were right, because `art::insert` calls `erase_tomb` before it replaces
+a leaf. `hash_insert` didn't. Any unordered space with a foreign source could
+hit this, since every cached miss is a hashed tomb.
+
+Fix: `hash_insert` calls `erase_tomb(dl)` on the leaf it replaces
+(`src/shard.cpp`, TODO 1139 comment).
+
+Checked in the offline overlay:
+- unchanged code: the test fails 1 check and then throws on DBSIZE
+- fix: all 13 checks pass; unordered and ordered spaces give the same DBSIZE
+  after each step, SET NX included
+- fix plus the mutant: 5 checks fail, so the test kills the mutant
+- fix, short suite: 200 of 200 pass
+- fix, full suite: 371 of 373 pass. TestForeignMysql and TestForeignPostgres
+  fail, as they do without the fix, because the overlay has no database.
+
+The real `cmake-build-release` was not rebuilt. All builds ran in the overlay.
+
+## 1086. A test that COUNT skips overdue keys after a restart [19-12-2026]
+
+TODO 1140. Asked for a test that kills the TODO 1138 mutant: `load_hash`
+without `expiry_seen.store(true, ...)` (`src/shard.cpp:4040`).
+
+What the flag does: `may_hold_expiring` reads it, and `counts_are_live`
+(`src/sharded_store.cpp:238`) only lets COUNT use the tree's node counts when
+a shard has no source, no tomb, and no expiring key. Node counts include
+overdue keys the sweep hasn't taken yet.
+
+The test is `test/expiryreloadtest.py`, registered as TestExpiryReload
+(short). In an ordered space it sets two live keys and three with `PXAT 1`,
+which are overdue as soon as they're written. barchd starts with
+`-c maintenance_poll_delay=3600000` both times, so the sweep can't take the
+overdue keys before the checks. No step waits on the clock. It checks COUNT
+and KEYS before a save and after a restart.
+
+Checked in the offline overlay:
+- current code: all 5 checks pass
+- the mutant: COUNT after the restart is 3, not 2, so the test kills it
+- short suite: 201 of 201 pass
+
+Not predicted: the first short-suite run failed TestExpiryReload with COUNT 3.
+The binary was still the mutant. Removing the mutated file from the overlay's
+upper directory let the real `shard.cpp` show through, but with an older
+timestamp than the mutant's object, so ninja didn't rebuild. After a touch and
+a rebuild, the suite passed. The plan in `docs/MUTATION-TESTING.md` now warns
+about this. The proof runs in TODO 1137 and 1138 wrote the original back
+instead of deleting it, so they weren't affected.
+
+No source change was needed. The real `cmake-build-release` was not rebuilt.
+
+## 1087. One place changes a leaf's tomb state and the tomb count [19-12-2026]
+
+TODO 1141. The plan said about 15 sites set tomb flags and `tomb_stones` by
+hand. That was right. The refactor also found four real bugs.
+
+What changed:
+- `leaf::set_tomb` and `unset_tomb` are private. Only `art::tree` can call
+  them. The `set_tomb(bool)` overload is gone.
+- `tomb_stones` is private on `art::tree`. Code goes through `tomb_count`,
+  `set_tomb_count` (rollback and flush), `count_loaded_tomb` (load),
+  `mark_tomb` and `erase_tomb`. `mark_tomb` counts only when the leaf wasn't
+  a tomb. `erase_tomb` uncounts only when it was.
+- `shard::insert_tomb(options, key, in_hash)` writes an empty leaf in the
+  hash or the tree, finds it again by key, and marks it. Version layers,
+  restore, both DEPENDS read-through sites, DEL, cached misses and the
+  defrag re-insert use it or `mark_tomb`. No code outside art.h and
+  nodes.h touches the flag or the count.
+- `hash_insert` sets `last_leaf_added` on every path, not only on a direct
+  replacement.
+
+Bugs found, all in an unordered space that DEPENDS on another:
+- A DEL of a key only the source had put the tomb in the tree. A plain key
+  is read from the hash, so a second DEL answered 1.
+- A DEL of a local key whose empty value fit in place never marked the
+  leaf. GET answered "".
+- A DEL of a local key that needed a new leaf marked `last_leaf_added`,
+  which was stale after `hash_insert`. barchd aborted.
+- A space holding only tombs came back from a restart in the
+  configuration's layout. The load decided "no keys" from the visible
+  count, which is 0, so an unsaved configuration made the space ordered
+  while its tombs sat in the hash. DBSIZE failed with "invalid tombstone
+  count". The load now counts stored entries (hash plus tree).
+
+Test: `test/dependstombtest.py` (TestDependsTomb, short) runs each step in
+an ordered and an unordered top space and needs them to agree, before and
+after a save and restart. On the old code 12 checks failed, including the
+abort. DEPENDS isn't kept across a restart, so the test sets it up again.
+
+Check: `shard::check_tomb_count` walks the leaf pages and aborts when the
+tomb leaves differ from the count. It runs after a load, a stream load, a
+rollback and each defragmented page, when `BARCH_TEST_CHECK_TOMBS` is set.
+TestDependsTomb, TestTombReload and TestDefragTomb set it. With
+`count_loaded_tomb` broken on purpose, TestTombReload aborted.
+
+Not fixed, separate gaps in an unordered DEPENDS space:
+- DBSIZE adds the source's count without merging, so a key both spaces
+  hold counts twice. An ordered space uses `merged_count`.
+- EXISTS doesn't read through to the source.
+
+The short suite passed, 203 of 203.
+
+## 1088. DBSIZE and EXISTS in an unordered space that DEPENDS on another [19-12-2026]
+
+TODO 1142. Both gaps were real. Neither needed key order, as the entry
+feared.
+
+DBSIZE: an unordered space with a source used the counters. Those add the
+source's count to the top's and take off the top's tombs. A key both spaces
+held counted twice, and a tomb over a source key came off a total that had
+counted that key once from the source. DBSIZE in the test was 5 where the
+ordered space said 1. `merged_count` walks the trees in key order, and an
+unordered space keeps plain keys in the hash, so it can't be used. The new
+`unordered_merged_count` in sharded_store.cpp walks each level's leaves
+through the new `abstract_shard::raw_leaves`. A live leaf counts when no
+level above holds its key, a tomb there included. It's the rule
+`shard::glob` already used for KEYS, without decoding keys. Meta keys are
+left out, as in the ordered path. The walk is linear in the keys of every
+level, as the ordered merge was.
+
+EXISTS: `shard::search` took a plain key in an unordered space from the
+hash and stopped. A miss never went to the source. GET worked because it
+reads through `sharded_store`'s own path. Now a miss in the hash goes
+through `through_source`, as a tree miss does. Overlays are always ordered,
+so its transaction branch doesn't apply here.
+
+Test: dependstombtest.py compares DBSIZE and EXISTS with the ordered space
+again, before and after a restart, and adds a key held by both spaces and
+one held by the top only. On the old code 8 checks failed.
+
+Checked, not changed: `update_unlogged`'s hash path looks only in the
+hash, so a write that starts from the old value looked suspect. A probe
+showed APPEND and INCR on a key only the source holds answer the same in
+both layouts (abc, 11). They read the old value another way.
+
+The short suite passed, 203 of 203.

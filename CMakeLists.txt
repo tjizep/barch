@@ -2132,6 +2132,8 @@ else()
         add_test(NAME TestDefragTomb
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/defragtombtest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        # each defragmented page recounts the tombs - TODO 1141
+        set_tests_properties(TestDefragTomb PROPERTIES ENVIRONMENT "BARCH_TEST_CHECK_TOMBS=1")
 
         # active_defrag changed at runtime reaches the spaces already there - TODO 605
         add_test(NAME TestDefragToggle
@@ -3415,6 +3417,25 @@ else()
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/oldhashedfieldstest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestOldHashedFields PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # a load counts the tombs it reads, and a SET over a hashed tomb uncounts it - TODO 1139
+        add_test(NAME TestTombReload
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/tombreloadtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestTombReload PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # a DEL in an unordered DEPENDS space writes a tomb reads find, and a
+        # restart keeps it - TODO 1141
+        add_test(NAME TestDependsTomb
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/dependstombtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestDependsTomb PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # a load notes an expiring key, so COUNT walks past overdue ones after a restart - TODO 1140
+        add_test(NAME TestExpiryReload
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/expiryreloadtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestExpiryReload PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
         # a connection frees a reply buffer over 64 KiB once it is sent - TODO 1110

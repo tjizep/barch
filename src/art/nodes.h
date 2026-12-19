@@ -905,20 +905,18 @@ namespace art {
             return (flag_bits() & leaf_lru_flag) == leaf_lru_flag;
         }
 
+    private:
+        // Only the tree changes the tomb flag, so tomb_stones moves with it - TODO
+        // 1141. Use tree::mark_tomb and tree::erase_tomb.
+        friend struct tree;
         void set_tomb() {
             set_flag(leaf_tomb_flag);
-        }
-
-        void set_tomb(bool value) {
-            if (value)
-                set_tomb();
-            else
-                unset_tomb();
         }
 
         void unset_tomb() {
             clear_flag(leaf_tomb_flag);
         }
+    public:
 
         [[nodiscard]] bool is_tomb() const {
             return (flag_bits() & leaf_tomb_flag) == leaf_tomb_flag;

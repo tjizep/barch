@@ -4488,3 +4488,15 @@
 1135. [Done] Test a load where the tree and the hash hold the same container key [19-12-2026] Nr 1081 55e98ad
 
 1136. [Done] A skipped test reports as skipped: exit 77 and SKIP_RETURN_CODE [19-12-2026] Nr 1082 55e98ad
+
+1137. [Done] Mutation testing plan and a 5-mutant proof run [19-12-2026] Nr 1083 dd6b985
+
+1138. [Done] Both proof-run survivors survive the full suite [19-12-2026] Nr 1084 dd6b985
+
+1139. [Done] A SET over a hashed tomb takes it off the count; test for tombs across a load [19-12-2026] Nr 1085 dd6b985
+
+1140. [Done] A test that COUNT skips overdue keys after a restart [19-12-2026] Nr 1086 dd6b985
+
+1141. [Done] One place changes a leaf's tomb state and the tomb count [19-12-2026] Nr 1087 dd6b985
+
+1142. [Done] DBSIZE and EXISTS in an unordered DEPENDS space [19-12-2026] Nr 1088 dd6b985

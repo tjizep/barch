@@ -118,7 +118,41 @@ namespace art {
         bool opt_use_trace = true;
         trace_list trace{};
         node_ptr last_leaf_added{};
+    private:
+        // How many leaves have the tomb flag. Only the methods below change it,
+        // and they change the flag with it - TODO 1141.
         std::atomic<uint64_t> tomb_stones {};
+    public:
+        [[nodiscard]] uint64_t tomb_count() const {
+            return tomb_stones.load(std::memory_order_relaxed);
+        }
+        // For a whole-shard reset: a flush, a rollback, a spare shard.
+        void set_tomb_count(uint64_t n) {
+            tomb_stones.store(n, std::memory_order_relaxed);
+        }
+        // For a leaf a load reads back with the flag already set.
+        void count_loaded_tomb(const leaf* l) {
+            if (l && l->is_tomb())
+                tomb_stones.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Makes l a tomb and counts it. False when it already was one.
+        bool mark_tomb(leaf* l) {
+            if (!l || l->is_tomb())
+                return false;
+            l->set_tomb();
+            tomb_stones.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        // Makes dl a live leaf again and uncounts it. False when it wasn't a tomb.
+        bool erase_tomb(leaf* dl) {
+            if (!dl || !dl->is_tomb())
+                return false;
+            if (tomb_stones.load(std::memory_order_relaxed) == 0)
+                throw_exception<std::runtime_error>("invalid tombstone count");
+            dl->unset_tomb();
+            tomb_stones.fetch_sub(1, std::memory_order_relaxed);
+            return true;
+        }
         void update_trace(int direction);
         void clear_trace() {
             if (opt_use_trace)
@@ -136,17 +170,6 @@ namespace art {
                 trace.push_back(te);
         }
         void log_trace() const ;
-        bool erase_tomb(leaf* dl) {
-            if (dl && dl->is_tomb()) {
-                dl->unset_tomb();
-                if (tomb_stones.load(std::memory_order_relaxed) == 0) {
-                    throw_exception<std::runtime_error>("invalid tombstone count");
-                }
-                tomb_stones.fetch_sub(1, std::memory_order_relaxed);
-                return true;
-            }
-            return false;
-        }
 
         /**
          * leaf allocation

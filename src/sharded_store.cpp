@@ -253,6 +253,30 @@ static int64_t merged_count(const shard_ptr& t, art::value_type lo, art::value_t
 }
 
 /*
+ * merged_count for an unordered chain - TODO 1142. Its plain keys sit in the hash,
+ * which has no order to merge by, so each level's leaves are walked instead. A
+ * live leaf counts when no level above holds its key, a tomb there included.
+ */
+static int64_t unordered_merged_count(const shard_ptr& t, bool skip_meta) {
+    const auto levels = levels_of(t);
+    int64_t n = 0;
+    for (size_t i = 0; i < levels.size(); ++i) {
+        levels[i]->raw_leaves([&](const art::leaf& l) {
+            if (!l.live())
+                return;
+            const auto k = l.get_key();
+            if (skip_meta && k.size && art::is_meta_lead(k.bytes[0]))
+                return;
+            for (size_t j = 0; j < i; ++j)
+                if (!levels[j]->raw_leaf(k).null())
+                    return;
+            ++n;
+        });
+    }
+    return n;
+}
+
+/*
  * The smallest and largest key a client sees through a shard's chain - TODO 701, 1127.
  * The top level holding a key decides. A tomb there, or a key past its expiry, means
  * the key isn't there. min is the first key live_keys hands out. max steps down, each
@@ -1281,6 +1305,8 @@ int64_t sharded_store::visible_size() const {
         // instead - TODO 701; a space with no source still only reads counters
         if (t->sources() && t->opt_ordered_keys)
             size += merged_count(t, {}, {}, true);
+        else if (t->sources())
+            size += unordered_merged_count(t, true);
         else
             size += (int64_t) visible_keys_holding_lock(t);
     });

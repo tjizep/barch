@@ -1107,9 +1107,15 @@ static size_t shards_on_disk(const std::string& decorated_name) {
              * space saved unordered (HashBenchy clears and saves one) came up
              * unordered for every server after it.
              */
+            /*
+             * Stored entries, not visible keys. A space that holds only tombs
+             * shows no keys, but its tombs sit in the layout it was saved with.
+             * The configuration's layout put them where reads don't look, and
+             * DBSIZE failed with "invalid tombstone count" - TODO 1141.
+             */
             uint64_t loaded_keys = 0;
             for (const auto& s : shards_out)
-                loaded_keys += s->get_size();
+                loaded_keys += s->get_hash_size() + s->get_tree_size();
             /*
              * A store saved range sharded, about to be routed by hash - TODO 570.
              * Its keys sit by range, so hashing finds about one in shard count of
@@ -2350,7 +2356,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                 }
                 if (!emptied_shard(t, keys))
                     continue;
-                sh->tomb_stones.store(0, std::memory_order_relaxed);
+                sh->set_tomb_count(0);
                 std::lock_guard lock(spare_mu);
                 if (spare.size() <= n)
                     spare.resize(n + 1);

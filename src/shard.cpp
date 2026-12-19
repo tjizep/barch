@@ -1560,6 +1560,7 @@ barch::shard::load_result barch::shard::_load(bool) {
     }
     page_modifications::inc_all_tickers();
     load_hash();
+    check_tomb_count("a load");
     auto now = std::chrono::high_resolution_clock::now();
     const auto d = std::chrono::duration_cast<std::chrono::milliseconds>(now - st);
     const auto dm = std::chrono::duration_cast<std::chrono::microseconds>(now - st);
@@ -1657,7 +1658,7 @@ void barch::shard::begin_holding_lock() {
     }
     save_root = root;
     save_size = size.load(std::memory_order_relaxed);
-    save_tombs = tomb_stones.load(std::memory_order_relaxed);
+    save_tombs = tomb_count();
     save_last_leaf = last_leaf_added;
     save_stats.clear();
     stats_to_stream(save_stats, owned);
@@ -1751,7 +1752,7 @@ void barch::shard::rollback_holding_lock() {
     get_nodes().rollback();
     root = save_root;
     size = save_size;
-    tomb_stones.store(save_tombs, std::memory_order_relaxed);
+    set_tomb_count(save_tombs);
     last_leaf_added = save_last_leaf;
     save_stats.seek(0);
     stream_to_stats(save_stats, owned);
@@ -1764,6 +1765,7 @@ void barch::shard::rollback_holding_lock() {
     // the transaction added, which costs a false positive, never a wrong answer
     if (hybrid_active() || !opt_ordered_keys || h.size() > 0)
         rebuild_hash_index();
+    check_tomb_count("a rollback");
 }
 
 /*
@@ -1785,6 +1787,22 @@ void barch::shard::rebuild_hash_index() {
             return true;
         });
     });
+}
+void barch::shard::check_tomb_count(const char* where) {
+    static const bool on = std::getenv("BARCH_TEST_CHECK_TOMBS") != nullptr;
+    if (!on) return;
+    uint64_t found = 0;
+    get_leaves().iterate_pages([&found](size_t s, size_t, auto& data) {
+        if (s == 0) return;
+        page_iterator(data, s, [&found](const leaf *l, uint32_t) {
+            if (!l->deleted() && l->is_tomb()) ++found;
+            return true;
+        });
+    });
+    if (found != tomb_count()) {
+        barch::err({"tomb count " + std::to_string(tomb_count()) + " but " + std::to_string(found) + " tomb leaves after " + where});
+        abort_with("tomb count differs from the leaves");
+    }
 }
 /*
  * One page at a time on the calling thread - TODO 416. The same walk KEYS and
@@ -2059,6 +2077,7 @@ bool barch::shard::stream_load(const char* data, size_t len, uint64_t shard_no,
     root = is_leaf ? node_ptr{at_root} : resolve_read_node(at_root);
     page_modifications::inc_all_tickers();
     load_hash();
+    check_tomb_count("a stream load");
     load_bloom();
     // the stream is the state now, so the shard may be saved over its files
     load_failed.store(false, std::memory_order_release);
@@ -2118,7 +2137,7 @@ void barch::shard::_clear() {
     // below. The generation tells its writer not to read the pages - TODO 465
     ++save_view_generation;
     end_save_view_holding_lock(false);
-    tomb_stones = 0;
+    set_tomb_count(0);
     expiry_seen.store(false, std::memory_order_relaxed);
     // not blocked_sessions: they are clients waiting for keys, not data. FLUSHDB
     // cleared them, and a pop parked before it never saw the push after - TODO 926
@@ -2203,6 +2222,8 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
         auto n = i->node(this);
         leaf *dl = n.modify_leaf();
         fc(n);
+        // a write over a tomb takes it off the count, as art::insert does - TODO 1139
+        erase_tomb(dl);
         if (art::is_leaf_direct_replacement(dl, value, options)) {
             dl->set_value(value);
             dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
@@ -2231,6 +2252,7 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
         node_ptr old = logical_address{i->addr, this};
         *i = l;
         old.free_from_storage();
+        last_leaf_added = l;
         ++statistics::keys_replaced;
         return true;
     }
@@ -2244,6 +2266,9 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
             throw;
         }
     }
+    // set on every path, as art::insert does: a caller that read it after a new
+    // leaf got the one written before - TODO 1141
+    last_leaf_added = l;
     return true;
 }
 
@@ -2356,11 +2381,7 @@ void barch::shard::version_prior(value_type unfiltered_key) {
     const auto was = local_state(unfiltered_key);
     if (!was.present || was.tomb) {
         // missing, or a foreign source's cached miss, which is missing too
-        layer->tree_insert({}, key, {}, true, [](node_ptr) {});
-        if (!layer->last_leaf_added.null()) {
-            layer->last_leaf_added.l()->set_tomb();
-            layer->tomb_stones.fetch_add(1, std::memory_order_relaxed);
-        }
+        layer->insert_tomb({}, key, false);
         return;
     }
     // the layer has no dictionary of its own, so it keeps the plain value
@@ -2392,12 +2413,9 @@ void barch::shard::restore(value_type unfiltered_key, const prior_state& was) {
     node_ptr n = from_unordered_set(key);
     if (n.null() && !hash_only(key))
         n = art::search(this, key);
-    // counted the way the tombstone insert counts it: an insert over a tomb may
-    // already have taken it off the count
-    if (!n.null() && n.is_leaf && !n.cl()->is_tomb()) {
-        n.l()->set_tomb();
-        tomb_stones.fetch_add(1, std::memory_order_relaxed);
-    }
+    // the insert above may already have taken a tomb off the count
+    if (!n.null() && n.is_leaf)
+        mark_tomb(n.l());
 }
 
 void barch::shard::undo_refused(value_type unfiltered_key, const prior_state& was) {
@@ -2793,11 +2811,7 @@ art::node_ptr barch::shard::through_source(const shard_ptr& src, value_type key)
         if (log->as_of(src.get(), key, then)) {
             if (log->saw(this, key, then.present, value_type(then.value.data(), then.value.size()), then.expiry)) {
                 if (!then.present) {
-                    tree_insert({}, key, {}, true, [](node_ptr) {});
-                    if (!last_leaf_added.null()) {
-                        last_leaf_added.l()->set_tomb();
-                        tomb_stones.fetch_add(1, std::memory_order_relaxed);
-                    }
+                    insert_tomb({}, key, false);
                 } else {
                     const key_options opts(then.expiry, false, then.is_volatile, then.hashed, false);
                     insert_unlogged(opts, key, value_type(then.value.data(), then.value.size()), true,
@@ -2823,13 +2837,8 @@ art::node_ptr barch::shard::through_source(const shard_ptr& src, value_type key)
      * writes back only what differs from what was read.
      */
     if (!l || l->is_tomb() || l->expired()) {
-        if (log->saw(this, key, false, {}, 0)) {
-            tree_insert({}, key, {}, true, [](node_ptr) {});
-            if (!last_leaf_added.null()) {
-                last_leaf_added.l()->set_tomb();
-                tomb_stones.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
+        if (log->saw(this, key, false, {}, 0))
+            insert_tomb({}, key, false);
         return n;
     }
     auto v = l->get_value();
@@ -3120,13 +3129,7 @@ bool barch::shard::update_unlogged(value_type unfiltered_key, const std::functio
         if (i != h.end()) {
 
             node_ptr old = logical_address{i->addr,this};
-            if (old.l()->is_tomb()) {
-                old.l()->unset_tomb();
-                if (tomb_stones.load(std::memory_order_relaxed) == 0) {
-                    throw_exception<std::runtime_error>("invalid tombstone count");
-                }
-                tomb_stones.fetch_sub(1, std::memory_order_relaxed);
-            }
+            erase_tomb(old.l());
             bool hashed = old.cl()->is_hashed();
             if (!hashed)
                 abort_with("no art caching allowed");
@@ -3305,11 +3308,27 @@ bool barch::shard::tree_remove(value_type key, const NodeResult &fc) {
 }
 
 void barch::shard::tree_insert_tomb(const key_options &options, value_type key) {
-    tree_insert(options, key, {}, true, [](const node_ptr&) {});
-    if (!last_leaf_added.null() && !last_leaf_added.cl()->is_tomb()) {
-        last_leaf_added.l()->set_tomb();
-        tomb_stones.fetch_add(1, std::memory_order_relaxed);
+    insert_tomb(options, key, false);
+}
+
+/*
+ * An empty leaf with the tomb flag, counted once - TODO 1141. The leaf is found
+ * again by its key. Callers used to mark last_leaf_added, which hash_insert didn't
+ * set for a new leaf, so a DEL in an unordered space marked some other key's leaf.
+ * Writing over a tomb takes it off the count first, so this never counts twice.
+ */
+void barch::shard::insert_tomb(const key_options &options, value_type key, bool in_hash) {
+    node_ptr n;
+    if (in_hash) {
+        hash_insert(options, key, {}, true, [](const node_ptr&) {});
+        n = from_unordered_set(key);
+    } else {
+        tree_insert(options, key, {}, true, [](const node_ptr&) {});
+        n = art::search(this, key);
     }
+    if (n.null() || !n.is_leaf)
+        throw_exception<std::runtime_error>("tombstone not added");
+    mark_tomb(n.l());
 }
 
 /** the other half of TODO 355: one place, one record, on success only */
@@ -3375,14 +3394,11 @@ bool barch::shard::remove_unlogged(value_type unfiltered_key, const NodeResult &
             // check if exists and insert tombstone else continue with normal erase
             auto dep = through_source(src, key);
             if (!dep.null()) {
+                if (old.cl()->is_tomb())
+                    return false;   // already deleted here
                 fc(old);
-                bool r = this->hash_insert({},key,{},true,[](node_ptr){});
-                if (r) {
-                    last_leaf_added.l()->set_tomb();
-                    tomb_stones.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                }
-                return false;
+                insert_tomb({}, key, true);
+                return true;
             }
         }
         auto n = old;
@@ -3421,11 +3437,9 @@ bool barch::shard::remove_unlogged(value_type unfiltered_key, const NodeResult &
         auto dep = through_source(src, key);
         if (!dep.null()) {
             fc(dep);
-            tomb_stones.fetch_add(1, std::memory_order_relaxed);
-            tree_insert({},key,{},true,[](node_ptr){});
-            if (!last_leaf_added.null())
-                last_leaf_added.l()->set_tomb();
-
+            // where a read looks: an unordered space keeps a plain key's tomb in
+            // the hash. It went to the tree, and reads went past it - TODO 1141
+            insert_tomb({}, key, hash_only(key));
             return true;
         }
     } // else continue
@@ -3548,6 +3562,16 @@ void barch::shard::glob(const keys_spec &spec, value_type pattern, bool value, c
             return false;
         });
     }
+}
+
+void barch::shard::raw_leaves(const std::function<void(const leaf&)>& cb) {
+    get_leaves().iterate_pages([&cb](size_t s, size_t, auto& data) {
+        if (s == 0) return;
+        page_iterator(data, s, [&cb](const leaf *l, uint32_t) {
+            if (!l->deleted()) cb(*l);
+            return true;
+        });
+    });
 }
 
 art::node_ptr barch::shard::raw_leaf(value_type unfiltered_key) {
@@ -3757,12 +3781,8 @@ void barch::shard::insert_cached_miss(value_type unfiltered_key, uint64_t ttl_ms
         wake_key(key);
         return;
     }
-    // art::insert may have erase_tomb'd an in-place rewrite, so count from
-    // the leaf as it is now rather than from the one we found at the start
-    const bool already_tomb = n.cl()->is_tomb();
-    n.l()->set_tomb();
-    if (!already_tomb)
-        tomb_stones.fetch_add(1, std::memory_order_relaxed);
+    // the insert may have taken a tomb off the count, so mark the leaf as it is now
+    mark_tomb(n.l());
     wake_key(key);
 }
 
@@ -3851,7 +3871,15 @@ art::node_ptr barch::shard::search(value_type unfiltered_key) {
     // the set takes its own seeded hash, never the routing hash a caller has - TODO 912
 
     if (hash_only(key)) {
-        return visible(from_unordered_set(key));
+        auto n = from_unordered_set(key);
+        // a key this shard doesn't hold is the source's, as in the tree below.
+        // EXISTS on a DEPENDS space missed every plain key of the source - TODO 1142
+        if (n.null()) {
+            if (auto src = sources())
+                return through_source(src, key);
+            return nullptr;
+        }
+        return visible(n);
     }
     if (hybrid_active()) {
         auto n = from_unordered_set(key);
@@ -4031,7 +4059,7 @@ void barch::shard::load_hash() {
         page_iterator(data, s, [page,this,&encountered,&misfiled](const leaf *l, uint32_t pos) {
 
             if (l->is_tomb()) {
-                tomb_stones.fetch_add(1, std::memory_order_relaxed);
+                count_loaded_tomb(l);
             }else {
                 add_bloom(l->get_key());
             }
@@ -4153,24 +4181,19 @@ static void defrag_page(barch::shard* shard, const std::pair<heap::buffer<uint8_
          * A tombstone goes back as a tombstone - TODO 364. It's what hides a key the
          * source still has, and put back as a plain leaf it would answer as an empty
          * value instead. erase_page took it off the tombstone count, so it goes back
-         * on. The same steps remove() takes to write one in the first place.
+         * on, through the same insert_tomb a DEL uses. A hashed one used to be
+         * marked through last_leaf_added, which hash_insert didn't set - TODO 1141.
          */
         if (l->is_tomb()) {
-            shard->tomb_stones.fetch_add(1, std::memory_order_relaxed);
-            if (l->is_hashed()) {
-                shard->hash_insert({}, l->get_key(), {}, true, fc);
-            } else {
-                size_t c1 = shard->get_tree_size();
-                shard->tree_insert({}, l->get_key(), {}, true, fc);
+            const bool in_hash = l->is_hashed();
+            size_t c1 = shard->get_tree_size();
+            shard->insert_tomb({}, l->get_key(), in_hash);
+            if (!in_hash) {
                 if (c1 + 1 != shard->get_tree_size())
                     abort_with("tombstone not added");
                 --statistics::insert_ops;
                 --statistics::new_keys_added;
             }
-            auto back = shard->raw_last_added();
-            if (back.null())
-                abort_with("tombstone not added");
-            back.l()->set_tomb();
             return true;
         }
         if (l->is_hashed()) {
@@ -4253,6 +4276,7 @@ void barch::shard::run_defrag() {
                 auto page = lc.get_page_buffer(p);
                 erase_page(this->shared_from_this(), page);
                 defrag_page(this, page);
+                check_tomb_count("a defrag");
             }
         }
         /*

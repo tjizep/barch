@@ -644,6 +644,12 @@ namespace barch {
          */
         virtual art::node_ptr raw_leaf(art::value_type key) = 0;
         /**
+         * raw_leaves: each of this shard's own leaves, hash and tree, once, on the
+         * calling thread. Tombs and overdue keys too; deleted leaves not. Never a
+         * source's. Caller holds the read lock - TODO 1142.
+         */
+        virtual void raw_leaves(const std::function<void(const art::leaf&)>& cb) = 0;
+        /**
          * Write `buf` at `offset` in the value for `key`. Caller holds the write lock.
          *
          * The value grows to at least offset+buf.size, with any gap zero-filled.

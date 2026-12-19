@@ -417,9 +417,9 @@ if (BARCH_CLUSTER)
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             SOURCE_SUBDIR fetch-only
             # the barch branch of the fork: v3.0.0 plus barch's race fixes, one
-            # commit each (TODO 615, 623, 675, 1020) - TODO 1054
-            URL "https://github.com/tjizep/NuRaft/archive/651c3e8872ee3944c79c6f280f2055073896d419.tar.gz"
-            URL_HASH SHA256=712cae2a6b753da6e81f9907c58a4cf3a2409820c12d8a0d959f51957a7035e4
+            # commit each (TODO 615, 623, 675, 1020, 1143) - TODO 1054
+            URL "https://github.com/tjizep/NuRaft/archive/f76045a2bdff3be841d01e5f94369d33a458fab0.tar.gz"
+            URL_HASH SHA256=c109e1fd50d4019b50fa0ec8e9aa98094cd6fc8ad3b7b899c13db285713749a7
     )
     FetchContent_Declare(
             libgossip

@@ -58,6 +58,10 @@ def main():
         try:
             scale.wait_for_port(PORT, proc=proc)
             with client() as r, client() as c:
+                # The TSan job exports BARCH_COMPRESSION=zstd. Reads then decompress,
+                # and the compression pass runs on its own, so used_memory moves for
+                # reasons that aren't reply buffers - TODO 1144.
+                r.config_set("compression", "none")
                 r.mset({k: value for k in keys})
                 r.mset({k: b"v" for k in small})
                 c.ping()

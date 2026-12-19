@@ -52836,3 +52836,58 @@ showed APPEND and INCR on a key only the source holds answer the same in
 both layouts (abc, 11). They read the old value another way.
 
 The short suite passed, 203 of 203.
+
+## 1089. TestReplyKeep under TSan was measuring zstd, not reply buffers [19-12-2026]
+
+Asked: "CI failures" (TODO 1144). TestReplyKeep failed on every TSan run since
+it went in on 16-12. used_memory stayed +2.4 MB to +7.3 MB after the 8 MiB
+MGETs.
+
+Found: it wasn't TSan. The TSan job exports `BARCH_COMPRESSION=zstd`, and
+barchd reads that as the `compression` setting. Reads then decompress and the
+compression pass runs in the background, so used_memory moves for reasons
+that aren't reply buffers. A scratch TSan barchd passed with the plain env,
+pinned to one CPU and to two. With `BARCH_COMPRESSION=zstd` it failed:
++580,272 after one MGET. `BARCH_USE_AFTER_FREE_CHECK=on` alone changed nothing.
+The reply buffer cap from DONE 1056 works.
+
+Changed: test/replykeeptest.py sets `compression` to `none` before it writes,
+as madvisetest and rangevaluestest do. SLACK is unchanged.
+
+Proof: under TSan with the CI env (zstd, use-after-free check, scale 0.05) it
+failed before the change and passed twice after: +3,155, +6,047, +6,059, and
++3,787 for the small MGETs. The release tree's TestReplyKeep passes.
+
+## 1090. TestRaftGroup: a NuRaft timer handler ran on a freed asio_rpc_client [19-12-2026]
+The CI cluster ASan+UBSan job failed TestRaftGroup with a heap-use-after-free.
+
+Cause: in NuRaft's asio_rpc_client, operation_timer_'s handler bound a raw
+`this`. On a read error, handle_error doesn't cancel the timer. When the last
+shared_ptr went, the timer's destructor queued an aborted handler. A worker
+then ran it on the freed client. UBSan's vptr check read the freed memory, and
+ASan reported it. Raft peers drop clients the same way when they reconnect, so
+barchd could hit it too, not only the test.
+
+Debug prints showed the handler ran on a freed client for every refused
+request. ASan only caught it when the delete finished before the worker ran
+the handler, so the CI failure was a race.
+
+Test: send_forged in test/raftgrouptest.cpp now runs the service with one
+worker. It holds that worker on a latch, frees the client, releases the
+worker, and waits for a drain task before stop. That makes the order fixed.
+On the old NuRaft (651c3e8) it failed 4 of 4 through ctest in
+cmake-build-ubsan.
+
+Fix: commit f76045a2bdff3be841d01e5f94369d33a458fab0 on tjizep/NuRaft
+`barch`, pushed (651c3e8..f76045a). Both timer arm sites call a new
+arm_operation_timer(), whose handler holds a weak_ptr and does nothing once
+the client is gone. CMakeLists.txt pins that commit, SHA256
+c109e1fd50d4019b50fa0ec8e9aa98094cd6fc8ad3b7b899c13db285713749a7. The
+download matches that hash.
+
+Verified: cmake-build-ubsan rebuilt from the downloaded tarball (offline,
+through FETCHCONTENT_SOURCE_DIR_NURAFT). TestRaftGroup passed 6 of 6 through
+ctest with no ASan or UBSan reports.
+
+The test change and the pin bump must be committed together. The new test
+fails on the old pin.

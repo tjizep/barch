@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +31,8 @@ using namespace nuraft;
  */
 static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std::string& secret) {
     asio_service::options o;
+    // one worker, so the drain below runs after whatever the client left queued
+    o.thread_pool_size_ = 1;
     if (!secret.empty()) {
         o.write_req_meta_ = [secret](const asio_service_meta_cb_params& p) {
             return p.req_ ? barch::cluster::sign_request(secret, *p.req_) : std::string{};
@@ -45,7 +48,30 @@ static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!answered && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    /*
+     * Free the client while the worker is held, then let it drain - TODO 1143.
+     * A refused request leaves the client's send timer armed. Freeing the client
+     * cancels it, and the cancel queues a handler that used to hold a raw pointer
+     * to the client. The worker could run that handler before the delete was done,
+     * or stop() could drop it, so ASan only caught it sometimes. Now the client
+     * is gone before the worker can run the handler, and stop() waits for it.
+     */
+    auto run_on_worker = [&svc](timer_task<void>::executor fn) {
+        ptr<delayed_task> task = cs_new<timer_task<void>>(fn);
+        svc->schedule(task, 0);
+    };
+    std::promise<void> held, release, drained;
+    std::shared_future<void> released = release.get_future().share();
+    run_on_worker([&held, released] {
+        held.set_value();
+        released.wait();
+    });
+    // the worker is past the client's last handler, so this is the last owner
+    held.get_future().wait();
     cli.reset();
+    release.set_value();
+    run_on_worker([&drained] { drained.set_value(); });
+    drained.get_future().wait();
     svc->stop();
     for (int i = 0; i < 300 && svc->get_active_workers(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

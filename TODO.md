@@ -4500,3 +4500,7 @@
 1141. [Done] One place changes a leaf's tomb state and the tomb count [19-12-2026] Nr 1087 dd6b985
 
 1142. [Done] DBSIZE and EXISTS in an unordered DEPENDS space [19-12-2026] Nr 1088 dd6b985
+
+1143. [Done] NuRaft timer handler ran on a freed asio_rpc_client [19-12-2026] Nr 1090 4472569
+
+1144. [Done] TestReplyKeep under TSan was measuring zstd [19-12-2026] Nr 1089 4472569

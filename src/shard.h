@@ -8,6 +8,7 @@
  * a barch shard
  */
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include "art/art.h"
 #include "abstract_shard.h"
@@ -25,6 +26,7 @@
 #include <unordered_map>
 #include "block_core.h"
 
+namespace barch::scratch { template<typename K> class set; }
 namespace barch {
     using namespace art;
     struct query_pair {
@@ -409,6 +411,8 @@ namespace barch {
         ~shard() override;
 
         void load_hash();
+        /** an old save's container keys in the hash go to the tree - TODO 1134 */
+        void refile_hashed_containers(const scratch::set<std::string>& keys);
         void clear_hash() ;
         void apply_hybrid_keys() override;
         void apply_lru_options() override;
@@ -422,7 +426,7 @@ namespace barch {
         node_ptr from_unordered_set(value_type key) const;
         node_ptr from_unordered_set(value_type key, size_t h) const;
         /** leaf in this shard only; tombs stay visible. does not walk DEPENDS. */
-        node_ptr local_leaf(value_type key) override;
+        node_ptr raw_leaf(value_type key) override;
         /**
          * A shard with a source that doesn't hold `key` itself takes the source's leaf
          * as it is - TODO 701 - so a write that depends on what was there (INCR, SET GET,
@@ -433,8 +437,27 @@ namespace barch {
         /** the source's leaf for a filtered `key`, told to a transaction reading - TODO 701 */
         node_ptr through_source(const shard_ptr& src, value_type key);
         node_ptr leaf_to_change(value_type key, bool& mine);   // TODO 737
-        /** empty tomb for a source miss. hashed path uses the hash table. */
-        void insert_cached_miss(value_type key, uint64_t ttl_ms, bool hashed);
+        /**
+         * Does this key live in the hash and nowhere else? An unordered shard
+         * keeps plain keys in its hash and container keys in its tree. The
+         * shard decides, on both its read and write paths, so no caller can
+         * file a key where its reads don't look - TODO 1130.
+         */
+        [[nodiscard]] bool hash_only(value_type key) const {
+            return !opt_ordered_keys &&
+                   (old_hash_layout() || !(key.size && art::is_container_lead(key.bytes[0])));
+        }
+        /**
+         * Test knob, TODO 1134. BARCH_TEST_OLD_HASH_LAYOUT files container keys
+         * in an unordered hash too, as a script did before TODO 1130. A test
+         * saves with it on, then loads without it.
+         */
+        static bool old_hash_layout() {
+            static const bool on = std::getenv("BARCH_TEST_OLD_HASH_LAYOUT") != nullptr;
+            return on;
+        }
+        /** empty tomb for a source miss, filed where hash_only says. */
+        void insert_cached_miss(value_type key, uint64_t ttl_ms);
         /** a write or DEL of an in-flight key; the fetch must discard. */
         void cancel_flight(value_type key);
         /** UNLOAD/DROP: fail every flight. Stolen sessions are woken after the lock drops. */
@@ -764,8 +787,8 @@ namespace barch {
         incr_result incrIntAt(value_type key, size_t offset, int width,
                               int64_t by, int64_t init, int64_t& out) final;
         bool is_present(value_type key) final;
-        art::node_ptr lower_bound(art::value_type key) final;
-        art::node_ptr lower_bound(art::trace_list &trace, art::value_type key) final;
+        art::node_ptr raw_lower_bound(art::value_type key) final;
+        art::node_ptr raw_lower_bound(art::trace_list &trace, art::value_type key) final;
         shard_ptr sources() final;
         uint64_t bytes_in_free_list() final;
         void depends(const std::shared_ptr<abstract_shard> & source) final;
@@ -796,21 +819,26 @@ namespace barch {
                 src_size += src->get_size(); // called recursively but no cycles
             }
             // ordered (and hybrid): ART is the set of keys, the hash is only an index.
-            // unordered: the hash is the set of keys and the tree is empty.
-            auto total = (opt_ordered_keys ? get_tree_size() : get_hash_size()) + src_size;
+            // unordered: plain keys are in the hash and container entries in the
+            // tree, never both, so the count is the two. It was the hash alone,
+            // and DBSIZE missed every container - TODO 1133
+            auto total = (opt_ordered_keys ? get_tree_size() : get_hash_size() + get_tree_size()) + src_size;
             auto tombs = tomb_stones.load(std::memory_order_relaxed);
             if (tombs > total) {
                 throw_exception<std::runtime_error>("invalid tombstone count");
             }
             return  total - tombs;
         };
+        bool may_hold_expiring() const final {
+            return expiry_seen.load(std::memory_order_relaxed);
+        }
         uint64_t get_hash_size() const final{
             uint64_t dep_size = 0;//dependencies ? dependencies->get_hash_size() : 0;
             return h.size() + dep_size;
         };
-        art::node_ptr tree_minimum() const final;
-        art::node_ptr tree_maximum() const final;
-        art::node_ptr get_last_leaf_added() const final {
+        art::node_ptr raw_minimum() const final;
+        art::node_ptr raw_maximum() const final;
+        art::node_ptr raw_last_added() const final {
             return last_leaf_added;
         };
         void maintenance() final;

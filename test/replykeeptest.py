@@ -27,7 +27,7 @@ PORT = scale.port(default=14110)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 # what one connection may still hold after the large replies: the three
 # buffers at the cap, plus the INFO replies and counters around them

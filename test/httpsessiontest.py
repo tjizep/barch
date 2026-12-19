@@ -30,7 +30,7 @@ HTTP = PORT + 1
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 DATA = os.path.join(os.getcwd(), "httpsession_data")
 
@@ -118,7 +118,7 @@ try:
         admin.execute_command("HTTP", "START", "HTTPCONF", str(HTTP), "127.0.0.1")
     except redis.exceptions.ResponseError as e:
         print("SKIP: no HTTP server in this build (%s)" % e)
-        sys.exit(0)
+        sys.exit(scale.SKIPPED)
     admin.execute_command("ACL", "SETUSER", "writer", "on", ">pw", "+read", "+write", "+keys", "+data")
     admin.execute_command("ACL", "SETUSER", "alice", "on", ">alicepw", "+read")
 

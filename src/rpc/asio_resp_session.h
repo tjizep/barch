@@ -1237,10 +1237,7 @@ namespace barch {
             size_t done = 0;
             auto emit_leaf = [](void* ctx, const art::leaf* cl, const art::node_ptr& r) {
                 auto* st = static_cast<vector_stream*>(ctx);
-                auto vt = cl->get_value();
-                if (cl->is_compressed()) {
-                    vt = dictionary::decompress(art::space_of(r), vt);
-                }
+                auto vt = barch::plain_value(cl, r);
                 redis::rwrite_bulk(*st, vt.chars(), vt.size);
             };
             try {

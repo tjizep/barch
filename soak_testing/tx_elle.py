@@ -280,7 +280,7 @@ def main():
 
     if args.barchd and not os.path.exists(args.barchd):
         print("SKIP: no barchd at %s" % args.barchd)
-        return 0
+        return 77     # skipped: SKIP_RETURN_CODE, as test/scale.py SKIPPED
 
     out_dir = args.out or tempfile.mkdtemp(prefix="barch-tx-elle-")
     os.makedirs(out_dir, exist_ok=True)

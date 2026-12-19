@@ -119,7 +119,6 @@ bool store::write(const std::string& key, const std::string& value, bool replace
     bool added = false;
     sharded_store(space).with_key_write(k, [&](const shard_ptr& t) {
         art::key_options opts;
-        opts.set_hashed(!t->opt_ordered_keys);
         added = t->opt_insert(opts, k, v, replace, [](const art::node_ptr&) {});
     });
     if (auto* m = measurement::scope::current; m && (added || replace))

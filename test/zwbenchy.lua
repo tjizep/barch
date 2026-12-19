@@ -78,6 +78,8 @@ end
 
 
 --result[inc()] = vk.call("B.CONFIG", "SET","max_memory_bytes", "80m")
+-- only an empty space switches - TODO 1121
+result[inc()] = {'CLEAR B', vk.call('B.CLEAR')}
 result[inc()] = vk.call("B.CONFIG", "SET","ordered_keys", "off")
 result[inc()] = vk.call("B.CONFIG", "SET","active_defrag", "off")
 result[inc()] = vk.call("B.CONFIG", "SET","compression", "off")

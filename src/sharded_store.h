@@ -11,6 +11,7 @@
 #include "art/iterator.h"
 #include "key_space.h"
 #include "keyspace_locks.h"
+#include "plain_value.h"
 
 namespace barch {
 
@@ -208,6 +209,17 @@ namespace barch {
          * @return true if cb was called
          */
         bool search(art::value_type key, const node_cb& cb) const;
+        /**
+         * The live value of a key, as written - TODO 1126. cb gets the plain value
+         * and the leaf under the shard's read lock. It is not called for an absent,
+         * tombed or expired key: shard::search hides those. A compressed value is
+         * decompressed. Readers that want the value ask here, not search().
+         * @return true if cb was called
+         */
+        template<typename F>
+        bool read_live(art::value_type key, F&& cb) const {
+            return search(key, [&cb](const art::node_ptr& n) { cb(plain_value(n), n); });
+        }
         /** search() with the key's hash and its first route taken already - TODO 851 */
         bool search(art::value_type key, uint64_t kh, shard_ptr t, const node_cb& cb) const;
         /** search() on a borrowed shard, from shard_ref_for - TODO 854 */
@@ -487,6 +499,19 @@ namespace barch {
      * merge a shard with its pull sources into one ordered stream from lower
      */
     art::merge_iterator make_merged(const shard_ptr& shard, art::value_type lower);
+
+    /**
+     * The keys a read sees in one shard, in order, from `from` on - TODO 1127. The
+     * shard's chain is merged, so a tomb or an overdue key above still hides the key
+     * below it, and then only live leaves are handed out. An empty `from` starts at
+     * the smallest key of any level. cb answers false to stop. The caller holds the
+     * shard. MIN, MAX, LB, UB, COUNT and RANDOMKEY all walk through here.
+     */
+    typedef std::function<bool(art::value_type key, const art::node_ptr& n)> live_cb;
+    void live_keys(const shard_ptr& shard, art::value_type from, const live_cb& cb);
+
+    /** node counts equal what live_keys would count: no tombs, source or expiry */
+    bool counts_are_live(const shard_ptr& shard);
 }
 
 #endif //BARCH_SHARDED_STORE_H

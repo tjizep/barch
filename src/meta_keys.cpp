@@ -57,7 +57,6 @@ namespace barch::meta {
             barch::sharded_store store(space);
             store.with_key_write(k, [&](const barch::shard_ptr& t) {
                 art::key_options opts;
-                opts.set_hashed(!t->opt_ordered_keys);
                 t->opt_insert(opts, k, art::value_type{value.data(), value.size()}, true, fc);
             });
         } catch (const std::exception& e) {

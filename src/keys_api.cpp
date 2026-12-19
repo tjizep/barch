@@ -61,16 +61,6 @@ static bool wrong_type_here(barch::sharded_store& store, art::value_type name) {
     return barch::kind_of(store, name, true) == barch::key_kind::container;
 }
 
-/**
- * A string key's options, marked for the index the shard reads it from. With
- * ordered_keys off, search() looks only in the hash. A write that left the flag
- * clear put its key in the ART, where no read finds it - TODO 828
- */
-static art::key_options read_where(art::key_options options, const barch::shard_ptr& t) {
-    options.set_hashed(!t->opt_ordered_keys);
-    return options;
-}
-
 template<typename IntT>
 static int BarchModifyInteger(caller& call,const arg_t& argv, IntT by) {
 
@@ -114,7 +104,7 @@ static int BarchModifyInteger(caller& call,const arg_t& argv, IntT by) {
             l += by;
             Variable s = l;
             auto fc = [&](const art::node_ptr &) -> void {};
-            t->opt_insert(read_where({}, t),converted.get_value(), {s.s()}, true, fc);
+            t->opt_insert(art::key_options{},converted.get_value(), {s.s()}, true, fc);
             r = 0;
         }
     });
@@ -502,11 +492,7 @@ int SET(caller& call,const arg_t& argv) {
     auto& had_previous = prior.had_previous;
     auto fc = [&prior](const art::node_ptr &existing) -> void {
         if (prior.get && !existing.null()) {
-            auto cl = existing.const_leaf();
-            auto vt = cl->get_value();
-            if (cl->is_compressed()) {
-                vt = dictionary::decompress(art::space_of(existing), vt);
-            }
+            auto vt = barch::plain_value(existing);
             prior.previous.assign(vt.chars(), vt.size);
             prior.had_previous = true;
         }
@@ -550,11 +536,7 @@ int SET(caller& call,const arg_t& argv) {
             art::node_ptr existing = t->search(key);
             bool present = !existing.null();
             if (spec.get && present) {
-                auto cl = existing.const_leaf();
-                auto vt = cl->get_value();
-                if (cl->is_compressed()) {
-                    vt = dictionary::decompress(art::space_of(existing), vt);
-                }
+                auto vt = barch::plain_value(existing);
                 barch::work::need(barch::work::string_bytes(vt.size));
                 previous.assign(vt.chars(), vt.size);
                 had_previous = true;
@@ -707,10 +689,7 @@ int _APPEND(caller& call, const arg_t& argv, bool pre) {
         auto leaf = n.const_leaf();
         art::key_options opts = leaf->options();
 
-        auto ov = leaf->get_value();
-        if (leaf->is_compressed()) {
-            ov = dictionary::decompress(art::space_of(n), ov); // the decompression may fail (perhaps panic because format is broken)
-        }
+        auto ov = barch::plain_value(leaf, n);
         r += ov.size;// the decompressed length is used
         // room for the joined value before anything is written - TODO 1105
         barch::work::need(ov.size + v.size);
@@ -752,13 +731,13 @@ int _APPEND(caller& call, const arg_t& argv, bool pre) {
             return;
         }
 
-        t->opt_insert( read_where(opts, t), converted.get_value(), v, true, fc);
+        t->opt_insert( opts, converted.get_value(), v, true, fc);
         reply = call.push_ll(r);
 
     }else {
         art::key_options options;
 
-        if (!t->opt_insert(read_where(options, t), converted.get_value(), v, true, fc)) {
+        if (!t->opt_insert(options, converted.get_value(), v, true, fc)) {
             reply = call.push_error("key value not added");
             return;
         }
@@ -819,10 +798,7 @@ int SETRANGE(caller& call, const arg_t& argv) {
         if (existed) {
             auto leaf = n.const_leaf();
             opts = leaf->options();
-            ov = leaf->get_value();
-            if (leaf->is_compressed()) {
-                ov = dictionary::decompress(art::space_of(n), ov);
-            }
+            ov = barch::plain_value(leaf, n);
         } else if (v.size == 0) {
             // nothing to write and nothing there: do not bring a key into being
             reply = call.push_ll(0);
@@ -859,7 +835,7 @@ int SETRANGE(caller& call, const arg_t& argv) {
         // opt_insert answers true when the key was *added*, so a false here is the normal
         // result of replacing a value that was already there - only a new key that failed
         // to appear is worth reporting, which is the distinction _APPEND makes too
-        if (!t->opt_insert(read_where(opts, t), converted.get_value(), written, true, fc) && !existed) {
+        if (!t->opt_insert(opts, converted.get_value(), written, true, fc) && !existed) {
             reply = call.push_error("key value not added");
             return;
         }
@@ -893,16 +869,8 @@ int GETRANGE(caller& call, const arg_t& argv) {
         return call.push_error(barch::wrong_type_message());
     }
     int reply = call.ok();
-    bool found = store.search(converted.get_value(), [&](const art::node_ptr& n) {
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        std::string held;
-        if (cl->is_compressed()) {
-            auto d = dictionary::decompress(art::space_of(n), vt);
-            held.assign(d.chars(), d.size);
-        } else {
-            held.assign(vt.chars(), vt.size);
-        }
+    bool found = store.read_live(converted.get_value(), [&](art::value_type vt, const art::node_ptr&) {
+        std::string held(vt.chars(), vt.size);
         const long long n_bytes = (long long) held.size();
         long long from = start < 0 ? n_bytes + start : start;
         long long to = end < 0 ? n_bytes + end : end;
@@ -950,11 +918,7 @@ int GETDEL(caller& call, const arg_t& argv) {
         if (!n.is_leaf) {
             return;
         }
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        if (cl->is_compressed()) {
-            vt = dictionary::decompress(art::space_of(n), vt);
-        }
+        auto vt = barch::plain_value(n);
         // room for the copy before the key changes - TODO 1105
         barch::work::need(barch::work::string_bytes(vt.size));
         held.assign(vt.chars(), vt.size);
@@ -1025,11 +989,7 @@ int GETEX(caller& call, const arg_t& argv) {
         if (!n.is_leaf) {
             return;
         }
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        if (cl->is_compressed()) {
-            vt = dictionary::decompress(art::space_of(n), vt);
-        }
+        auto vt = barch::plain_value(n);
         // room for the copy before the key changes - TODO 1105
         barch::work::need(barch::work::string_bytes(vt.size));
         held.assign(vt.chars(), vt.size);
@@ -1104,8 +1064,6 @@ static int SETEX_(caller& call, const arg_t& argv, bool millis) {
      * compressed, which cost a day of measurement before anyone noticed.
      */
     barch::sharded_store store(call.kspace());
-    // the hash when the space reads from it, as SET does - TODO 828
-    opts.set_hashed(!call.kspace()->opt_ordered_keys);
     store.insert(opts, converted.get_value(), v, true, fc);
     return call.push_simple("OK");
 }
@@ -1165,15 +1123,8 @@ int LCS(caller& call, const arg_t& argv) {
     auto read_one = [&](art::value_type key, std::string& into) -> void {
         if (key_ok(key) != 0) return;
         auto converted = call.kspace()->encode_key(key);
-        store.search(converted.get_value(), [&](const art::node_ptr& n) {
-            auto cl = n.const_leaf();
-            auto vt = cl->get_value();
-            if (cl->is_compressed()) {
-                auto d = dictionary::decompress(art::space_of(n), vt);
-                into.assign(d.chars(), d.size);
-            } else {
-                into.assign(vt.chars(), vt.size);
-            }
+        store.read_live(converted.get_value(), [&](art::value_type vt, const art::node_ptr&) {
+            into.assign(vt.chars(), vt.size);
         });
     };
     read_one(argv[1], a);
@@ -1305,7 +1256,7 @@ int SETNX(caller& call, const arg_t& argv) {
         if (!t->search(converted.get_value()).null()) {
             return;
         }
-        t->insert(read_where(opts, t), converted.get_value(), v, true, fc);
+        t->insert(opts, converted.get_value(), v, true, fc);
         stored = true;
     });
     return call.push_ll(stored ? 1 : 0);
@@ -1356,17 +1307,13 @@ int GETSET(caller& call, const arg_t& argv) {
     store.with_key_write(converted.get_value(), [&](const barch::shard_ptr& t) {
         auto n = t->search(converted.get_value());
         if (n.is_leaf) {
-            auto cl = n.const_leaf();
-            auto ov = cl->get_value();
-            if (cl->is_compressed()) {
-                ov = dictionary::decompress(art::space_of(n), ov);
-            }
+            auto ov = barch::plain_value(n);
             // room for the copy before the key changes - TODO 1105
             barch::work::need(barch::work::string_bytes(ov.size));
             previous.assign(ov.chars(), ov.size);
             had = true;
         }
-        t->insert(read_where(opts, t), converted.get_value(), v, true, fc);
+        t->insert(opts, converted.get_value(), v, true, fc);
     });
     if (!had) {
         return call.push_null();
@@ -1393,12 +1340,7 @@ int STRLEN(caller& call, const arg_t& argv) {
         return call.push_error(barch::wrong_type_message());
     }
     long long length = 0;
-    store.search(converted.get_value(), [&](const art::node_ptr& n) {
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        if (cl->is_compressed()) {
-            vt = dictionary::decompress(art::space_of(n), vt);
-        }
+    store.read_live(converted.get_value(), [&](art::value_type vt, const art::node_ptr&) {
         length = (long long) vt.size;
     });
     return call.push_ll(length);
@@ -1463,7 +1405,7 @@ int MSETNX(caller& call, const arg_t& argv) {
             auto converted = call.kspace()->encode_key(k);
             if (store.shard_for(converted.get_value()) != t) continue;
             art::key_options opts;
-            t->insert(read_where(opts, t), converted.get_value(), argv[n + 1], true, fc);
+            t->insert(opts, converted.get_value(), argv[n + 1], true, fc);
         }
     });
     return call.push_ll(1);
@@ -1488,7 +1430,8 @@ int RANDOMKEY(caller& call, const arg_t& argv) {
     barch::sharded_store store(call.kspace());
     heap::std_vector<barch::shard_ptr> holding;
     store.each_shard_read([&](const barch::shard_ptr& t) {
-        if (t->get_size() > 0) holding.push_back(t);
+        // a shard over a DEPENDS source can show keys while holding none - TODO 1127
+        if (t->get_size() > 0 || t->sources()) holding.push_back(t);
     });
     if (holding.empty()) {
         return call.push_null();
@@ -1512,30 +1455,24 @@ int RANDOMKEY(caller& call, const arg_t& argv) {
         // how far to walk into it. Bounded so a large shard does not turn one call into a
         // long iteration; the bias that introduces is described above
         enum { max_steps = 64 };
-        const size_t size = picked->get_size();
-        if (size == 0)
-            continue;       // emptied between the count above and here
+        const size_t size = std::max<size_t>(picked->get_size(), 1);
         size_t steps = (size_t) (rng() % std::min<uint64_t>(size, max_steps));
-        // seeded from the shard's own minimum. art::iterator's one argument form finds the
-        // minimum but never fills its trace, so it walks nothing - TODO 31 - and an empty
-        // value_type as the second argument does the same, which is what made an earlier
-        // version of this answer with the global minimum every single time
-        auto first = picked->tree_minimum();
-        if (!first.is_leaf)
-            continue;
-        art::iterator it(picked, first.const_leaf()->get_key());
-        // the last key the walk passed that this caller may see. Meta keys and functions
-        // sort after every other key, so a shard with anything else in it starts on one
-        // it may - stopping on a hidden one used to answer null - TODO 527
-        art::value_type found = it.ok() && visible_key(call, it.key()) ? it.key() : art::value_type{};
-        for (size_t i = 0; i < steps && it.ok(); ++i) {
-            it.next();
-            if (it.ok() && visible_key(call, it.key())) {
-                found = it.key();      // keep the last good one; a short shard just stops early
+        // through the shard's chain, live keys only, so tombs, overdue keys and a
+        // DEPENDS source count the way a GET counts them - TODO 1127. The lock above
+        // holds the sources too. The last key this caller may see wins; meta keys and
+        // functions sort after the rest, so stopping on one no longer answers null -
+        // TODO 527
+        std::string found;
+        bool any = false;
+        barch::live_keys(picked, {}, [&](art::value_type k, const art::node_ptr&) {
+            if (visible_key(call, k)) {
+                found.assign(k.chars(), k.size);
+                any = true;
             }
-        }
-        if (!found.empty())
-            return call.push_encoded_key(found);
+            return steps-- > 0;
+        });
+        if (any)
+            return call.push_encoded_key(art::value_type{found.data(), found.size()});
     }
     return call.push_null();
 }
@@ -1566,10 +1503,12 @@ static int move_value(barch::sharded_store& store, art::value_type from,
         auto cl = n.const_leaf();
         // room for the copy below before the destination changes - TODO 1104
         barch::work::need(barch::work::string_bytes(cl->get_value().size));
-        art::key_options opts = cl->options();
         // the bytes are copied out before anything is written, because writing to the
-        // destination can move or free the leaf being read when both are on one shard
-        std::string held(cl->get_value().chars(), cl->get_value().size);
+        // destination can move or free the leaf being read when both are on one shard.
+        // leaf::options() set keep_ttl, so a RENAME onto a key with a TTL kept it -
+        // TODO 1132
+        std::string held;
+        art::key_options opts = barch::carried(n, st->space_name(), held);
         auto fc = [&](const art::node_ptr &) -> void {};
         st->insert(opts, to, art::value_type{held}, true, fc);
         if (!keep_source) {
@@ -1692,11 +1631,11 @@ int COPY(caller& call, const arg_t& argv) {
     auto n = sf->search(cf.get_value());
     if (n.is_leaf) {
         if (replace || st->search(ct.get_value()).null()) {
-            auto cl = n.const_leaf();
-            art::key_options opts = cl->options();
+            std::string value;
+            // plain, with its own TTL; the target's shard files it - TODO 1132
+            art::key_options opts = barch::carried(n, st->space_name(), value);
             // room for the copy before the other space changes - TODO 1105
-            barch::work::need(barch::work::string_bytes(cl->get_value().size));
-            std::string value(cl->get_value().chars(), cl->get_value().size);
+            barch::work::need(barch::work::string_bytes(value.size()));
             auto fc = [&](const art::node_ptr &) -> void {};
             st->insert(opts, ct.get_value(), art::value_type{value}, true, fc);
             result = 1;
@@ -1742,11 +1681,11 @@ int MOVE(caller& call, const arg_t& argv) {
     if (!n.is_leaf || !st->search(converted.get_value()).null()) {
         return call.push_ll(0);
     }
-    auto cl = n.const_leaf();
-    art::key_options opts = cl->options();
+    std::string value;
+    // plain, with its own TTL; the target's shard files it - TODO 1132
+    art::key_options opts = barch::carried(n, st->space_name(), value);
     // room for the copy before either space changes - TODO 1105
-    barch::work::need(barch::work::string_bytes(cl->get_value().size));
-    std::string value(cl->get_value().chars(), cl->get_value().size);
+    barch::work::need(barch::work::string_bytes(value.size()));
     auto fc = [&](const art::node_ptr &) -> void {};
     st->insert(opts, converted.get_value(), art::value_type{value}, true, fc);
     sf->remove(converted.get_value());
@@ -1812,14 +1751,15 @@ int INCRBYFLOAT(caller& call, const arg_t& argv) {
         l = by;
         std::string held = numeric_to_text(l);
         auto fc = [&](const art::node_ptr &) -> void {};
-        t->opt_insert(read_where({}, t), converted.get_value(), art::value_type{held}, true, fc);
+        t->opt_insert(art::key_options{}, converted.get_value(), art::value_type{held}, true, fc);
         r = 0;
     });
     if (r != 0) {
+        if (present && why == numeric_status::overflowed) {
+            // the sum is inf, and nothing was stored - TODO 1131
+            return call.push_error("increment would produce NaN or Infinity");
+        }
         return call.push_error("value is not a valid float");
-    }
-    if (std::isnan(l) || std::isinf(l)) {
-        return call.push_error("increment would produce NaN or Infinity");
     }
     // as text, the way redis renders it: seventeen significant digits, and a whole
     // number without a fraction, so 1.5 + 1.5 is "3" rather than "3.0". Clients compare
@@ -1940,7 +1880,7 @@ int MSET(caller& call, const arg_t& argv) {
         };
         // one lock per key, as before: MSET has never been atomic across keys
         store.with_key_write(converted.get_value(), [&](const barch::shard_ptr& t) {
-            t->insert(read_where(spec, t), converted.get_value(), v, true, fc);
+            t->insert(spec, converted.get_value(), v, true, fc);
         });
 
     }
@@ -1998,12 +1938,7 @@ int GET(caller& call, const arg_t& argv) {
     // and look the same key up again before we got here. A collection lives
     // under a different prefix and may be on another shard, so that probe
     // only runs on a miss - see TODO 59
-    bool found = store.search(key, [&](const art::node_ptr& n) {
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        if (cl->is_compressed()) {
-            vt = dictionary::decompress(art::space_of(n), vt);
-        }
+    bool found = store.read_live(key, [&](art::value_type vt, const art::node_ptr&) {
         r = call.push_bulk(vt);
     });
     if (found) return r;
@@ -2017,7 +1952,7 @@ int GET(caller& call, const arg_t& argv) {
         return call.push_error("FOREIGN GET inside MULTI is not supported");
     art::node_ptr leaf;
     store.with_key_read(key, [&](const barch::shard_ptr& t) {
-        leaf = t->local_leaf(key);
+        leaf = t->raw_leaf(key);
     });
     if (!leaf.null() && leaf.cl()->is_tomb() && !leaf.cl()->expired()) {
         ++statistics::foreign_misses;
@@ -2101,12 +2036,7 @@ int LENGTH(caller& call, const arg_t& argv) {
     auto converted = call.kspace()->encode_key(k);
     barch::sharded_store store(call.kspace());
     int r = call.ok();
-    bool found = store.search(converted.get_value(), [&](const art::node_ptr& n) {
-        auto cl = n.const_leaf();
-        auto vt = cl->get_value();
-        if (cl->is_compressed()) {
-            vt = dictionary::decompress(art::space_of(n), vt);
-        }
+    bool found = store.read_live(converted.get_value(), [&](art::value_type vt, const art::node_ptr&) {
         r = call.push_ll(vt.size);
     });
     return found ? r : call.push_null();
@@ -2268,12 +2198,12 @@ static int compress_one(caller& call, const arg_t& argv, bool compress) {
     bool changed = false;
     auto fc = [&](const art::node_ptr &) -> void {};
     store.with_key_write(key, [&](const barch::shard_ptr& t) {
-        auto n = t->local_leaf(key);
+        auto n = t->raw_leaf(key);
         if (n.null() || !n.is_leaf) return;
         // peek_leaf: asking about a key's storage is not reading the key, and
         // stamping it here would tell the background clock a lie. See DONE 297.
         const art::leaf *cl = n.peek_leaf();
-        if (cl->is_tomb() || cl->expired() || cl->deleted()) return;
+        if (!cl->live()) return;
         // hash values are stored as given - hash_api.cpp:647 - and the read
         // paths there do not decompress, so they are refused rather than
         // silently made unreadable
@@ -2366,7 +2296,7 @@ int EXISTS(caller& call, const arg_t& argv) {
                 return call.push_error("FOREIGN EXISTS inside MULTI is not supported");
             art::node_ptr leaf;
             store.with_key_read(key, [&](const barch::shard_ptr& t) {
-                leaf = t->local_leaf(key);
+                leaf = t->raw_leaf(key);
             });
             if (!leaf.null() && leaf.cl()->is_tomb() && !leaf.cl()->expired()) {
                 ++statistics::foreign_misses;
@@ -2525,16 +2455,15 @@ int MGET(caller& call, const arg_t& argv) {
         }
         // replies go out in argument order, the refused keys' nulls among them
         size_t sent = 0;
-        // not store.search: MGET has never decompressed, nor skipped tombstones,
-        // the way GET does. left as it was rather than quietly aligned
+        // a compressed value is decompressed, as GET does - TODO 1122. shard::search
+        // already hides tombs and expired keys - TODO 980, 1123
         store.with_keys_read(keys, n, [&](size_t i, const barch::shard_ptr& t) {
             for (; sent < at[i]; ++sent) call.push_null();
             art::node_ptr r = t->search(keys[i]);
             if (r.null()) {
                 call.push_null();
             } else {
-                auto vt = r.const_leaf()->get_value();
-                call.push_vt(vt);
+                call.push_vt(barch::plain_value(r));
             }
             ++sent;
         });

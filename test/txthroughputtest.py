@@ -51,7 +51,7 @@ PORT = scale.port(default=19260)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 KEYS = scale.scaled(20000, floor=2000)
 SECONDS = scale.scaled_seconds(4.0, floor=2.0)

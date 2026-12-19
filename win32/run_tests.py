@@ -39,6 +39,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 
+# the exit code of a test that can't run here: test/scale.py SKIPPED
+SKIPPED = 77
+
+
 def cmake_calls(text, name):
     """The argument text of each `name(...)` call, comments stripped."""
     text = re.sub(r"#[^\n]*", "", text)
@@ -123,9 +127,16 @@ def read_tests(cmakelists):
             t["env"] += [e for e in props.get("ENVIRONMENT", []) if "${_" not in e]
             t["labels"] |= set(props.get("LABELS", []))
             t["depends"] += props.get("DEPENDS", [])
+            t["fixtures_setup"] = t.get("fixtures_setup", []) + props.get("FIXTURES_SETUP", [])
+            t["fixtures_required"] = t.get("fixtures_required", []) + props.get("FIXTURES_REQUIRED", [])
             t["locks"] += props.get("RESOURCE_LOCK", [])
             if props.get("TIMEOUT"):
                 t["timeout"] = float(props["TIMEOUT"][0])
+    # a test that needs a fixture waits for the tests that set it up, as ctest does
+    for t in tests.values():
+        for f in t.get("fixtures_required", []):
+            t["depends"] += [o["name"] for o in tests.values()
+                             if f in o.get("fixtures_setup", []) and o is not t]
     return list(tests.values())
 
 
@@ -267,8 +278,9 @@ def main():
             k, _, v = expand(e).partition("=")
             v = barchd_or(v)
             env[k] = child_path(v) if os.path.isabs(v) else v
+        # an argument may name the barchd under test too, as TestMemoryRounds does
         cmd = python + [child_path(expand(t["script"]))] + \
-            [child_path(expand(x)) for x in t["args"]]
+            [child_path(barchd_or(expand(x))) for x in t["args"]]
         t0 = time.time()
         with open(log_path, "wb") as log:
             log.write(("$ " + " ".join(cmd) + "\n").encode())
@@ -308,14 +320,17 @@ def main():
             copier.join(timeout=10)
             if copier.is_alive():
                 p.stdout.close()                      # let read1 return, so it ends
-        if status == "PASS":
-            # a test that can't run here says "SKIP: why" and exits 0; that's a
-            # skip, and counting it as a pass hid a wrong BARCHD for a whole run
+        if status == f"FAIL ({SKIPPED})":
+            # a test that can't run here says "SKIP: why" and exits 77, as ctest's
+            # SKIP_RETURN_CODE expects - TODO 1136. It used to exit 0 and was found
+            # by its SKIP line, which also caught a test that skipped one part
+            why = ""
             with open(log_path, "rb") as f:
                 for line in f.read().decode(errors="replace").splitlines():
-                    if line.startswith("SKIP"):
-                        status = "SKIP (" + line.partition(":")[2].strip()[:80] + ")"
+                    if line.lstrip().startswith("SKIP"):
+                        why = line.partition(":")[2].strip()[:80]
                         break
+            status = f"SKIP ({why or 'exit code ' + str(SKIPPED)})"
         return status, time.time() - t0, log_path
 
     def worker():

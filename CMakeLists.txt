@@ -3352,6 +3352,71 @@ else()
         set_tests_properties(TestSaveMapping PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+        # MGET decompresses a compressed value, as GET does - TODO 1122
+        add_test(NAME TestMgetCompressed
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/mgetcompressedtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestMgetCompressed PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # MGET gives nil for a tombstone, as GET does - TODO 1123
+        add_test(NAME TestMgetTomb
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/mgettombtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestMgetTomb PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # MOVE, COPY DB and INCR on compressed or hashed leaves - TODO 1125
+        add_test(NAME TestCrossSpaceState
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/crossspacestatetest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestCrossSpaceState PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # the key walks show only what GET shows: no tombs or overdue keys - TODO 1127
+        add_test(NAME TestLiveWalk
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/livewalktest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestLiveWalk PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+        # the shard calls that can hand out a tomb are named raw_ - TODO 1129
+        add_test(NAME TestRawNames
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/rawnamestest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestRawNames PROPERTIES LABELS "short")
+
+        # the shard files a key in the hash or the tree, not the caller - TODO 1130
+        add_test(NAME TestShardHashed
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/shardhashedtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestShardHashed PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # INCRBYFLOAT and HINCRBYFLOAT refuse a sum that is not finite - TODO 1131
+        add_test(NAME TestFloatOverflow
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/floatoverflowtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestFloatOverflow PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # a copy onto an existing key takes the source's TTL - TODO 1132
+        add_test(NAME TestCarriedTtl
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/carriedttltest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestCarriedTtl PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # DBSIZE counts container entries in an unordered space - TODO 1133
+        add_test(NAME TestDbsizeUnordered
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/dbsizeunorderedtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestDbsizeUnordered PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # an old save's container fields in the hash move to the tree at load - TODO 1134
+        add_test(NAME TestOldHashedFields
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/oldhashedfieldstest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestOldHashedFields PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
         # a connection frees a reply buffer over 64 KiB once it is sent - TODO 1110
         add_test(NAME TestReplyKeep
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/replykeeptest.py
@@ -4745,4 +4810,12 @@ if (FUZZ)
             fuzz_queue_file
             fuzz_tx_locks
             fuzz_art_oracle)
+endif ()
+
+# A test that can't run here exits 77, and ctest shows it as skipped. It
+# used to exit 0 and count a pass, which hid five tests that never found
+# barchd - TODO 1136. This stays last so it reaches every test above.
+get_property(barch_all_tests DIRECTORY PROPERTY TESTS)
+if (barch_all_tests)
+    set_tests_properties(${barch_all_tests} PROPERTIES SKIP_RETURN_CODE 77)
 endif ()

@@ -31,7 +31,7 @@ PORT = scale.port(default=15100)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 KEYS = scale.env_int("RANGESIZE_KEYS", 200000, floor=20000)
 BATCH = 500

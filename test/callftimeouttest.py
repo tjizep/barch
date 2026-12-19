@@ -39,7 +39,7 @@ WEB_PORT = scale.port(1, default=14995)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 DATA = os.path.join(os.getcwd(), "callftimeout_data")
 os.makedirs(DATA, exist_ok=True)

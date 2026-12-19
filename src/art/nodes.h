@@ -1125,6 +1125,14 @@ namespace art {
         [[nodiscard]] bool bad() const {
             return  false; //flag_bits() > leaf_last_flag ;
         }
+        /*
+         * Whether a read sees this leaf - TODO 1127. Not a tomb, not past its
+         * expiry, not freed. GET, every key walk and every count ask this and
+         * nothing else. Each one used to pick its own subset of the three.
+         */
+        [[nodiscard]] bool live() const {
+            return !deleted() && !is_tomb() && !expired();
+        }
         [[nodiscard]] bool deleted() const {
             if (bad()) {
                 abort_with("invalid leaf flags");

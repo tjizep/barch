@@ -33,7 +33,7 @@ PORT = scale.port(default=14998)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 HERE = os.getcwd()
 base = scale.fwd(tempfile.mkdtemp(prefix="bdlibs"))

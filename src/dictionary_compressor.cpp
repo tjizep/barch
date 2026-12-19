@@ -856,7 +856,6 @@ namespace dictionary {
         }
         try {
             art::key_options opts;
-            opts.set_hashed(!t->opt_ordered_keys);
             auto fc = [](const art::node_ptr&) -> void {};
             t->opt_insert(opts, k, art::value_type{data.data(), data.size()}, true, fc);
         } catch (const std::exception& e) {

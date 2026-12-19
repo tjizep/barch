@@ -4,6 +4,7 @@
 
 #ifndef KEYS_H
 #define KEYS_H
+#include <cmath>
 #include <cstdio>
 #include <type_traits>
 #include <string>
@@ -11,6 +12,7 @@
 #include "../external/include/valkeymodule.h"
 #include "art/art.h"
 #include "conversion.h"
+#include "plain_value.h"
 #include "value_type.h"
 
 
@@ -93,31 +95,40 @@ static std::string numeric_to_text(NumT v) {
 enum class numeric_status {
     updated,        // a new leaf was produced
     not_numeric,    // the value that was there is not a number
-    overflowed,     // the arithmetic would wrap
-    compressed      // the leaf is compressed and was not decompressed to try
+    overflowed      // the arithmetic would wrap
 };
 
 template<typename UT>
 static art::node_ptr leaf_numeric_update(UT &l, const art::node_ptr &old, UT by, numeric_status& why) {
     why = numeric_status::updated;
     const art::leaf *leaf = old.const_leaf();
-    if (leaf->is_compressed()) {
-        why = numeric_status::compressed;
-        return nullptr;
-    }
-    if (conversion::convert_value(l, leaf->get_value())) {
+    // a compressed number is read as plain text. The new value is stored plain -
+    // TODO 1125
+    if (conversion::convert_value(l, barch::plain_value(leaf, old))) {
 
         auto& alloc = const_cast<alloc_pair&>(old.logical.get_ap<alloc_pair>());
 
         auto old = l;
         l += by;
-        if ((long long)by > 0ll && l < old) {
-            why = numeric_status::overflowed;
-            return nullptr;
-        }
-        if ((long long)by < 0ll && l > old) {
-            why = numeric_status::overflowed;
-            return nullptr;
+        if constexpr (std::is_floating_point_v<UT>) {
+            // a double does not wrap, it goes to inf. The integer check below
+            // cast the step to long long, which is undefined past 2^63 -
+            // TODO 1131
+            if (!std::isfinite(l)) {
+                why = numeric_status::overflowed;
+                return nullptr;
+            }
+        } else {
+            // the cast is the point: UDECRBY passes its step to an unsigned
+            // type as a wrapped negative
+            if ((long long)by > 0ll && l < old) {
+                why = numeric_status::overflowed;
+                return nullptr;
+            }
+            if ((long long)by < 0ll && l > old) {
+                why = numeric_status::overflowed;
+                return nullptr;
+            }
         }
         auto s = numeric_to_text(l);
         return make_leaf
@@ -126,7 +137,7 @@ static art::node_ptr leaf_numeric_update(UT &l, const art::node_ptr &old, UT by,
         ,  conversion::to_value(s)
         ,  leaf->expiry_ms()
         ,  leaf->is_volatile()
-        , leaf->is_compressed()
+        ,  false
         );
     }
     why = numeric_status::not_numeric;

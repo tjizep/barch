@@ -68,6 +68,8 @@ namespace art {
         // the padding past them is zeroed - TODO 965
         auto ldata = alloc.get_leaves().new_address(logical, leaf_size, leaf_size);
         auto *l = new(ldata) leaf(key_len, val_len, ttl, is_volatile, is_compressed);
+        if (ttl > 0 && !alloc.expiry_seen.load(std::memory_order_relaxed))
+            alloc.expiry_seen.store(true, std::memory_order_relaxed);
         if (alloc.is_debug) {
             barch::log({"allocated leaf at", logical.address(),"size", leaf_size});
         }

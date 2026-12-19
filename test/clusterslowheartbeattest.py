@@ -52,7 +52,7 @@ BASE = scale.port(default=30100)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 SPACE = "orders"
 SLOW_MS = int(os.environ.get("BARCH_TEST_SLOW_SYNC_MS", "1000"))

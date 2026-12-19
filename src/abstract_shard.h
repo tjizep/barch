@@ -402,6 +402,8 @@ namespace barch {
         // get_size() should be thread safe
         virtual uint64_t get_size() const = 0;
         virtual uint64_t get_hash_size() const = 0;
+        /** a leaf with an expiry was made or loaded here since the last clear - TODO 1127 */
+        [[nodiscard]] virtual bool may_hold_expiring() const = 0;
         virtual void maintenance() = 0;
         virtual void load_bloom() = 0;
         virtual uint64_t bytes_in_free_list() = 0;
@@ -630,7 +632,17 @@ namespace barch {
          * call it under the read lock, like search. TODO 827
          */
         virtual void prefetch_search(art::value_type key, unsigned stage) const = 0;
-        virtual art::node_ptr local_leaf(art::value_type key) = 0;
+        /**
+         * The raw_ calls hand out what is stored - TODO 1129. That includes tombs,
+         * keys past their expiry and deleted leaves, and they never look at a
+         * source. Merge, replication, export, defrag, the overlays and the
+         * compressor need that. A reader uses search, read_live, live_keys or
+         * the sharded_store walks instead. A grep for raw_ finds every caller
+         * that can see a tomb.
+         *
+         * raw_leaf: this shard's own leaf for key, hash or tree.
+         */
+        virtual art::node_ptr raw_leaf(art::value_type key) = 0;
         /**
          * Write `buf` at `offset` in the value for `key`. Caller holds the write lock.
          *
@@ -668,8 +680,9 @@ namespace barch {
         virtual incr_result incrIntAt(art::value_type key, size_t offset, int width,
                                       int64_t by, int64_t init, int64_t& out) = 0;
         virtual bool is_present(art::value_type key) = 0;
-        virtual art::node_ptr lower_bound(art::value_type key) = 0;
-        virtual art::node_ptr lower_bound(art::trace_list &trace, art::value_type key) = 0;
+        /** the first tree leaf at or past key; skips expired leaves only - see raw_leaf */
+        virtual art::node_ptr raw_lower_bound(art::value_type key) = 0;
+        virtual art::node_ptr raw_lower_bound(art::trace_list &trace, art::value_type key) = 0;
 
         /**
          * searces glob patterns on the underlying shards using a special thread pool for this long running task
@@ -684,9 +697,10 @@ namespace barch {
         virtual shard_ptr sources() = 0;
         virtual void depends(const std::shared_ptr<abstract_shard> & source) = 0;
         virtual void release(const std::shared_ptr<abstract_shard> & source) = 0;
-        virtual art::node_ptr tree_minimum() const = 0;
-        virtual art::node_ptr tree_maximum() const = 0;
-        virtual art::node_ptr get_last_leaf_added() const = 0;
+        /** the tree's first and last leaf and the last leaf made, as stored - see raw_leaf */
+        virtual art::node_ptr raw_minimum() const = 0;
+        virtual art::node_ptr raw_maximum() const = 0;
+        virtual art::node_ptr raw_last_added() const = 0;
         virtual art::node_ptr make_leaf(art::value_type key, art::value_type v, art::key_options opts) = 0;
         virtual art::node_ptr make_leaf(art::value_type key, art::value_type v, art::leaf::ExpiryType ttl , bool is_volatile , bool is_compressed ) = 0;
         virtual art::node_ptr get_root() const = 0;

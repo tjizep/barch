@@ -32,3 +32,7 @@ TestValkeyDifferential      needs valkey-server
 TestStreamGate              needs TCP_MAXSEG
 TestStreamReset             needs TCP_MAXSEG
 TestHalfCloseStop           needs TCP_MAXSEG
+
+# its limits in test/memory-limits.json were measured on a Linux Release build.
+# Linux CI leaves it out too: it has its own label, memory_ranges - TODO 1113
+TestMemoryCompare           limits are measured on Linux

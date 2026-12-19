@@ -103,11 +103,11 @@ namespace {
         const uint64_t memory_ceiling = barch::get_max_module_memory();
         store.each_shard_read([&](const barch::shard_ptr& t) {
             if (hit_ceiling) return;
-            art::node_ptr first = t->tree_minimum();
+            art::node_ptr first = t->raw_minimum();
             if (first.null() || !first.is_leaf) return;
-            for (art::iterator i(t, first.const_leaf()->get_key()); i.ok(); i.next()) {
+            for (art::raw_iterator i(t, first.const_leaf()->get_key()); i.ok(); i.next()) {
                 const art::leaf *l = i.l();
-                if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+                if (!l || !l->live()) continue;
                 auto k = i.key();
                 if (!k.size) continue;
                 if (barch::meta::is_meta(k)) {
@@ -199,13 +199,13 @@ namespace {
         art::value_type prefix = q.create(barch::lead_of(kind), {conversion::convert(nm)}, false);
         size_t plen = prefix.size;
         store.with_container_read(nm, [&](const barch::shard_ptr& t) {
-            art::node_ptr lb = t->lower_bound(prefix);
+            art::node_ptr lb = t->raw_lower_bound(prefix);
             if (lb.null() || !lb.is_leaf) return;
-            for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
+            for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
                 auto k = i.key();
                 if (!k.starts_with(prefix)) return;
                 const art::leaf *l = i.l();
-                if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+                if (!l || !l->live()) continue;
                 cb(k, l, plen);
             }
         });

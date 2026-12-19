@@ -89,6 +89,12 @@ namespace art {
         void log_trace() const;
 
     };
+    /**
+     * A walk of one tree as stored: tombs, overdue and deleted leaves included,
+     * no source - TODO 1129. Code outside art says raw_iterator, so a grep for raw_
+     * finds it. A reader walks through barch::live_keys or the sharded_store walks.
+     */
+    using raw_iterator = iterator;
 
     /**
      * iterates over one or more other iterators simultaneously

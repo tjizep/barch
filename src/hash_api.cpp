@@ -214,6 +214,9 @@ static int HNUMERIC(caller& call, const arg_t& argv, NumT by, bool as_double) {
     });
     if (!ok) {
         if (present && why == numeric_status::overflowed) {
+            // a double goes to inf rather than wrapping; redis words it so -
+            // TODO 1131
+            if (as_double) return call.push_error("increment would produce NaN or Infinity");
             return call.push_error("increment or decrement would overflow");
         }
         return call.push_error("hash value is not an integer");
@@ -594,7 +597,7 @@ int HQUERY(caller& call,const arg_t& argv, bool fancy,
     bool missing = false;
     store.with_container_write(n, [&](const barch::shard_ptr& t) {
     art::value_type any_key = hash_query.create(art::ts_hash, {conversion::convert(n)});
-    art::node_ptr lb = t->lower_bound(any_key);
+    art::node_ptr lb = t->raw_lower_bound(any_key);
     if (lb.null()) {
         missing = true;
         return;
@@ -823,7 +826,7 @@ int HGETALL(caller& call, const arg_t& argv) {
 
         art::value_type table_key = search_start;
         //bool exists = false;
-        art::iterator ai(t, search_start);
+        art::raw_iterator ai(t, search_start);
         if (!ai.ok()) {
             missing = true;
             return;
@@ -1118,14 +1121,14 @@ int HSCAN(caller& call, const arg_t& argv) {
         art::value_type prefix = q.create(art::ts_hash, {conversion::convert(n)}, false);
         size_t plen = prefix.size;
         art::value_type start = from.empty() ? prefix : art::value_type{from};
-        art::node_ptr lb = t->lower_bound(start);
+        art::node_ptr lb = t->raw_lower_bound(start);
         if (lb.null() || !lb.is_leaf) return;
         barch::scan_page_core::page page(count);
-        for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
+        for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
             auto k = i.key();
             if (!k.starts_with(prefix)) return;
             const art::leaf *l = i.l();
-            if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+            if (!l || !l->live()) continue;
             const auto field = k.sub(plen);
             const auto v = novalues ? art::value_type{} : l->get_value();
             const auto cost = sizeof(std::string) + field.size + (novalues ? 0 : sizeof(std::string) + v.size);

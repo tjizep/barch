@@ -353,7 +353,7 @@ extern "C"{
         auto added = t->insert(key, header.as_value(), false, fc);
         if (added) {
         } else {
-            const art::leaf *dl = t->get_last_leaf_added().const_leaf();
+            const art::leaf *dl = t->raw_last_added().const_leaf();
             header = dl->get_value();
         }
         int64_t start = conversion::dec_bytes_to_int(header.start);
@@ -392,7 +392,7 @@ extern "C"{
         // todo: we can set the header directly but that change would not be replicated - currently
         t->insert(key, header.as_value(), true);
         list_header h;
-        const art::leaf *dl = t->get_last_leaf_added().const_leaf();
+        const art::leaf *dl = t->raw_last_added().const_leaf();
         h = dl->get_value();
         if (at_tail) {
             if (conversion::dec_bytes_to_int(h.end) != end) {

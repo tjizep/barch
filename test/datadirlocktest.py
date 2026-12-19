@@ -32,7 +32,7 @@ PORT2 = scale.port(1, default=14983)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 ROOT = os.getcwd()
 DATA = os.path.join(ROOT, "lock_data")

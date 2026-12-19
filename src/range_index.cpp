@@ -72,13 +72,13 @@ void range_index::publish(const std::shared_ptr<table>& t) {
 
 /** the shard's own smallest key, or an empty value if it has none */
 static art::value_type shard_minimum(const shard_ptr& s) {
-    auto m = s->tree_minimum();
+    auto m = s->raw_minimum();
     if (!m.is_leaf) return {};
     return m.const_leaf()->get_key();
 }
 
 static art::value_type shard_maximum(const shard_ptr& s) {
-    auto m = s->tree_maximum();
+    auto m = s->raw_maximum();
     if (!m.is_leaf) return {};
     return m.const_leaf()->get_key();
 }
@@ -196,7 +196,7 @@ static size_t move_keys(const shard_ptr& from, const shard_ptr& to, size_t count
     size_t moved = 0;
     if (!from_top) {
         for (; moved < count; ++moved) {
-            auto n = from->tree_minimum();
+            auto n = from->raw_minimum();
             if (!n.is_leaf) break;
             const art::leaf* l = n.const_leaf();
             if (!l || l->is_tomb()) break;
@@ -210,7 +210,7 @@ static size_t move_keys(const shard_ptr& from, const shard_ptr& to, size_t count
         heap::vector<moved_key> batch;
         size_t bytes = 0;
         while (moved + batch.size() < count && bytes < repartition_batch_bytes) {
-            auto n = from->tree_maximum();
+            auto n = from->raw_maximum();
             const art::leaf* l = n.is_leaf ? n.const_leaf() : nullptr;
             if (!l || l->is_tomb()) {
                 more = false;
@@ -360,13 +360,13 @@ static heap::vector<heap::vector<uint8_t>> sample_boundaries(
     for (const auto& s : shards) {
         size_t size = s->get_tree_size();
         if (!size) continue;
-        // seeded from the shard's own minimum rather than art::iterator's one argument
+        // seeded from the shard's own minimum rather than art::raw_iterator's one argument
         // form, which leaves its trace empty and walks nothing - see TODO 31
         auto first = shard_minimum(s);
         if (first.empty()) continue;
         size_t stride = std::max<size_t>(1, size / max_samples_per_shard);
         size_t at = 0;
-        for (art::iterator i(s, first); i.ok(); i.next()) {
+        for (art::raw_iterator i(s, first); i.ok(); i.next()) {
             if (at++ % stride) continue;
             heap::vector<uint8_t> k;
             route_key(i.key()).to_vector(k);
@@ -413,7 +413,7 @@ size_t range_index::repartition(const heap::vector<shard_ptr>& shards) {
             size_t bytes = 0;
             auto first = shard_minimum(shards[s]);
             if (first.empty()) break;
-            for (art::iterator i(shards[s], first); i.ok(); i.next()) {
+            for (art::raw_iterator i(shards[s], first); i.ok(); i.next()) {
                 const art::leaf* l = i.l();
                 if (!l || l->is_tomb()) continue;
                 if (route(*t, l->get_key()) == s) continue;
@@ -454,7 +454,7 @@ size_t range_index::fit(const heap::vector<shard_ptr>& shards, const table_ptr& 
             // the shard's minimum, which reads through to its source and could start
             // the walk above keys only this shard has
             static const char floor[2] = {1, 0};
-            for (art::iterator i(shards[s], art::value_type{floor, 2}); i.ok(); i.next()) {
+            for (art::raw_iterator i(shards[s], art::value_type{floor, 2}); i.ok(); i.next()) {
                 const art::leaf* l = i.l();
                 if (!l || route(*t, l->get_key()) == s) continue;
                 batch.emplace_back(l);

@@ -53,7 +53,7 @@ BASE = scale.port(default=29700)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 SPACE = "orders"
 EVERY = 1000          # raft_snapshot_entries: the hold's cap is 10 times that

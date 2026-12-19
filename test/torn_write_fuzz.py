@@ -121,7 +121,7 @@ def main():
 
     if not os.path.exists(args.barchd):
         print("SKIP: no barchd at %s" % args.barchd)
-        return 0
+        return 77     # skipped: SKIP_RETURN_CODE, as test/scale.py SKIPPED
 
     rng = random.Random(args.seed)
     root = tempfile.mkdtemp(prefix="barch-torn-fuzz-")

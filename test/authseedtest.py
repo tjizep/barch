@@ -31,7 +31,7 @@ BASE = scale.port(default=18960)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 OLD = "\x1aUTHSEED"
 SPACE = "seedfn"
@@ -67,7 +67,7 @@ def cluster(base, env=None):
         for n in nodes:
             n.stop()
         print("SKIP: this barchd has no cluster")
-        sys.exit(0)
+        sys.exit(scale.SKIPPED)
     nodes[0].client().execute_command("ACL", "SETUSER", "early", "on", ">e1", "+read", "+write", "+keys", "+data")
     nodes[0].client().execute_command("CLUSTER", "INIT")
     for n in nodes[1:]:

@@ -1017,7 +1017,7 @@ namespace barch {
         if (lo.empty()) {
             bool any = false;
             for (const auto& s : levels) {
-                auto m = s->tree_minimum();
+                auto m = s->raw_minimum();
                 if (!m.is_leaf)
                     continue;
                 const auto k = m.const_leaf()->get_key();
@@ -1030,7 +1030,7 @@ namespace barch {
                 return h;
             lo = art::value_type{first.data(), first.size()};
         }
-        heap::vector<art::iterator> each;
+        heap::vector<art::raw_iterator> each;
         for (const auto& s : levels)
             each.emplace_back(s, lo);
         for (art::merge_iterator m(each, hi); m.ok(); m.next()) {

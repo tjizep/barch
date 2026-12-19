@@ -38,7 +38,7 @@ PORT = scale.port(default=14710)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 DIR = os.path.join(os.getcwd(), "txrestart")
 LOG = DIR + ".log"

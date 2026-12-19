@@ -4457,3 +4457,34 @@
 1120. [Done] hash_insert makes the new leaf before it frees the old one [17-12-2026] Nr 1066 84333de
 
 1121. [Done] Switching ordered on a space that holds keys is refused [17-12-2026] Nr 1067 84333de
+
+1122. [Done] CI failures after the 1121 refusal [17-12-2026] Nr 1068 55e98ad
+
+1123. [Done] MGET and tombstones: no gap, comment corrected [17-12-2026] Nr 1069 55e98ad
+
+1124. [Done] MOVE, COPY DB and INCR on compressed or hashed leaves: confirmed [17-12-2026] Nr 1070 55e98ad
+
+1125. [Done] MOVE, COPY DB and INCR handle compressed and hashed leaves [17-12-2026] Nr 1071 55e98ad
+
+1126. [Done] Live-read accessor step one: plain_value and read_live [17-12-2026] Nr 1072 55e98ad
+
+1127. [Done] Key walks hide what a read hides [18-12-2026] Nr 1073 55e98ad
+
+
+1128. [Done] DEPENDS overdue keys hide the base key in walks [18-12-2026] Nr 1074 55e98ad
+
+1129. [Done] Raw shard accessors named raw_ [18-12-2026] Nr 1075 55e98ad
+
+1130. [Done] The shard decides hash or tree, not the caller [18-12-2026] Nr 1076 55e98ad
+
+1131. [Done] INCRBYFLOAT and HINCRBYFLOAT refuse a sum that is not finite [19-12-2026] Nr 1077 55e98ad
+
+1132. [Done] One helper copies a leaf to another key or space; copies take the source TTL [19-12-2026] Nr 1078 55e98ad
+
+1133. [Done] DBSIZE in an unordered space counts the hash and the tree [19-12-2026] Nr 1079 55e98ad
+
+1134. [Done] A load moves an old save's container keys from the hash to the tree [19-12-2026] Nr 1080 55e98ad
+
+1135. [Done] Test a load where the tree and the hash hold the same container key [19-12-2026] Nr 1081 55e98ad
+
+1136. [Done] A skipped test reports as skipped: exit 77 and SKIP_RETURN_CODE [19-12-2026] Nr 1082 55e98ad

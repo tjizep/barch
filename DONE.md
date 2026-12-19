@@ -52180,3 +52180,435 @@ with keys present; it now expects the refusal. Docs updated in
 docs/index.html and MEMORY-STABILITY-PLAN.md.
 
 Full short and memory suite: 195/195.
+
+## 1068. CI failures after the 1121 refusal [17-12-2026]
+
+Every Linux job failed TestGetBatch, TestContainerSetOver, TestComposites and
+TestHashBenchy. Windows failed GetBatch, ContainerSetOver, TestMemoryRounds and
+TestMemoryCompare. TSan failed TestReplyKeep. The cluster test would have failed
+on the KSOPTIONS sample. The entry named only the Windows and TSan ones; the
+Lua tests and the cluster sample turned up while fixing them.
+
+- insert_unlogged. The 1121 change picked the index from the shard's flag. In
+  an unordered space that sent containers to the hash index. Containers never
+  ask for hashed and must stay in the tree. Now the caller's hashed flag picks
+  the index again. A hashed flag on a shard that is now ordered is stale: it
+  is dropped at the top of the function, before the memory check and bloom
+  add. GetBatch and ContainerSetOver pass.
+- Tests that switched with keys present. testcomposites.lua and zwbenchy.lua
+  now CLEAR the space first. In clusterwritestest.py the KSOPTIONS sample
+  flushes before each switch, not just the first. Each logged command leaves a
+  raft.ran meta key in the space. DBSIZE counts it, so a Raft space that has
+  run a logged command is not empty. The refusal is right: the meta key
+  follows the ordered flag and a switch would strand it. The DEPENDS, SETF and
+  REMF failures that came with it were knock-on effects of the space staying
+  unordered. All pass on the ubsan tree, which has cluster support.
+- win32/run_tests.py mapped ${CMAKE_BINARY_DIR}/barchd to the exe only in
+  environment values. TestMemoryRounds passes it as an argument. Arguments are
+  mapped now. The runner also ignored fixtures, so TestMemoryCompare could run
+  before the rounds it reads. Tests that require a fixture now depend on the
+  ones that set it up. TestMemoryCompare is skipped on Windows: its limits are
+  measured on Linux. Checked with the runner on Linux: Rounds pass, Compare
+  skip.
+- MGET never decompressed. The TSan job sets BARCH_COMPRESSION=zstd, and the
+  background pass compresses leaves, so TestReplyKeep got zstd frames back.
+  MGET now decompresses as GET does. New test TestMgetCompressed trains a
+  dictionary, COMPRESSes 40 keys and MGETs them: 40 wrong on the old code, 0
+  on the new. MGET still doesn't skip tombstones the way GET does.
+
+Full non-cluster suite: 366/366. TestClusterWrites passes on cmake-build-ubsan.
+Not run under real TSan; the MGET cause was reproduced on the release build.
+
+## 1069. MGET and tombstones: no gap [17-12-2026]
+
+The entry said MGET pushes a tomb's empty value where GET answers nil. It
+doesn't. shard::search hands every leaf through visible(), which hides tombs
+and expired keys - TODO 980. A read through to a source calls the source's
+shard::search, so it goes through visible() too. GET's own is_tomb check in
+sharded_store::search is redundant. DONE 1068 and the MGET comment said
+otherwise because they compared the two call sites, not what search returns.
+
+The MGET comment now says so. New test TestMgetTomb deletes two base keys in a
+space that DEPENDS on the base and MGETs them, in two orders: nil for each, as
+GET gives, and the base keeps them. It passed on the old code too, which is
+how the gap turned out not to exist. It stays as a guard.
+
+## 1070. MOVE, COPY DB and INCR mishandle compressed and hashed leaves [17-12-2026]
+TODO 1124, from the tombstone and state survey. The test is
+`test/crossspacestatetest.py` (port 14124). It is not in CMakeLists yet; it
+fails until the fixes land. On the 55e98ad tree, release build, 7 of 23 checks
+failed. Each suspicion was confirmed.
+
+- **MOVE and COPY DB carry compression to the wrong space.** Both copy the raw
+  bytes and `cl->options()` (keys_api.cpp, MOVE and COPY). A value compressed in
+  the default space and moved or copied to db1 answers GET with "could not
+  decompress". db1 has no dictionary. The source of a COPY still reads fine.
+- **MOVE and COPY DB from ordered into unordered lose the key.** The leaf keeps
+  `is_hashed` false, so it goes into the tree. An unordered space reads only the
+  hash. GET says nil and EXISTS says 0, though both commands answered 1.
+- **Unordered into ordered works.** GET, KEYS and DEL all find the key. The
+  ordered space reads the tree, and hybrid lookups cope with the hashed flag.
+  This was not predicted either way.
+- **INCR and INCRBYFLOAT refuse a compressed number.** With
+  `min_compressed_size 1`, a 122-digit integer and a 122-character float both
+  compress. INCR says "value is not an integer or out of range" and INCRBYFLOAT
+  says "value is not a valid float". `leaf_numeric_update` (keys.h) returns
+  `numeric_status::compressed` and the callers treat it as not numeric.
+  INCRBYFLOAT has its own read and also skips decompression.
+
+Not fixed here. The fix is the cross-space copy helper and the live-read
+accessor from the survey.
+
+## 1071. MOVE, COPY DB and INCR handle compressed and hashed leaves [17-12-2026]
+TODO 1125. Fixes the three bugs DONE 1070 confirmed.
+
+- **MOVE and COPY DB.** A new helper, `carried_to` in keys_api.cpp, builds the
+  value and options for the target. It decompresses with the source space's
+  dictionary. It keeps the expiry and the volatile flag. It sets the hashed
+  flag from the target's ordered flag through `read_where`. It drops
+  `keep_ttl`, which `leaf::options()` always set, so a COPY REPLACE takes the
+  source's TTL as redis does. Only string keys reach this code: `encode_key`
+  gives the string lead, so a container name finds nothing.
+- **INCR, INCRBY, DECR, DECRBY and INCRBYFLOAT.** `leaf_numeric_update` in
+  keys.h decompresses a compressed value before parsing it. The new number is
+  stored plain. `numeric_status::compressed` is gone; nothing handled it.
+  A value the space can't decompress throws, the same as GET.
+- HINCRBY uses the same function. Hash fields are never compressed, so it
+  doesn't change.
+
+`test/crossspacestatetest.py` is now TestCrossSpaceState, label short. It
+passes, and the short suite passes: 193 of 193, release build. On the old
+code it failed 7 of 23 (DONE 1070).
+
+## 1072. Live-read accessor, step one: plain_value and read_live [17-12-2026]
+TODO 1126. The first step of the survey's proposal (DONE 1070).
+
+- **`src/plain_value.h`** holds `barch::plain_value(leaf, node)` and
+  `plain_value(node)`. Each gives the value as written. A compressed leaf is
+  decompressed with its own space's dictionary. A decompressed view lives in a
+  per-thread buffer, as before.
+- **`sharded_store::read_live(key, cb)`** is `search` plus `plain_value`. cb gets
+  the plain value and the leaf. Tombs and expired keys stay hidden by
+  `shard::search` (`visible()`, TODO 980), so the store adds no filter of its own.
+  It is a template, so GET pays no second std::function.
+- **keys_api.cpp:** 14 hand-written decompress checks are gone. GET, LENGTH,
+  STRLEN, GETRANGE and LCS use `read_live`. SET GET, APPEND, SETRANGE, GETDEL,
+  GETEX, GETSET, MGET and MOVE/COPY (`carried_to`) use `plain_value` under their
+  own locks. `compress_one` keeps its raw read: it changes the stored form.
+- **The RESP GET fast path** (asio_resp_session.h) and **`leaf_numeric_update`**
+  (keys.h) use `plain_value` too.
+- The leaf rebuilds in GETEX, PERSIST and the TTL code still copy
+  `is_compressed()` with the raw bytes. That's correct: they keep the stored form.
+
+Short suite: 193 of 193, release build. No new test. TestMgetCompressed and
+TestCrossSpaceState read compressed values through the new paths.
+
+Left for later steps. These files still call `dictionary::decompress` directly:
+shard.cpp (7, mostly merge and the compressor), tx_api.cpp (2),
+function_api.cpp (2), art.cpp, cluster_api.cpp, cluster.cpp, export_api.cpp,
+foreign.cpp, key_range.cpp and sharded_store.cpp (1 each). The walks (KEYS,
+SCAN, RANGE, the Luau cursor) and the tomb checks outside the shard aren't
+touched yet.
+
+## 1073. Live-read accessor, step two: the key walks hide what a read hides [18-12-2026]
+TODO 1127. The second step of the survey's proposal (DONE 1070).
+
+- **One rule.** `leaf::live()` (art/nodes.h) is not deleted, not a tomb and not
+  past its expiry. `shard::visible()`, the shard walks and the glob filters in
+  art.cpp (KEYS, VALUES) all ask it.
+- **`live_keys(shard, from, cb)`** (sharded_store.cpp) walks the shard's whole
+  chain through `make_merged` and hands out live keys only. The filter goes after
+  the merge, so a tomb or overdue key in an upper level still hides the key below.
+- **`counts_are_live(shard)`** replaces `counts_match_walk`. Node counts are used
+  only when the shard has no source, no tombs and has never held an expiring
+  leaf. That last part is a sticky flag, `alloc_pair::expiry_seen`. make_leaf
+  sets it for ttl > 0 and load_hash sets it for a loaded expiry leaf. Only the
+  shard clear resets it. COUNT and the RANGE LIMIT offset walk otherwise.
+- **MIN, MAX, LB, UB** go through the chain per shard: `chain_minimum`,
+  `chain_maximum` (now with an optional upper bound, which `maximum_below` uses),
+  and a new `bound_of` for LB and UB. LB and UB now see a DEPENDS source too.
+- **RANDOMKEY** walks `live_keys` under the shard's read lock, which also holds
+  its sources. A shard with a source is a candidate even when it holds nothing
+  itself.
+- **RANGE (ordered path), SCAN pages, leaf pages, merged counts and chain edits**
+  all skip non-live leaves.
+
+What differed from the plan:
+- MAX does not use `maximum`. It uses `maximum_below`, to keep clear of functions
+  and meta keys. It needed the same chain walk.
+- art's lower bound skips expired leaves. Stepping below an overdue key at the end
+  of a shard landed back on it through `last()`, so MAX answered nil. The step now
+  goes back until it is under the bound.
+- The per-caller checks could not simply go. The ones left are point lookups and
+  raw walks inside one composite (ZSET members, hash fields, EXPORT, key_type),
+  not callers of the shard walks. They now ask `live()` instead of spelling out
+  three flags, so the rule has one definition.
+
+Left as it is:
+- DBSIZE still counts overdue keys the sweep has not reached, as Redis does.
+- In a chain, a walk that starts at a bound uses art's lower bound, which skips
+  an overdue upper key. That key then fails to hide the base key below it. Not
+  seen in a test.
+- range_index keeps its tomb checks: moving keys between shards must carry tombs.
+
+Test: test/livewalktest.py (TestLiveWalk, short). Hash and range sharded spaces,
+each with DEPENDS tombs, cached foreign misses and overdue keys. 42 failures on
+55e98ad, 0 after. Short suite: 194 of 194 pass.
+
+## 1074. An overdue key in a DEPENDS top hides the base key in every walk [18-12-2026]
+TODO 1128. The gap DONE 1073 left open.
+
+- **Cause.** art's lower bound steps over expired leaves. Each level of a merge
+  started there, so a top level lost every overdue key at or just past the start.
+  The base's key of the same name then came out of the merge.
+- **Wider than thought.** DONE 1073 guessed only walks that start at the overdue
+  key. A walk from before it leaked too: with nothing live after the start in the
+  top level, its lower bound ran off the end and the top added nothing at all.
+  RANGE a z, COUNT, RANGE LIMIT, RANDOMKEY and barch.store.range all leaked, not
+  only LB and UB. GET, MIN, MAX, KEYS and SCAN were already right.
+- **Fix.** `start_at(level, lower, upper)` in sharded_store.cpp. After the lower
+  bound it steps back over the leaves at or past lower that the bound skipped.
+  The walk still drops the overdue key itself through `live()`. make_merged,
+  chain_edits, select_through_chains and both range merges use it.
+- **Cost.** A bottom level has nothing under it to hide, so it skips the step
+  back. A RANGE over a plain hash space costs what it did.
+
+Test: livewalktest.py gained an otop/obase case in both sharding kinds. a2 and
+a3 are overdue in top and live in base. 26 failures on the 1127 build, 0 after.
+Short suite: 194 of 194 pass.
+
+## 1075. Live-read accessor, step three: the raw accessors say they are raw [18-12-2026]
+TODO 1129. Step three of the survey's proposal: a grep for raw_ shows every
+caller that can see a tomb, an overdue key or a deleted leaf.
+
+- **Renamed on the shard:** local_leaf is now raw_leaf, lower_bound is
+  raw_lower_bound (both overloads), tree_minimum is raw_minimum, tree_maximum is
+  raw_maximum, and get_last_leaf_added is raw_last_added. abstract_shard.h says
+  what raw_ means and what a reader uses instead.
+- **art::raw_iterator** is an alias of art::iterator (art/iterator.h). Code
+  outside src/art uses the alias. art keeps its own name inside, so the change
+  stays out of the tree code.
+- **No behaviour change.** It is names and comments only.
+- **Where raw reads remain** (calls per file): sharded_store.cpp 28, shard.cpp
+  18, ordered_api.cpp 18, range_index.cpp 8, then key_type.h, hash_api.cpp,
+  foreign.cpp and export_api.cpp at 4 each. keys_api.cpp, tx_api.cpp,
+  list_api.cpp, key_space.cpp and function_api.cpp have 1 to 3 each. ordered_api
+  and hash_api walk inside one container. Those are the next to move onto a live
+  walk.
+- No Windows or test code used the old names.
+
+Test: test/rawnamestest.py (TestRawNames, short) refuses the old names outside
+src/art. It found 104 on the old tree and 0 after. The release build compiles.
+Short suite: 195 of 195 pass.
+
+## 1076. Live-read accessor, step five: the shard decides hash or tree [18-12-2026]
+
+Asked: step five of the refactor. Callers stop passing flag_is_hashed. The
+shard files each key itself.
+
+The rule is `shard::hash_only(key)` in shard.h. A key lives in the hash, and
+only there, when the shard is unordered and the key's lead byte is not a
+container lead. Plain, function and meta keys go to the hash in an unordered
+space, as they did. Container keys go to the tree.
+
+Write side. insert_unlogged sets the flag from hash_only, whatever the caller
+sent. insert_cached_miss decides under the latch; foreign.cpp used to read the
+space's flag before the latch, the TODO 1121 race. Every set_hashed outside
+the shard is gone: fs.cpp, foreign.cpp, key_space.cpp, dictionary_compressor.cpp,
+meta_keys.cpp, scratch_container.cpp, function_api.cpp (three places) and
+keys_api.cpp, whose read_where helper is removed. carried_to lost its unused
+target argument. Explicit hash_insert and tree_insert calls (tombs, layers,
+range index, migration) still choose their place on purpose.
+
+Read side. search, raw_leaf, is_present, update_unlogged, local_state and
+restore all treated unordered as "hash only". They now use hash_only, so a
+container key in an unordered space is looked up in the tree.
+
+What the survey predicted: a writer that forgets the flag. What it found was
+three bugs, all live before the change:
+
+- SPACES MERGE from an ordered space into an unordered one copied each leaf
+  with the source's flag. The target answered OK. GET and EXISTS missed,
+  DBSIZE said 0, KEYS listed the keys.
+- HGET, HMGET and HEXISTS returned nothing in any unordered space, even for a
+  hash written by HSET. search looked only in the hash; fields live in the
+  tree. HTTL and update paths on container keys had the same gap.
+- A script writing a field (`barch.space[s]:container(h)[f] = v`) set the
+  hashed flag, so the field went to the hash. HGETALL walks the tree and did
+  not see it.
+
+Test: test/shardhashedtest.py (TestShardHashed, short, port 14127). On the
+old binary the MERGE and HGET checks fail. The script case was proved by
+putting the old write rule back for one build: HGETALL and HGET miss the
+field. All pass on the new code. Short suite: 196 of 196 pass.
+
+Left as it was:
+
+- DBSIZE in an unordered space counts the hash only, so containers are not
+  counted. That was true before and is not part of this change.
+- Data saved by an old build may hold a container field a script put in an
+  unordered space's hash. The new reads look for it in the tree and miss it.
+  HGETALL missed it before too.
+
+## 1077. INCRBYFLOAT and HINCRBYFLOAT refuse a sum that is not finite [19-12-2026]
+TODO 1131.
+
+- **Cause.** `leaf_numeric_update` in keys.h checked for a wrap by casting the
+  step to `long long`. For a double past 2^63 that cast is undefined. On x86
+  1.7e308 came out negative. A positive overflow then failed the wrong check
+  and INCRBYFLOAT answered "value is not a valid float". A negative overflow
+  passed both checks and stored "-inf".
+- **Worse than the TODO said.** HINCRBYFLOAT stored "-inf" and replied with it.
+  It answered a positive overflow with "increment or decrement would overflow".
+- **Fix.** For a floating type the function now refuses a sum that is not
+  finite and stores nothing. Integer types keep the old cast check. The cast
+  matters there: UDECRBY passes its step to an unsigned type as a wrapped
+  negative. A first try with `by > 0` broke TestRespClientLocal on UDECRBY.
+- INCRBYFLOAT and HINCRBYFLOAT answer "increment would produce NaN or
+  Infinity" for that case, as redis does. INCRBYFLOAT's old check after the
+  write is gone; it never ran before the store.
+- Step 6 of the live-read survey needed nothing: DONE 1071 already removed
+  `numeric_status::compressed`, and every numeric path decompresses.
+
+`test/floatoverflowtest.py` is TestFloatOverflow, label short, port 14129.
+On the old code it failed 5 of 13. The short suite passes: 197 of 197,
+release build.
+
+## 1078. Live-read accessor, step four: one helper copies a leaf [19-12-2026]
+TODO 1132.
+
+- **The helper.** `barch::carried` in src/plain_value.h gives a leaf's value
+  and options fit to write under another key or in another space. The value
+  is copied out. A compressed value stays compressed within one space. Going
+  to another space, or when asked, it is decompressed with the source's
+  dictionary. The options carry the source's expiry and volatile flag and
+  never keep_ttl. They say nothing about hash or tree; the shard decides
+  (DONE 1076).
+- **Callers.** MOVE and COPY DB (`carried_to` is gone), RENAME and same-space
+  COPY (`move_value`), and SPACES MERGE (`shard::merge`). RETRIEVE was on the
+  survey's list, but it copies a whole space to the same name on another
+  server. It doesn't copy leaf by leaf, so it doesn't use the helper.
+- **Bug found.** A default `key_options` and `leaf::options()` both set
+  keep_ttl. Onto a key that exists, keep_ttl keeps the target's old expiry. So
+  COPY DB REPLACE, COPY REPLACE, RENAME and MERGE all left the target's TTL:
+  a source with a TTL lost it, and one without could still expire. DONE 1071
+  said `carried_to` dropped keep_ttl; it didn't, since the default sets it.
+  That only showed when the target existed.
+- **Merge change.** A value merge can't decompress used to go across as it
+  was, which the target can't read. Now it stays behind and the error is
+  logged.
+
+`test/carriedttltest.py` is TestCarriedTtl, label short, port 14131. On the
+old code it failed 8 of 18: every TTL check, both ways, for all four
+commands. The short suite passes: 198 of 198, release build.
+
+## 1079. DBSIZE in an unordered space counts container entries [19-12-2026]
+
+Asked: fix the DBSIZE container count in unordered spaces.
+
+Found: `shard::get_size` counted only the hash when the shard was unordered.
+Since TODO 1130 an unordered space keeps plain keys in the hash and
+container entries in the tree, never both. So HSET, RPUSH and ZADD left
+DBSIZE where it was, while an ordered space counted each entry.
+
+Fix: an unordered shard counts the hash plus the tree. An ordered shard
+counts the tree, as before; in hybrid mode the hash is only an index there.
+
+Test: test/dbsizeunorderedtest.py (TestDbsizeUnordered, short, port 14133).
+The same writes go to an ordered and an unordered space, and DBSIZE must
+agree after each one. SIZE must agree too, and the count must survive a
+SAVE and a restart. The old code failed 6 checks. Short suite: 199 of 199
+pass.
+
+## 1080. A load moves an old save's container keys from the hash to the tree [19-12-2026]
+
+Asked: fix the old saved container fields in the hash. DONE 1076 left this.
+
+Found: before TODO 1130 a script field write set the hashed flag. So a save
+from then can hold a container key (lead 8-11) in an unordered space's hash.
+Since TODO 1130 reads look for container keys in the tree, so HGET, HGETALL,
+HLEN and LRANGE missed them. DBSIZE still counted them, through the hash.
+
+Fix: `load_hash` notes each hashed leaf with a container lead.
+`refile_hashed_containers` then takes each one off the hash and puts it in
+the tree. It keeps the value, expiry, volatile and compressed flags, and a
+tomb stays a tomb. When the tree already has the key, the tree's copy stays:
+every write since TODO 1130 goes there, so it is the newer one. The load
+logs how many it moved and dropped. The keys are gathered in a scratch set,
+not a growing vector.
+
+Test knob: BARCH_TEST_OLD_HASH_LAYOUT makes `hash_only` file container keys
+in an unordered hash, the old way. It is read once into a static.
+
+Test: test/oldhashedfieldstest.py (TestOldHashedFields, short, port 14135).
+A server with the knob writes a hash, a list and a plain key, and saves. A
+server without it loads and checks HGET, HGETALL, HLEN, LRANGE, GET and
+DBSIZE. It adds a field, saves, restarts and checks again. The old load
+code failed 12 checks. The fix passes all 20. The case where the tree
+already holds the key is not tested.
+
+Also found: TestShardHashed (TODO 1130), TestFloatOverflow (1131),
+TestCarriedTtl (1132) and TestDbsizeUnordered (1133) skipped under ctest.
+scale.workdir() moves into the test's directory before the script looks
+for barchd there, and none of them had BARCHD set. They printed SKIP and
+ctest counted a pass. Their proofs on old and new code were run by hand
+with the binary, so those findings stand, but the suite counts in DONE
+1076 to 1079 included four skips. Each now gets BARCHD in its ENVIRONMENT,
+like the other barchd tests. All four pass for real. Short suite: 200 of
+200 pass, and no test printed SKIP.
+
+## 1081. A load with a container key in both the tree and the hash keeps the tree's [19-12-2026]
+
+Asked: test the case DONE 1080 left untested, where the tree already has the
+key being moved out of the hash.
+
+Made the save in two steps. A plain server writes h.a = "tree" and h.c =
+"tree only" to an unordered space and saves. A server with
+BARCH_TEST_OLD_HASH_LAYOUT loads it and writes h.a = "hash" and h.b = "hash
+only". Its reads look in the hash only, so it does not see the tree's h.a
+and adds a second copy. It saves both.
+
+A plain load answers h.a = "tree" and finds b and c. HLEN is 3, and DBSIZE
+matches a space written the new way. No code changed; the rule held.
+
+Proof the save held both copies: for one build the load kept the hash's
+copy instead. HGETALL and HGET then answered "hash" and failed. HLEN and
+DBSIZE still passed, since either way there is one copy of each key.
+
+Test: four checks added to test/oldhashedfieldstest.py (TestOldHashedFields).
+Short suite: 200 of 200 pass, no test printed SKIP.
+
+## 1082. A skipped test reports as skipped, not passed [19-12-2026]
+
+Asked: make skipped tests report as skipped with SKIP_RETURN_CODE.
+
+Before: a test that couldn't run printed SKIP and exited 0, so ctest
+counted a pass. That hid five tests that never found barchd (DONE 1080).
+win32/run_tests.py looked for a line starting with SKIP instead. That also
+marked a whole test skipped when it skipped only one part, such as TLS.
+
+Changed:
+
+- test/scale.py has `SKIPPED = 77`. A whole-test skip exits with it: 252
+  sites in 246 scripts went from `sys.exit(0)` to `sys.exit(scale.SKIPPED)`.
+  torn_write_fuzz.py, valkey_diff_fuzz.py and soak_testing/tx_elle.py
+  return 77 from main; they don't import scale.
+- A skip of one part still exits 0, because the rest ran: TLS and unix
+  socket parts, Raft-space parts, the HTTP part of txrunscopetest, strace
+  in savepairtest, the live fill in foreign_mysql and foreign_postgres.
+- CMakeLists.txt ends by setting SKIP_RETURN_CODE 77 on every test in the
+  directory. It stays last so it reaches them all; ctest reports 375 of
+  375 with it. No test ran by ctest returned 77 for another reason.
+- win32/run_tests.py reads exit code 77 as SKIP and takes the reason from
+  the SKIP line. The scan of exit-0 output is gone.
+
+Proof: with barchd moved aside, ctest showed TestDbsizeUnordered and
+TestValkeyDiffFuzz as Skipped and listed them, and still exited 0. The
+Windows runner, run on this Linux build, showed PASS with the binary and
+SKIP with the reason without it.
+
+Seen, not changed: the Windows runner does not expand ${TEST_BUILD_DIR} in
+TestValkeyDiffFuzz's --valkey path, so that test skips under it. Before
+this it skipped there too, by its SKIP line.
+
+Short suite: 200 of 200 pass, none skipped.

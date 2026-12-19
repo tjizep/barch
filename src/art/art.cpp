@@ -895,9 +895,9 @@ art::node_ptr art::find(const tree* t, value_type key) {
 }
 #include "iterator.h"
 
-art::iterator::iterator(barch::shard_ptr t) : t(t) {
+art::raw_iterator::iterator(barch::shard_ptr t) : t(t) {
     if (!t) return;
-    auto lb = t->tree_minimum(); //inner_min_bound(tl, t, key);
+    auto lb = t->raw_minimum(); //inner_min_bound(tl, t, key);
     if (lb.null()) return;
     const art::leaf *al = lb.peek_leaf();
     if (!al) {
@@ -907,13 +907,13 @@ art::iterator::iterator(barch::shard_ptr t) : t(t) {
     }
 }
 
-art::iterator::iterator(barch::shard_ptr t, value_type unfiltered_key) : t(t) {
+art::raw_iterator::iterator(barch::shard_ptr t, value_type unfiltered_key) : t(t) {
     ++statistics::lb_ops;
     try {
         if (!t) return;
         std::string kbuf;
         value_type key = s_filter_key(kbuf, unfiltered_key);
-        auto lb = t->lower_bound(tl, key); //inner_min_bound(tl, t, key);
+        auto lb = t->raw_lower_bound(tl, key); //inner_min_bound(tl, t, key);
         if (lb.null()) return;
         const art::leaf *al = lb.peek_leaf();
         if (!al) {
@@ -929,7 +929,7 @@ art::iterator::iterator(barch::shard_ptr t, value_type unfiltered_key) : t(t) {
     }
 }
 
-bool art::iterator::previous() {
+bool art::raw_iterator::previous() {
     if (!t) return false;
     statistics::iter_ops.fetch_add(1, std::memory_order_relaxed); // TODO 805
     c = nullptr;
@@ -945,7 +945,7 @@ bool art::iterator::previous() {
     return r;
 }
 
-bool art::iterator::next() {
+bool art::raw_iterator::next() {
     if (!t) return false;
     // one step, so a test can tell a skip from a walk by counting - TODO 805
     statistics::iter_ops.fetch_add(1, std::memory_order_relaxed);
@@ -967,28 +967,28 @@ bool art::iterator::next() {
 
 }
 
-bool art::iterator::end() const {
+bool art::raw_iterator::end() const {
     return !t || !c.is_leaf || (t->get_tree_size() > 1 && tl.empty()) || t->get_tree_size() == 0;
 }
 
-bool art::iterator::ok() const {
+bool art::raw_iterator::ok() const {
     return !end();
 }
 
-art::node_ptr art::iterator::current() const {
+art::node_ptr art::raw_iterator::current() const {
     if (!t) return nullptr;
     return c;
 }
 
-const art::leaf *art::iterator::l() const {
+const art::leaf *art::raw_iterator::l() const {
     return current().peek_leaf();
 }
 
-art::value_type art::iterator::key() const {
+art::value_type art::raw_iterator::key() const {
     if (!t) return {};
     return l()->get_key();
 }
-bool art::iterator::last() {
+bool art::raw_iterator::last() {
     if (!t || !t->get_tree_size()) return false;
     tl.clear();
     /*
@@ -1021,12 +1021,12 @@ bool art::iterator::last() {
     return true;
 }
 
-art::value_type art::iterator::value() const {
+art::value_type art::raw_iterator::value() const {
     if (!t) return {};
     return l()->get_value();
 }
 
-bool art::iterator::remove() const {
+bool art::raw_iterator::remove() const {
     if (end()) return false;
     /*
      * Through the shard's own remove, so it's in the change log and replicated
@@ -1040,7 +1040,7 @@ bool art::iterator::remove() const {
     return t->remove(value_type{copy.data(), (unsigned) copy.size()}, [](const node_ptr &) {});
 }
 #if 0
-bool art::iterator::update(std::function<node_ptr(const leaf *l)> updater) {
+bool art::raw_iterator::update(std::function<node_ptr(const leaf *l)> updater) {
     if (end()) return false;
     auto &el = last_el(tl);
     art::node_ptr n = el.child;
@@ -1057,7 +1057,7 @@ bool art::iterator::update(std::function<node_ptr(const leaf *l)> updater) {
     return false;
 }
 
-bool art::iterator::update(int64_t ttl, bool volat) {
+bool art::raw_iterator::update(int64_t ttl, bool volat) {
     return update([&](const art::leaf *l) -> node_ptr {
         auto opts = l->options();
         opts.set_volatile(volat);
@@ -1066,7 +1066,7 @@ bool art::iterator::update(int64_t ttl, bool volat) {
     });
 }
 
-bool art::iterator::update(int64_t ttl) {
+bool art::raw_iterator::update(int64_t ttl) {
     return update([&](const art::leaf *l) -> node_ptr {
         auto opts = l->options();
         opts.set_expiry(ttl);
@@ -1074,13 +1074,13 @@ bool art::iterator::update(int64_t ttl) {
     });
 }
 
-bool art::iterator::update(value_type value, int64_t ttl, bool volat) {
+bool art::raw_iterator::update(value_type value, int64_t ttl, bool volat) {
     return update([&](const art::leaf *l) -> node_ptr {
         return t->make_leaf(l->get_key(), value, ttl, volat, false);
     });
 }
 
-bool art::iterator::update(value_type value) {
+bool art::raw_iterator::update(value_type value) {
     return update([&](const art::leaf *l) -> node_ptr {
         return t->make_leaf(l->get_key(), value, l->expiry_ms(), l->is_volatile(), false);
     });
@@ -1167,7 +1167,7 @@ int64_t art::fast_distance(const trace_list &ia, const trace_list &b) {
     return indexed_distance(ia, b);
 }
 
-int64_t art::iterator::distance(const iterator &other) const {
+int64_t art::raw_iterator::distance(const iterator &other) const {
     iterator a = *this;
     iterator b = other;
     int64_t r = 0;
@@ -1183,7 +1183,7 @@ int64_t art::iterator::distance(const iterator &other) const {
     return r;
 }
 
-int64_t art::iterator::distance(value_type other, bool traced) const {
+int64_t art::raw_iterator::distance(value_type other, bool traced) const {
     iterator a = *this;
     int64_t r = 0;
     auto prev = a.key();
@@ -1202,7 +1202,7 @@ int64_t art::iterator::distance(value_type other, bool traced) const {
     return r;
 }
 
-int64_t art::iterator::fast_distance(const iterator &other) const {
+int64_t art::raw_iterator::fast_distance(const iterator &other) const {
     return art::fast_distance(this->tl, other.tl);
 }
 
@@ -1214,7 +1214,7 @@ int64_t art::iterator::fast_distance(const iterator &other) const {
  * way, picking at each node the child whose count covers what is left. The trace
  * built on the way down is an ordinary one, so next() and previous() work after it.
  */
-int64_t art::iterator::skip(int64_t n) {
+int64_t art::raw_iterator::skip(int64_t n) {
     if (n <= 0 || !ok())
         return 0;
     // a tree of one key keeps its leaf as the root and has no trace to climb.
@@ -1276,7 +1276,7 @@ int64_t art::iterator::skip(int64_t n) {
     return n - left;
 }
 
-void art::iterator::log_trace() const {
+void art::raw_iterator::log_trace() const {
     size_t ctr = 0;
     barch::log({"=======-iterator trace-========"});
     barch::log({"  tree size: ", this->t->get_tree_size()});
@@ -2070,9 +2070,8 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                     if (l->key_len() > size) {
                         throw std::runtime_error("art::glob: key too long");
                     }
-                    // a tomb is a cached foreign miss, absent to GET, EXISTS, SCAN and
-                    // DBSIZE, so KEYS and VALUES leave it out too - TODO 915
-                    if (!(l->deleted() || l->expired() || l->is_tomb())) {
+                    // what a GET sees and nothing else - TODO 915, 1127
+                    if (l->live()) {
                         if (!spec.count
                             && counter.fetch_add(1, std::memory_order_relaxed) + 1 > spec.max_count) {
                             return false;
@@ -2171,7 +2170,8 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                     if (l->key_len() > size) {
                         throw std::runtime_error("art::glob: key too long");
                     }
-                    if (!(l->deleted() || l->expired())) {
+                    // a tomb holds no value to match - TODO 1127
+                    if (l->live()) {
                         if (!spec.count
                             && counter.fetch_add(1, std::memory_order_relaxed) + 1 > spec.max_count) {
                             return false;

@@ -723,7 +723,7 @@ namespace barch {
 static bool holds_containers(const heap::vector<shard_ptr>& shards) {
     const uint8_t lowest[1] = {art::tcomposite_list};
     for (auto& s : shards) {
-        auto n = s->lower_bound(art::value_type{lowest, 1u});
+        auto n = s->raw_lower_bound(art::value_type{lowest, 1u});
         if (n.null() || !n.is_leaf) continue;
         auto k = n.const_leaf()->get_key();
         if (k.size && art::is_container_lead(k.bytes[0])) return true;
@@ -2504,7 +2504,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                     return true;
                 continue;
             }
-            art::iterator i(t, lo);
+            art::raw_iterator i(t, lo);
             if (i.ok() && (hi.empty() || i.key() < hi))
                 return true;
         }
@@ -2742,7 +2742,6 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             auto v = art::value_type{value};
             auto t = this->get(v);
             key_options spec;
-            spec.set_hashed(!opt_ordered_keys);
             storage_release r(t);
             t->opt_insert(spec,k.get_value(),v,true,fc);
             return true;

@@ -1249,7 +1249,6 @@ namespace functions {
             barch::sharded_store store(space);
             store.with_key_write(k, [&](const barch::shard_ptr& t) {
                 art::key_options opts;
-                opts.set_hashed(!t->opt_ordered_keys);
                 // a whole new value, so it drops the key's deadline as SET does - TODO 769
                 opts.set_keep_ttl(false);
                 t->opt_insert(opts, k, v, true, fc);
@@ -1461,7 +1460,6 @@ namespace functions {
             auto fc = [](const art::node_ptr&) -> void {};
             store.with_container_write(n, [&](const barch::shard_ptr& t) {
                 art::key_options opts;
-                opts.set_hashed(!t->opt_ordered_keys);
                 t->insert(opts, key, v, true, fc);
             });
             return true;
@@ -1507,7 +1505,7 @@ namespace functions {
             // that shard rather than ranging over the space
             store.with_container_read(n, [&](const barch::shard_ptr& t) {
                 size_t taken = 0;
-                for (art::iterator i(t, lo); i.ok() && taken < want; i.next()) {
+                for (art::raw_iterator i(t, lo); i.ok() && taken < want; i.next()) {
                     auto k = i.key();
                     if (!(k < hi))
                         break;
@@ -3153,7 +3151,6 @@ namespace functions {
         barch::sharded_store store(space);
         store.with_key_write(key, [&](const barch::shard_ptr& t) {
             art::key_options opts;
-            opts.set_hashed(!t->opt_ordered_keys);
             t->opt_insert(opts, key, art::value_type{source.data(), source.size()}, true, fc);
         });
         forget_exposed(space->canonical());

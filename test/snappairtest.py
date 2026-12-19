@@ -33,10 +33,10 @@ PORT = scale.port(default=14370)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 if os.geteuid() == 0:
     print("SKIP: root can write to a read-only data dir")
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 N = 6000
 

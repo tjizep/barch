@@ -370,7 +370,7 @@ int ZADD(caller& call, const arg_t &argv) {
         auto found = t->search(member_ix);
         if (!found.null() && found.is_leaf) {
             auto fl = found.const_leaf();
-            if (!fl->is_tomb() && !fl->deleted() && !fl->expired()) {
+            if (fl->live()) {
                 auto sk = fl->get_value();
                 if (sk.size >= score_prefix.size + numeric_key_size) {
                     old_score = conversion::enc_bytes_to_dbl(
@@ -494,7 +494,7 @@ int ZREM(caller& call, const arg_t& argv) {
         auto leaf = t->search(wanted);
         if (!leaf.null() && leaf.is_leaf) {
             auto l = leaf.const_leaf();
-            if (!l->is_tomb() && !l->deleted() && !l->expired()) {
+            if (l->live()) {
                 const uint32_t mk = keep(wanted);
                 found.emplace_back(mk, keep(l->get_value()));
             }
@@ -560,11 +560,11 @@ int ZINCRBY(caller& call, const arg_t& argv) {
     art::value_type field_key = qfield->create(art::ts_ordered_map, {IX_MEMBER, container, target});
     auto prefix = q1->create(art::ts_ordered_map, {container},false);
 
-    art::iterator fields(t, field_key);
+    art::raw_iterator fields(t, field_key);
     if (fields.ok()) {
         auto kf = fields.key();
         if (kf.starts_with(field_key)) {
-            art::iterator scores(t, fields.value());
+            art::raw_iterator scores(t, fields.value());
             if (scores.ok()) {
                 auto k = scores.key();
                 auto val = scores.value();
@@ -665,7 +665,7 @@ int ZCOUNT(caller& call, const arg_t& argv) {
     auto prefix = pq->create(art::ts_ordered_map, {container}, false);
     auto upper = uq->create(art::ts_ordered_map, {container, mx}, false);
     long long count = 0;
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     while (ai.ok()) {
         auto ik = ai.key();
         if (!ik.starts_with(prefix)) break;
@@ -738,7 +738,7 @@ static int zrange_by_index(caller& call, barch::shard_ptr t, const art::zrange_s
     // member is whatever length the caller gave it, and there is no bound to slice at
     struct scored { art::value_type score, member; };
     heap::std_vector<scored> found;
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     auto is_member = [&](art::value_type v) {
         return v.size > prefix.size + numeric_key_size;
     };
@@ -763,7 +763,7 @@ static int zrange_by_index(caller& call, barch::shard_ptr t, const art::zrange_s
         if (ai.ok() && ai.key().starts_with(prefix)) {
             query uq;
             auto upper = uq->create(art::ts_ordered_map, {container, art::ts_end});
-            art::iterator e(t, upper);
+            art::raw_iterator e(t, upper);
             if (e.ok()) {
                 n = ai.fast_distance(e);
             } else {
@@ -919,7 +919,7 @@ static int zrange(caller& call, barch::shard_ptr t, const art::zrange_spec &spec
     bool skip_ahead = forward_limit && spec.offset > 0 && spec.count != 0
                       && counts_match_walk(t);
     const bool stop_when_full = forward_limit && spec.count > 0;
-    art::iterator ai(t,lower);
+    art::raw_iterator ai(t,lower);
     while (ai.ok()) {
         auto v = ai.key();
         if (!v.starts_with(prefix)) {
@@ -1244,7 +1244,7 @@ int ZCARD(caller& call, const arg_t& argv) {
     auto lower = lq->create(art::ts_ordered_map, {container});
     auto upper = uq->create(art::ts_ordered_map, {container, art::ts_end});
     long long count = 0;
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     while (ai.ok()) {
         if (!ai.key().starts_with(lower.pref(1))) break;
         if (ai.key() <= upper) {
@@ -1295,7 +1295,7 @@ static bool member_score(barch::sharded_store& kstore, const std::string& set,
         auto n = t->search(mkey);
         if (n.null() || !n.is_leaf) return;
         auto l = n.const_leaf();
-        if (l->is_tomb() || l->deleted() || l->expired()) return;
+        if (!l->live()) return;
         // the index holds the score key, and the score is the component after the name
         auto sk = l->get_value();
         if (sk.size < prefix.size + numeric_key_size) return;
@@ -1312,12 +1312,12 @@ static void each_member(barch::sharded_store& kstore, const std::string& set,
     auto container = conversion::convert(art::value_type{set});
     art::value_type lower = lq.create(art::ts_ordered_map, {container});
     kstore.with_container_read(art::value_type{set}, [&](const barch::shard_ptr& t) {
-        for (art::iterator i(t, lower); i.ok(); i.next()) {
+        for (art::raw_iterator i(t, lower); i.ok(); i.next()) {
             auto v = i.key();
             if (!v.starts_with(lower.pref(1))) break;
             if (v.size < lower.size + numeric_key_size) continue;
             const art::leaf *l = i.l();
-            if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+            if (!l || !l->live()) continue;
             auto encoded_number = v.sub(lower.size, numeric_key_size);
             cb(v.sub(lower.size + numeric_key_size),
                conversion::enc_bytes_to_dbl(encoded_number));
@@ -1748,12 +1748,12 @@ int ZREMRANGEBYSCORE(caller& call, const arg_t& argv) {
     auto prefix = pq->create(art::ts_ordered_map, {container}, false);
     struct scored { std::string score, member; };
     heap::std_vector<scored> doomed;
-    for (art::iterator ai(t, lower); ai.ok(); ai.next()) {
+    for (art::raw_iterator ai(t, lower); ai.ok(); ai.next()) {
         auto v = ai.key();
         if (!v.starts_with(prefix)) break;
         if (v.size <= prefix.size + numeric_key_size) continue;
         const art::leaf *l = ai.l();
-        if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+        if (!l || !l->live()) continue;
         auto enc = v.sub(prefix.size, numeric_key_size);
         double sc = conversion::enc_bytes_to_dbl(enc);
         if (sc < lo || sc > hi) continue;
@@ -1994,14 +1994,14 @@ int ZSCAN(caller& call, const arg_t& argv) {
         art::value_type prefix = iq.create(art::ts_ordered_map, {IX_MEMBER, container}, false);
         art::value_type score_prefix = sq.create(art::ts_ordered_map, {container}, false);
         art::value_type start = from.empty() ? prefix : art::value_type{from};
-        art::node_ptr lb = t->lower_bound(start);
+        art::node_ptr lb = t->raw_lower_bound(start);
         if (lb.null() || !lb.is_leaf) return;
         barch::scan_page_core::page page(count);
-        for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
+        for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
             auto k = i.key();
             if (!k.starts_with(prefix)) return;
             const art::leaf *l = i.l();
-            if (!l || l->is_tomb() || l->deleted() || l->expired()) continue;
+            if (!l || !l->live()) continue;
             auto sk = l->get_value();
             if (sk.size < score_prefix.size + numeric_key_size) continue;
             const auto member = sk.sub(score_prefix.size + numeric_key_size);
@@ -2141,7 +2141,7 @@ static void walk_zpop(const barch::shard_ptr& t, art::value_type lower, art::val
                       bool want_max, int64_t count, F&& f) {
     heap::vector<uint8_t> at;
     for (int64_t n = 0; n < count; ++n) {
-        art::iterator i(t, n ? art::value_type{at.data(), at.size()} : (want_max ? upper : lower));
+        art::raw_iterator i(t, n ? art::value_type{at.data(), at.size()} : (want_max ? upper : lower));
         if (want_max) {
             // the first iterator sits past the set, or nowhere when the set is last
             if (!n && !i.ok()) i.last();
@@ -2233,7 +2233,7 @@ static bool zset_has_items(const barch::shard_ptr& t, art::value_type name) {
     auto container = conversion::convert(name);
     query lq;
     auto lower = lq->create(art::ts_ordered_map, {container}, false);
-    art::iterator i(t, lower);
+    art::raw_iterator i(t, lower);
     if (!i.ok()) return false;
     const auto v = i.key();
     return v.starts_with(lower) && v.size >= lower.size + numeric_key_size;
@@ -2831,7 +2831,7 @@ int ZRANK(caller& call, const arg_t& argv) {
     int64_t position = 0;
     bool found = false;
     art::value_type score{};
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     while (ai.ok()) {
         auto v = ai.key();
         if (!v.starts_with(prefix)) break;
@@ -2895,7 +2895,7 @@ int ZREVRANK(caller& call, const arg_t& argv) {
     int64_t n = 0;
     bool found = false;
     art::value_type score{};
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     while (ai.ok()) {
         auto v = ai.key();
         if (!v.starts_with(prefix)) break;
@@ -2956,7 +2956,7 @@ int ZREMRANGEBYRANK(caller& call, const arg_t& argv) {
     auto prefix = pq->create(art::ts_ordered_map, {container}, false);
     struct scored { std::string score, member; };
     heap::std_vector<scored> found;
-    art::iterator ai(t, lower);
+    art::raw_iterator ai(t, lower);
     while (ai.ok()) {
         auto v = ai.key();
         if (!v.starts_with(prefix)) break;
@@ -3026,8 +3026,8 @@ int ZFASTRANK(caller& call, const arg_t& argv) {
         return call.push_ll(0);
     }
 
-    art::iterator first(t, min_key);
-    art::iterator last(t, max_key);
+    art::raw_iterator first(t, min_key);
+    art::raw_iterator last(t, max_key);
 
     int64_t rank = 0;
     if (first.ok() && last.ok()) {

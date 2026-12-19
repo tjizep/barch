@@ -92,7 +92,7 @@ def https_get(cert, path):
 tls = make_tls_files()
 if tls is None:
     print("SKIP https test: no openssl to make a certificate with")
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 cert, key = tls
 
 print("start https test", flush=True)

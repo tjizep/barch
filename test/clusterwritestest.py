@@ -44,7 +44,7 @@ BASE = scale.port(default=30900)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 SPACE = "orders"
 failures = 0
@@ -258,7 +258,10 @@ def index_lines(c):
 # leader's DICTIONARY GET is set back as it is, which every member takes since each
 # has that one
 LOGGED = [
-    ("KSOPTIONS", [["KSOPTIONS", "SET", "UNORDERED"], ["KSOPTIONS", "SET", "ORDERED"]],
+    # only an empty space switches - TODO 1121. Each logged command leaves its
+    # raft.ran meta key, so the space is flushed before each switch
+    ("KSOPTIONS", [["FLUSHDB"], ["KSOPTIONS", "SET", "UNORDERED"],
+                   ["FLUSHDB"], ["KSOPTIONS", "SET", "ORDERED"]],
      lambda n: n.client(SPACE).execute_command("KSPACE", "OPTION", "GET", "ORDERED")),
     ("KSPACE/OPTION/SET", [["KSPACE", "OPTION", "SET", "LRU", "ON"]],
      lambda n: n.client(SPACE).execute_command("KSPACE", "OPTION", "GET", "LRU")),

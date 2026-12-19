@@ -78,11 +78,11 @@ uint64_t visible_keys_holding_lock(const shard_ptr& t) {
     // Two bytes each: a key of one is refused as too short, and no stored key
     // has a zero byte inside it, so 1 comes before anything that follows the lead
     const char lo_b[2] = {(char) art::tmeta, 1}, hi_b[2] = {(char) (art::tmeta + 1), 1};
-    art::iterator i(t, art::value_type{lo_b, 2});
+    art::raw_iterator i(t, art::value_type{lo_b, 2});
     if (!i.ok())
         return all;
     int64_t meta = 0;
-    art::iterator j(t, art::value_type{hi_b, 2});
+    art::raw_iterator j(t, art::value_type{hi_b, 2});
     if (!j.ok()) {
         j.last();
         ++meta;
@@ -162,66 +162,44 @@ static heap::vector<shard_ptr> levels_of(const shard_ptr& shard) {
 }
 
 /*
+ * An iterator on the first leaf at or past lower, expired ones included - TODO 1128.
+ * art's lower bound steps over expired leaves. A merge needs them: an overdue key in
+ * an upper level must still hide the key below it. So step back over what the lower
+ * bound skipped. The walk drops the overdue key itself later, through live().
+ */
+static art::raw_iterator start_at(const shard_ptr& s, art::value_type lower, bool upper = true) {
+    art::raw_iterator it(s, lower);
+    // a bottom level hides nothing, so it skips the step back
+    if (!upper || lower.empty())
+        return it;
+    art::raw_iterator p = it;
+    bool moved = it.ok() ? p.previous() : p.last();
+    while (moved && p.ok() && !(p.key() < lower)) {
+        it = p;
+        moved = p.previous();
+    }
+    return it;
+}
+
+/*
  * One iterator over a shard and its whole chain, in key order. On equal keys the
  * merge hands out the first iterator's, so the shard nearest the top wins, a tomb
  * there included, which the walks skip - TODO 701. It used to take one level, so a
  * walk of c on b on a never saw a.
  */
 art::merge_iterator make_merged(const shard_ptr& shard, art::value_type lower) {
-    heap::vector<art::iterator> each;
-    for (const auto& s : levels_of(shard))
-        each.emplace_back(s, lower);
+    heap::vector<art::raw_iterator> each;
+    const auto levels = levels_of(shard);
+    for (size_t i = 0; i < levels.size(); ++i)
+        each.push_back(start_at(levels[i], lower, i + 1 < levels.size()));
     return art::merge_iterator(each);
 }
 
-/** keys in [lo, hi) a client sees through a shard's chain: each once, no tombs - TODO 701 */
-static int64_t merged_count(const shard_ptr& t, art::value_type lo, art::value_type hi, bool skip_meta) {
-    int64_t n = 0;
-    // no lower bound: from the chain's smallest key. art::iterator(t) doesn't stand on
-    // the first key (it finds the minimum but never fills the trace it walks from)
-    std::string first;
-    if (lo.empty()) {
-        // the smallest of every level's, a layer's included - TODO 701
-        bool any = false;
-        for (const auto& s : levels_of(t)) {
-            auto m = s->tree_minimum();
-            if (!m.is_leaf)
-                continue;
-            const auto k = m.const_leaf()->get_key();
-            if (!any || k < art::value_type{first.data(), first.size()}) {
-                first.assign(k.chars(), k.size);
-                any = true;
-            }
-        }
-        if (!any)
-            return 0;
-        lo = art::value_type{first.data(), first.size()};
-    }
-    for (auto m = make_merged(t, lo); m.ok(); m.next()) {
-        const auto k = m.key();
-        if (!hi.empty() && !(k < hi))
-            break;
-        if (m.current().peek_leaf()->is_tomb())
-            continue;
-        if (skip_meta && k.size && art::is_meta_lead(k.bytes[0]))
-            continue;
-        ++n;
-    }
-    return n;
-}
-
-/*
- * The smallest and largest key a client sees through a shard's chain - TODO 701: the
- * top level holding a key decides, and a tomb there means it isn't there. min walks the
- * merge up from the smallest key of any level; max steps down, each time to the largest
- * key below the last one any level has, until the level that wins it holds no tomb.
- */
-static bool chain_minimum(const shard_ptr& t, std::string& out) {
-    const auto levels = levels_of(t);
-    std::string first;
+/** the smallest key of any level of a shard's chain, a layer's included - TODO 701 */
+static bool chain_first_key(const shard_ptr& t, std::string& first) {
     bool any = false;
-    for (const auto& s : levels) {
-        auto m = s->tree_minimum();
+    for (const auto& s : levels_of(t)) {
+        auto m = s->raw_minimum();
         if (!m.is_leaf)
             continue;
         const auto k = m.const_leaf()->get_key();
@@ -230,38 +208,93 @@ static bool chain_minimum(const shard_ptr& t, std::string& out) {
             any = true;
         }
     }
-    if (!any)
-        return false;
-    heap::vector<art::iterator> each;
-    for (const auto& s : levels)
-        each.emplace_back(s, art::value_type{first.data(), first.size()});
-    for (art::merge_iterator m(each); m.ok(); m.next()) {
-        if (m.current().peek_leaf()->is_tomb())
-            continue;
-        const auto k = m.key();
-        out.assign(k.chars(), k.size);
-        return true;
-    }
-    return false;
+    return any;
 }
 
-static bool chain_maximum(const shard_ptr& t, std::string& out) {
+void live_keys(const shard_ptr& t, art::value_type from, const live_cb& cb) {
+    // art::raw_iterator(t) doesn't stand on the first key (it finds the minimum but never
+    // fills the trace it walks from), so an open start begins at the smallest key
+    std::string first;
+    if (from.empty()) {
+        if (!chain_first_key(t, first))
+            return;
+        from = art::value_type{first.data(), first.size()};
+    }
+    for (auto m = make_merged(t, from); m.ok(); m.next()) {
+        const auto n = m.current();
+        if (!n.peek_leaf()->live())
+            continue;
+        if (!cb(m.key(), n))
+            return;
+    }
+}
+
+/*
+ * Whether a shard's node counts say what a walk of it would see - TODO 1127. The
+ * merge drops tombs and overdue keys and folds in a source, and `descendants` knows
+ * about none of them. With no source and no expiring leaf, the tree size and the
+ * live size only differ by the tombs.
+ */
+bool counts_are_live(const shard_ptr& t) {
+    return !t->sources() && t->get_tree_size() == t->get_size() && !t->may_hold_expiring();
+}
+
+/** keys in [lo, hi) a client sees through a shard's chain: each once, live only - TODO 701, 1127 */
+static int64_t merged_count(const shard_ptr& t, art::value_type lo, art::value_type hi, bool skip_meta) {
+    int64_t n = 0;
+    live_keys(t, lo, [&](art::value_type k, const art::node_ptr&) {
+        if (!hi.empty() && !(k < hi))
+            return false;
+        if (!(skip_meta && k.size && art::is_meta_lead(k.bytes[0])))
+            ++n;
+        return true;
+    });
+    return n;
+}
+
+/*
+ * The smallest and largest key a client sees through a shard's chain - TODO 701, 1127.
+ * The top level holding a key decides. A tomb there, or a key past its expiry, means
+ * the key isn't there. min is the first key live_keys hands out. max steps down, each
+ * time to the largest key below the last one any level has, until the leaf that wins
+ * it is live. A chain of one level is a plain shard, so every shard goes through here.
+ */
+static bool chain_minimum(const shard_ptr& t, std::string& out) {
+    bool found = false;
+    live_keys(t, {}, [&](art::value_type k, const art::node_ptr&) {
+        out.assign(k.chars(), k.size);
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+static bool chain_maximum(const shard_ptr& t, std::string& out, art::value_type below = {}) {
     const auto levels = levels_of(t);
-    std::string bound;
-    bool bounded = false;
+    // with `below`, the largest live key under it - MAX keeps clear of functions and
+    // meta keys that way
+    std::string bound(below.chars(), below.size);
+    bool bounded = !below.empty();
     for (;;) {
         std::string best;
-        bool found = false, tomb = false;
+        bool found = false, hidden = false;
         for (const auto& s : levels) {
             if (!s->get_tree_size())
                 continue;
             art::node_ptr n;
             if (!bounded) {
-                n = s->tree_maximum();
+                n = s->raw_maximum();
             } else {
-                // a lower bound, so the one before it is the largest below the bound
-                art::iterator it(s, art::value_type{bound.data(), bound.size()});
+                // a lower bound, so the one before it is the largest below the bound.
+                // art's lower bound steps over expired leaves, so it can land past one
+                // at the bound, or off the end. Step back until under it - TODO 1127
+                const art::value_type b{bound.data(), bound.size()};
+                art::raw_iterator it(s, b);
                 if (it.ok() ? (!it.previous() || !it.ok()) : (!it.last() || !it.ok()))
+                    continue;
+                while (it.ok() && !(it.key() < b))
+                    if (!it.previous()) break;
+                if (!it.ok() || !(it.key() < b))
                     continue;
                 n = it.current();
             }
@@ -273,13 +306,13 @@ static bool chain_maximum(const shard_ptr& t, std::string& out) {
             // only a larger key replaces it, so on equal keys the top level's stays
             if (!found || art::value_type{best.data(), best.size()} < k) {
                 best.assign(k.chars(), k.size);
-                tomb = n.const_leaf()->is_tomb();
+                hidden = !n.const_leaf()->live();
                 found = true;
             }
         }
         if (!found)
             return false;
-        if (!tomb) {
+        if (!hidden) {
             out = std::move(best);
             return true;
         }
@@ -424,7 +457,7 @@ static inline sharded_store::read_state state_here(const shard_ptr& t, art::valu
     // before a caller can see it - which is right for a command that wants the value
     // and is exactly the difference this function exists to report. The foreign path
     // reads it the same way, for the same reason
-    auto r = t->local_leaf(key);
+    auto r = t->raw_leaf(key);
     /*
      * A shard over a source (DEPENDS, a transaction's overlay) - TODO 707: a tomb here
      * is a key deleted, not a cached miss, and a key it doesn't hold is read from the
@@ -1280,7 +1313,6 @@ static bool ordered_downwards(ordered_run& run, size_t n, art::value_type bound,
 }
 
 bool sharded_store::minimum(const key_cb& cb) const {
-    art::value_type the_min;
     // both shared, but still a pair, so it takes the same canonical order everything
     // else does rather than source-then-self by habit
     if (ordered_shards()) {
@@ -1291,74 +1323,47 @@ bool sharded_store::minimum(const key_cb& cb) const {
         if (run.from({})) {
             do {
                 const auto& t = run.shard(run.top());
-                if (!t->get_tree_size()) continue;
-                art::node_ptr r = t->tree_minimum();
-                if (!r.is_leaf) continue;
-                cb(r.const_leaf()->get_key());
+                std::string k;
+                if (!chain_minimum(t, k)) continue;
+                cb(art::value_type{k.data(), k.size()});
                 return true;
             } while (run.more());
             return false;
         }
     }
     ks_two held(spc->source(), ks_mode::shared, spc, ks_mode::shared);
-    std::string chained;
-    bool any_chain = false;
+    // each shard through its chain, a transaction's snapshot included, held above -
+    // TODO 701. A shard of one level is its own chain, so tombs and overdue keys are
+    // skipped the same way in every shard - TODO 1127
+    std::string the_min;
+    bool any = false;
     for (const auto& t : shards()) {
-        if (t->sources()) {
-            // through the chain, a transaction's snapshot included, held above - TODO 701
-            std::string k;
-            if (chain_minimum(t, k) && (!any_chain || k < chained)) {
-                chained = std::move(k);
-                any_chain = true;
-            }
-            continue;
-        }
-        if (!t->get_tree_size()) continue;
-        art::node_ptr r = t->tree_minimum();
-        if (!r.is_leaf) continue;
-        auto cur = r.peek_leaf()->get_key();
-        if (the_min.empty() || cur < the_min) {
-            the_min = cur;
+        std::string k;
+        if (chain_minimum(t, k) && (!any || k < the_min)) {
+            the_min = std::move(k);
+            any = true;
         }
     }
-    if (any_chain && (the_min.empty() || art::value_type{chained.data(), chained.size()} < the_min))
-        the_min = art::value_type{chained.data(), chained.size()};
     // what a transaction saw: nothing below the smallest, for its phantom check - TODO 701
     if (auto* log = barch::tx_reading()) {
-        std::string past(the_min.chars(), the_min.size);
+        std::string past = the_min;
         past.push_back('\0');
-        log->saw_range(spc.get(), {}, the_min.empty() ? art::value_type{} : art::value_type{past.data(), past.size()});
+        log->saw_range(spc.get(), {}, !any ? art::value_type{} : art::value_type{past.data(), past.size()});
     }
-    if (the_min.empty()) return false;
-    cb(the_min); // still under the locks above, which is what keeps the_min alive
+    if (!any) return false;
+    cb(art::value_type{the_min.data(), the_min.size()});
     return true;
 }
 
 bool sharded_store::maximum_below(art::value_type bound, const key_cb& cb) const {
-    // the candidate has to be copied: key() points into the page the iterator is
-    // reading, and both moving it and looking at the next shard can take that away
     std::string best;
     bool found = false;
+    // through the shard's chain, live keys only - TODO 1127
     auto consider = [&](const shard_ptr& t) -> bool {
-        if (!t->get_tree_size()) return false;
-        art::iterator it(t, bound);
-        art::value_type cur;
-        if (it.ok()) {
-            // the constructor is a lower bound, so this landed on or past the bound
-            // and the one before it is what we want. A shard holding nothing but keys
-            // at or past the bound has no answer, which is what a false previous says
-            if (!it.previous() || !it.ok()) return false;
-            cur = it.key();
-        } else {
-            // nothing here is at or past the bound, so this shard's last key is the
-            // candidate. This is the only caller of last() that a thinly spread space
-            // exercises, so it is also what keeps TODO 138 fixed
-            if (!it.last() || !it.ok()) return false;
-            cur = it.key();
-        }
-        if (!(cur < bound)) return false;
-        if (!found || art::value_type{best} < cur) {
-            best.assign(cur.chars(), cur.size);
+        std::string k;
+        if (!chain_maximum(t, k, bound)) return false;
+        if (!found || best < k) {
+            best = std::move(k);
             found = true;
         }
         return true;
@@ -1386,16 +1391,15 @@ bool sharded_store::maximum_below(art::value_type bound, const key_cb& cb) const
 }
 
 bool sharded_store::maximum(const key_cb& cb) const {
-    art::value_type the_max;
     if (ordered_shards()) {
-        // the top shard with anything in it, holding only the shards down to it - TODO 703
+        // the top shard with anything live in it, holding only the shards down to it -
+        // TODO 703, 1127
         ordered_run run(*this);
         bool any = false;
         auto look = [&cb](const shard_ptr& t) -> bool {
-            if (!t->get_tree_size()) return false;
-            art::node_ptr r = t->tree_maximum();
-            if (!r.is_leaf) return false;
-            cb(r.const_leaf()->get_key());
+            std::string k;
+            if (!chain_maximum(t, k)) return false;
+            cb(art::value_type{k.data(), k.size()});
             return true;
         };
         if (ordered_downwards(run, shards().size(), {}, look, any))
@@ -1403,40 +1407,45 @@ bool sharded_store::maximum(const key_cb& cb) const {
     }
     ks_shared kss(spc->source());
     ks_shared ksl(spc);
-    std::string chained;
-    bool any_chain = false;
+    // each shard through its chain, as minimum does - TODO 701, 1127
+    std::string the_max;
+    bool any = false;
     for (const auto& t : shards()) {
-        if (t->sources()) {
-            // through the chain, a transaction's snapshot included, held above - TODO 701
-            std::string k;
-            if (chain_maximum(t, k) && (!any_chain || chained < k)) {
-                chained = std::move(k);
-                any_chain = true;
-            }
-            continue;
-        }
-        if (!t->get_tree_size()) continue;
-        art::node_ptr r = t->tree_maximum();
-        if (!r.is_leaf) continue;
-        auto cur = r.peek_leaf()->get_key();
-        if (the_max.empty() || the_max < cur) {
-            the_max = cur;
+        std::string k;
+        if (chain_maximum(t, k) && (!any || the_max < k)) {
+            the_max = std::move(k);
+            any = true;
         }
     }
-    if (any_chain && (the_max.empty() || the_max < art::value_type{chained.data(), chained.size()}))
-        the_max = art::value_type{chained.data(), chained.size()};
     // what a transaction saw: nothing above the largest - TODO 701
     if (auto* log = barch::tx_reading())
-        log->saw_range(spc.get(), the_max, {});
-    if (the_max.empty()) return false;
-    cb(the_max);
+        log->saw_range(spc.get(), art::value_type{the_max.data(), the_max.size()}, {});
+    if (!any) return false;
+    cb(art::value_type{the_max.data(), the_max.size()});
     return true;
 }
 
-bool sharded_store::lower_bound(art::value_type key, const key_cb& cb) const {
-    art::value_type the_lb;
-    if (ordered_shards()) {
-        // a lower bound in the shard that owns key, and then up the shards from there.
+/*
+ * The first key a read sees in one shard at or past key, or past it with `after` -
+ * TODO 1127. Through the shard's chain, so LB and UB see a DEPENDS source too.
+ */
+static bool live_from(const shard_ptr& t, art::value_type key, bool after, std::string& out) {
+    bool found = false;
+    live_keys(t, key, [&](art::value_type k, const art::node_ptr&) {
+        if (k < key || (after && k == key))
+            return true;
+        out.assign(k.chars(), k.size);
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+/* LB and UB, one walk: the smallest key a read sees at or past key, or past it */
+static bool bound_of(const sharded_store& st, art::value_type key, bool after,
+                     const sharded_store::key_cb& cb) {
+    if (st.ordered_shards()) {
+        // a bound in the shard that owns key, and then up the shards from there.
         // Nothing below that shard can answer at all, so no other shard is asked or held
         // - TODO 703.
         //
@@ -1444,70 +1453,40 @@ bool sharded_store::lower_bound(art::value_type key, const key_cb& cb) const {
         // promise that the shard holds anything at or above key within it. Shard 0
         // holding {a, b} and shard 1 holding {m, n} owns "c" and has no answer for it -
         // "m" does. Every key in a shard above is larger than key, so the first one up
-        // with anything in it answers with its minimum.
-        ordered_run run(*this);
+        // with anything live in it answers.
+        ordered_run run(st);
         if (run.from(key)) {
             do {
-                art::node_ptr r = run.shard(run.top())->lower_bound(key);
-                if (!r.is_leaf) continue;
-                cb(r.const_leaf()->get_key());
+                std::string k;
+                if (!live_from(run.shard(run.top()), key, after, k)) continue;
+                cb(art::value_type{k.data(), k.size()});
                 return true;
             } while (run.more());
             return false;
         }
     }
-    ks_shared kss(spc->source());
-    ks_shared ksl(spc);
-    for (const auto& t : shards()) {
-        if (!t->get_tree_size()) continue;
-        art::node_ptr r = t->lower_bound(key);
-        if (!r.is_leaf) continue;
-        auto cur = r.peek_leaf()->get_key();
-        if (the_lb.empty() || cur < the_lb) {
-            the_lb = cur;
+    ks_shared kss(st.space()->source());
+    ks_shared ksl(st.space());
+    std::string best;
+    bool any = false;
+    for (const auto& t : st.shards()) {
+        std::string k;
+        if (live_from(t, key, after, k) && (!any || k < best)) {
+            best = std::move(k);
+            any = true;
         }
     }
-    if (the_lb.empty()) return false;
-    cb(the_lb);
+    if (!any) return false;
+    cb(art::value_type{best.data(), best.size()});
     return true;
 }
 
+bool sharded_store::lower_bound(art::value_type key, const key_cb& cb) const {
+    return bound_of(*this, key, false, cb);
+}
+
 bool sharded_store::upper_bound(art::value_type key, const key_cb& cb) const {
-    art::value_type the_ub;
-    if (ordered_shards()) {
-        // the same walk up as lower_bound above, and the same reason for it. Only a key
-        // equal to key has to be skipped, and only the owning shard can hold one
-        ordered_run run(*this);
-        if (run.from(key)) {
-            do {
-                art::iterator ilb(run.shard(run.top()), key);
-                if (ilb.ok() && ilb.key() == key) {
-                    ilb.next();
-                }
-                if (!ilb.ok()) continue;
-                cb(ilb.key());
-                return true;
-            } while (run.more());
-            return false;
-        }
-    }
-    ks_shared kss(spc->source());
-    ks_shared ksl(spc);
-    for (const auto& t : shards()) {
-        if (!t->get_tree_size()) continue;
-        art::iterator ilb(t, key);
-        if (ilb.ok() && ilb.key() == key) {
-            ilb.next();
-        }
-        if (ilb.ok()) {
-            if (the_ub.empty() || ilb.key() < the_ub) {
-                the_ub = ilb.key();
-            }
-        }
-    }
-    if (the_ub.empty()) return false;
-    cb(the_ub);
-    return true;
+    return bound_of(*this, key, true, cb);
 }
 
 static int64_t chain_count(const shard_ptr& t, art::value_type lo, art::value_type hi);
@@ -1515,9 +1494,12 @@ static int64_t chain_count(const shard_ptr& t, art::value_type lo, art::value_ty
 int64_t sharded_store::count(art::value_type lo, art::value_type hi) const {
     int64_t total = 0;
     auto count_in = [&lo, &hi](const shard_ptr& t) -> int64_t {
+        // node counts include tombs and overdue keys; a walk does not - TODO 1127
+        if (!counts_are_live(t))
+            return merged_count(t, lo, hi, false);
         int64_t count = 0;
-        art::iterator i(t, lo);
-        art::iterator j(t, hi);
+        art::raw_iterator i(t, lo);
+        art::raw_iterator j(t, hi);
         if (i.ok() && !j.ok()) {
             j.last(); // last key in the range
             ++count;
@@ -1579,24 +1561,15 @@ int64_t sharded_store::count(art::value_type lo, art::value_type hi) const {
  * Same arithmetic count() uses, including its care for a tree of one key, which
  * has no trace for fast_distance to read.
  */
-static int64_t keys_before(const shard_ptr& t, const art::iterator& at_lo, art::value_type x) {
+static int64_t keys_before(const shard_ptr& t, const art::raw_iterator& at_lo, art::value_type x) {
     if (!at_lo.ok())
         return 0;
-    art::iterator j(t, x);
+    art::raw_iterator j(t, x);
     if (!j.ok()) {
         j.last();
         return 1 + at_lo.fast_distance(j);
     }
     return at_lo.fast_distance(j);
-}
-
-/*
- * Whether a tree's node counts say what a walk of it would see. The merge drops
- * tombstones and folds in a pull source, and `descendants` knows about neither.
- * With no source, the tree size and the live size only differ by the tombstones.
- */
-static bool counts_match_walk(const shard_ptr& t) {
-    return !t->sources() && t->get_tree_size() == t->get_size();
 }
 
 /** a key the levels above a chain's bottom hold - TODO 765 */
@@ -1681,10 +1654,10 @@ struct select_boundary {
  */
 static bool select_start(const heap::vector<shard_ptr>& trees, art::value_type lo,
                          art::value_type hi, int64_t offset,
-                         heap::vector<art::iterator>& at, int64_t& drop,
+                         heap::vector<art::raw_iterator>& at, int64_t& drop,
                          const edit_counts* ed = nullptr, select_boundary* where = nullptr) {
     const size_t k = trees.size();
-    heap::vector<art::iterator> at_lo;
+    heap::vector<art::raw_iterator> at_lo;
     heap::vector<int64_t> a(k, 0), b(k, 0), r(k, 0);
     at_lo.reserve(k);
     int64_t total = 0;
@@ -1722,7 +1695,7 @@ static bool select_start(const heap::vector<shard_ptr>& trees, art::value_type l
         if (m < a[j]) m = a[j];
         if (m >= b[j]) m = b[j] - 1;
 
-        art::iterator pj = at_lo[j];
+        art::raw_iterator pj = at_lo[j];
         if (pj.skip(m) != m || !pj.ok())
             break;
         auto x = pj.key();
@@ -1764,7 +1737,7 @@ static bool select_start(const heap::vector<shard_ptr>& trees, art::value_type l
     at.clear();
     at.reserve(k);
     for (size_t i = 0; i < k; ++i) {
-        art::iterator it = at_lo[i];
+        art::raw_iterator it = at_lo[i];
         if (a[i] > 0)
             it.skip(a[i]);
         at.push_back(std::move(it));
@@ -1790,11 +1763,11 @@ static bool select_start(const heap::vector<shard_ptr>& trees, art::value_type l
  * whether it's seen, and the bottom may or may not have it too.
  *
  * That only holds when a walk of the bottom sees what its counts say, which is what
- * counts_match_walk asks. Otherwise it's the walk, as before.
+ * counts_are_live asks. Otherwise it's the walk, as before.
  */
 /** the chain's bottom, when its node counts can stand in for a walk of it; else null */
 static shard_ptr countable_bottom(const heap::vector<shard_ptr>& levels) {
-    if (levels.empty() || !counts_match_walk(levels.back()))
+    if (levels.empty() || !counts_are_live(levels.back()))
         return {};
     return levels.back();
 }
@@ -1805,17 +1778,17 @@ static void chain_edits(const heap::vector<shard_ptr>& levels, art::value_type l
     if (levels.size() < 2)
         return;
     const auto& bottom = levels.back();
-    heap::vector<art::iterator> each;
+    heap::vector<art::raw_iterator> each;
     for (size_t i = 0; i + 1 < levels.size(); ++i)
-        each.emplace_back(levels[i], lo);
+        each.push_back(start_at(levels[i], lo));
     for (art::merge_iterator m(each, hi); m.ok(); m.next()) {
         const auto k = m.key();
         if (k < lo)
             continue;
-        art::iterator b(bottom, k);
+        art::raw_iterator b(bottom, k);
         chain_edit e;
         e.key.assign(k.chars(), k.size);
-        e.seen = !m.current().peek_leaf()->is_tomb();
+        e.seen = m.current().peek_leaf()->live();
         e.below = b.ok() && b.key().compare(k) == 0;
         out.push_back(std::move(e));
     }
@@ -1829,7 +1802,7 @@ static int64_t chain_count(const shard_ptr& t, art::value_type lo, art::value_ty
     const auto bottom = countable_bottom(levels);
     if (!bottom)
         return merged_count(t, lo, hi, false);
-    art::iterator at_lo(bottom, lo);
+    art::raw_iterator at_lo(bottom, lo);
     int64_t n = keys_before(bottom, at_lo, hi);
     heap::vector<chain_edit> edits;
     chain_edits(levels, lo, hi, edits);
@@ -1857,7 +1830,7 @@ static int64_t chain_count(const shard_ptr& t, art::value_type lo, art::value_ty
  */
 static bool select_through_chains(const heap::vector<heap::vector<shard_ptr>>& chains,
                                   art::value_type lo, art::value_type hi, int64_t offset,
-                                  heap::vector<art::iterator>& each, int64_t& drop) {
+                                  heap::vector<art::raw_iterator>& each, int64_t& drop) {
     heap::vector<shard_ptr> bottoms;
     edit_counts ed;
     bottoms.reserve(chains.size());
@@ -1866,7 +1839,7 @@ static bool select_through_chains(const heap::vector<heap::vector<shard_ptr>>& c
         chain_edits(chain, lo, hi, ed.edits);
     }
     ed.index();
-    heap::vector<art::iterator> placed;
+    heap::vector<art::raw_iterator> placed;
     select_boundary from;
     if (!select_start(bottoms, lo, hi, offset, placed, drop, &ed, &from))
         return false;                             // past the end of the range
@@ -1874,7 +1847,7 @@ static bool select_through_chains(const heap::vector<heap::vector<shard_ptr>>& c
     each.clear();
     for (const auto& chain : chains)
         for (size_t i = 0; i + 1 < chain.size(); ++i) {
-            art::iterator it(chain[i], x);
+            art::raw_iterator it = start_at(chain[i], x);   // overdue keys too - TODO 1128
             if (from.after && it.ok() && it.key().compare(x) == 0)
                 it.next();
             each.push_back(std::move(it));
@@ -1907,11 +1880,12 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
         if (run.from(lo)) {
             do {
                 const auto& t = run.shard(run.top());
-                art::iterator i(t, lo);
-                if (offset > 0) {
+                art::raw_iterator i(t, lo);
+                if (offset > 0 && counts_are_live(t)) {
                     // a whole shard's worth of the range is skipped by its count, and the
-                    // shard the offset lands in is entered with a skip. This walk counts
-                    // every leaf, tombstones too, and so do the node counts, so it's exact
+                    // shard the offset lands in is entered with a skip. Only where the
+                    // node counts are the live keys - TODO 1127. Elsewhere the walk
+                    // below drops them one by one
                     const int64_t here = keys_before(t, i, hi);
                     if (offset >= here) {
                         offset -= here;
@@ -1924,6 +1898,11 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
                     auto k = i.key();
                     if (!(k < hi)) return;
                     if (k < lo) continue;
+                    if (!i.current().peek_leaf()->live()) continue;
+                    if (offset > 0) {
+                        --offset;
+                        continue;
+                    }
                     cb(k, i.current());
                     if (--limit == 0) return;
                 }
@@ -1958,8 +1937,8 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
      * One merge_iterator does all of it now, over one iterator per shard per level of
      * its chain: every shard's top first, then the level beneath, down to the bottom.
      * A key lives in one shard, so equal keys only come from levels of one shard, and
-     * the merge hands out the lowest numbered, the top. A tomb there is a deleted key,
-     * skipped here. It used to be a heap across shards of one merge per shard's chain,
+     * the merge hands out the lowest numbered, the top. A leaf there that isn't live
+     * hides the key, and is skipped here. It used to be a heap across shards of one merge per shard's chain,
      * each of which compared every level at every step.
      */
     if (hi.empty())
@@ -1980,7 +1959,7 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
         const size_t top = range_index::route(*table, hi);
         for (size_t s = lo.empty() ? 0 : range_index::route(*table, lo); s <= top && s < all.size(); ++s) {
             heap::vector<heap::vector<shard_ptr>> chain{levels_of(all[s])};
-            heap::vector<art::iterator> each;
+            heap::vector<art::raw_iterator> each;
             bool placed = false;
             if (drop > 0) {
                 const int64_t here = chain_count(all[s], lo, hi);
@@ -1996,10 +1975,10 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
                 }
             }
             if (!placed)
-                for (const auto& level : chain.front())
-                    each.emplace_back(level, lo);
+                for (size_t i = 0; i < chain.front().size(); ++i)
+                    each.push_back(start_at(chain.front()[i], lo, i + 1 < chain.front().size()));
             for (art::merge_iterator m(each, hi); m.ok(); m.next()) {
-                if (m.current().peek_leaf()->is_tomb())
+                if (!m.current().peek_leaf()->live())
                     continue;
                 const auto k = m.key();
                 if (k < lo)
@@ -2015,14 +1994,14 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
         }
         return;
     }
-    heap::vector<art::iterator> each;
+    heap::vector<art::raw_iterator> each;
     // keys the merge still has to throw away before handing any out
     int64_t drop = offset > 0 ? offset : 0;
     bool placed = false;
     if (drop > 0) {
         bool countable = true;
         for (const auto& t : st.shards()) {
-            if (!counts_match_walk(t)) {
+            if (!counts_are_live(t)) {
                 countable = false;
                 break;
             }
@@ -2063,13 +2042,13 @@ static void range_walk(const sharded_store& st, art::value_type lo, art::value_t
         for (size_t level = 0; level < depth; ++level)
             for (const auto& chain : chains)
                 if (level < chain.size())
-                    each.emplace_back(chain[level], lo);
+                    each.push_back(start_at(chain[level], lo, level + 1 < chain.size()));
     }
     // what a transaction walked, for its COMMITTX to check for phantoms - TODO 701
     if (auto* log = barch::tx_reading())
         log->saw_range(spc.get(), lo, hi);
     for (art::merge_iterator m(each, hi); m.ok(); m.next()) {
-        if (m.current().peek_leaf()->is_tomb())
+        if (!m.current().peek_leaf()->live())
             continue;
         const auto k = m.key();
         if (k < lo)
@@ -2154,7 +2133,7 @@ static bool scan_page(barch::scan_cursor& cursor, const barch::shard_ptr& shard,
             std::string tmp;
             art::page_iterator_ptr(cursor.buffer.data(), cursor.buffer.size(),
                 [&](const art::leaf *l, uint32_t pos) -> bool {
-                    if (l->is_tomb() || l->expired()) return true;
+                    if (!l->live()) return advance(l, pos);
                     art::value_type td;
                     if (art::tstring == *l->key()) {
                         td = l->get_clean_key();
@@ -2184,7 +2163,7 @@ static bool scan_page(barch::scan_cursor& cursor, const barch::shard_ptr& shard,
         } else {
             art::page_iterator_ptr(cursor.buffer.data(), cursor.buffer.size(),
                 [&](const art::leaf *l, uint32_t pos) -> bool {
-                    if (l->is_tomb() || l->expired()) return true;
+                    if (!l->live()) return advance(l, pos);
                     emit(l);
                     return advance(l, pos);
                 }, cursor.pos);
@@ -2242,7 +2221,7 @@ bool sharded_store::leaf_page(size_t shard, size_t& page, const leaf_visit& cb) 
     if (!buffer.empty()) {
         art::page_iterator_ptr(buffer.data(), (unsigned) buffer.size(),
             [&](const art::leaf* l, uint32_t) -> bool {
-                if (!l->deleted() && !l->is_tomb() && !l->expired())
+                if (l->live())
                     cb(*l);
                 return true;
             });

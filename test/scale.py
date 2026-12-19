@@ -23,6 +23,13 @@ import uuid
 
 _workdir = ""
 
+# A test that can't run here prints "SKIP: why" and exits with this. ctest
+# shows it as skipped (SKIP_RETURN_CODE, set on every test in CMakeLists.txt)
+# and so does win32/run_tests.py. Exiting 0 counted a pass, and that hid five
+# tests that never found barchd - TODO 1136. A test that skips only one part
+# still exits 0: the rest of it ran.
+SKIPPED = 77
+
 
 def scale() -> float:
     """The multiplier. 1.0 unless BARCH_TEST_SCALE says otherwise."""

@@ -29,6 +29,8 @@
 #include "save_view_core.h"
 #include "eviction_core.h"
 #include "drop_core.h"
+#include "plain_value.h"
+#include "scratch_container.h"
 
 static thread_local std::mt19937 gen{std::random_device{}()};
 
@@ -2117,6 +2119,7 @@ void barch::shard::_clear() {
     ++save_view_generation;
     end_save_view_holding_lock(false);
     tomb_stones = 0;
+    expiry_seen.store(false, std::memory_order_relaxed);
     // not blocked_sessions: they are clients waiting for keys, not data. FLUSHDB
     // cleared them, and a pop parked before it never saw the push after - TODO 926
     mods.store(0, std::memory_order_relaxed);
@@ -2267,7 +2270,7 @@ barch::shard::prior_state barch::shard::local_state(value_type unfiltered_key) {
     // this shard's leaf and nothing else - search() would also answer from a
     // pull source, and that isn't something a restore here could put back
     node_ptr n = from_unordered_set(key);
-    if (n.null() && opt_ordered_keys)
+    if (n.null() && !hash_only(key))
         n = art::search(this, key);
     if (n.null() || !n.is_leaf)
         return was;
@@ -2387,7 +2390,7 @@ void barch::shard::restore(value_type unfiltered_key, const prior_state& was) {
     std::string kbuf;
     const value_type key = s_filter_key(kbuf, unfiltered_key);
     node_ptr n = from_unordered_set(key);
-    if (n.null() && opt_ordered_keys)
+    if (n.null() && !hash_only(key))
         n = art::search(this, key);
     // counted the way the tombstone insert counts it: an insert over a tomb may
     // already have taken it off the count
@@ -2851,7 +2854,7 @@ bool barch::shard::copy_up(value_type unfiltered_key) {
     auto src = sources();
     if (!src)
         return false;
-    if (!local_leaf(unfiltered_key).null())
+    if (!raw_leaf(unfiltered_key).null())
         return false;                   // its own, or deleted here: a tomb
     std::string kbuf;
     const value_type key = s_filter_key(kbuf, unfiltered_key);
@@ -2862,7 +2865,7 @@ bool barch::shard::copy_up(value_type unfiltered_key) {
     if (l->is_tomb() || l->expired())
         return false;
     // a transaction's read keeps its own copy here already - TODO 755
-    if (!local_leaf(unfiltered_key).null())
+    if (!raw_leaf(unfiltered_key).null())
         return true;
     // the source's dictionary isn't this shard's, so the plain value comes up
     auto v = l->get_value();
@@ -2944,6 +2947,17 @@ bool barch::shard::opt_rpc_insert(const key_options& options, value_type unfilte
 }
 
 bool barch::shard::insert_unlogged(const key_options& options, value_type unfiltered_key, value_type value, bool update, const NodeResult &fc) {
+    /*
+     * The shard files the key, not the caller - TODO 1130. Callers used to
+     * set the hashed flag, read before the latch (TODO 1121) or copied from
+     * another space's leaf. SPACES MERGE did the latter, so a key merged into
+     * an unordered space went to a tree no read looks in.
+     */
+    if (options.is_hashed() != hash_only(unfiltered_key)) {
+        key_options current = options;
+        current.set_hashed(hash_only(unfiltered_key));
+        return insert_unlogged(current, unfiltered_key, value, update, fc);
+    }
     if (over_memory_limit()) {
         ++statistics::oom_avoided_inserts;
         throw_exception<std::runtime_error>("not enough memory");
@@ -2957,12 +2971,9 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
     // tree size when ordered (hybrid included), hash size when unordered.
     // size+h.size() double-counts hybrid and makes every update look like a new key.
     size_t before = opt_ordered_keys ? size.load(std::memory_order_relaxed) : h.size();
-    /*
-     * The shard's own flag, read under the latch, picks the index - TODO 1121.
-     * The caller's is_hashed() was read before the latch, and a switch of an
-     * empty space in between put the key in the index the space no longer reads.
-     */
-    if (!opt_ordered_keys) {
+    // hashed when hash_only says so; containers stay in the tree. The flag
+    // was set at the top of this function.
+    if (options.is_hashed()) {
         hash_insert(options, key, value, update, fc);   // counts its own
     }else {
         // a modification for save_due. This path calls art::insert directly
@@ -3034,7 +3045,7 @@ bool barch::shard::update(value_type unfiltered_key, const std::function<node_pt
     copy_up(unfiltered_key);            // a key only the source has is updated here - TODO 701
     // a tomb here is a key deleted, or read as missing, through a chain: nothing to update
     if (sources()) {
-        const auto mine = local_leaf(unfiltered_key);
+        const auto mine = raw_leaf(unfiltered_key);
         if (!mine.null() && mine.cl()->is_tomb())
             return false;
     }
@@ -3105,7 +3116,7 @@ bool barch::shard::update_unlogged(value_type unfiltered_key, const std::functio
         return value;
     };
     auto i = h.find(key_query{key});
-    if (!opt_ordered_keys){
+    if (hash_only(key)){
         if (i != h.end()) {
 
             node_ptr old = logical_address{i->addr,this};
@@ -3305,7 +3316,7 @@ void barch::shard::tree_insert_tomb(const key_options &options, value_type key) 
 bool barch::shard::remove(value_type unfiltered_key, const NodeResult &fc) {
     // deleted here already: the source's key stays hidden, and this is no delete - TODO 701
     if (sources()) {
-        const auto mine = local_leaf(unfiltered_key);
+        const auto mine = raw_leaf(unfiltered_key);
         if (!mine.null() && mine.cl()->is_tomb())
             return false;
     }
@@ -3485,11 +3496,11 @@ void barch::shard::release(const std::shared_ptr<abstract_shard> & unused(source
     set_dependencies(nullptr);
 }
 
-art::node_ptr barch::shard::lower_bound(art::value_type key) {
+art::node_ptr barch::shard::raw_lower_bound(art::value_type key) {
     return art::lower_bound(this, key);
 }
 
-art::node_ptr barch::shard::lower_bound(art::trace_list &trace, art::value_type key) {
+art::node_ptr barch::shard::raw_lower_bound(art::trace_list &trace, art::value_type key) {
     return art::lower_bound(trace, this, key);
 }
 
@@ -3539,10 +3550,10 @@ void barch::shard::glob(const keys_spec &spec, value_type pattern, bool value, c
     }
 }
 
-art::node_ptr barch::shard::local_leaf(value_type unfiltered_key) {
+art::node_ptr barch::shard::raw_leaf(value_type unfiltered_key) {
     std::string kbuf;
     value_type key = s_filter_key(kbuf, unfiltered_key);
-    if (!opt_ordered_keys) {
+    if (hash_only(key)) {
         return from_unordered_set(key);
     }
     if (hybrid_active()) {
@@ -3562,7 +3573,7 @@ art::node_ptr barch::shard::local_leaf(value_type unfiltered_key) {
  */
 art::node_ptr barch::shard::leaf_to_change(value_type key, bool& mine) {
     mine = true;
-    node_ptr n = local_leaf(key);
+    node_ptr n = raw_leaf(key);
     if (!n.null())
         return n;
     auto src = sources();
@@ -3576,7 +3587,7 @@ art::node_ptr barch::shard::leaf_to_change(value_type key, bool& mine) {
      * written as a second write would be, in place - TODO 917. Rebuilding it and inserting
      * it again was two more copies of the value.
      */
-    auto here = local_leaf(key);
+    auto here = raw_leaf(key);
     if (!here.null() && here.is_leaf && !here.const_leaf()->is_tomb() && !here.const_leaf()->expired())
         return here;
     mine = !here.null() && here.is_leaf && n.is_leaf && here.const_leaf() == n.const_leaf();
@@ -3639,8 +3650,6 @@ bool barch::shard::setBufferAt(value_type unfiltered_key, value_type buf, size_t
     art::key_options opts;
     if (live)
         opts = cl->options();
-    else
-        opts.set_hashed(!opt_ordered_keys);
     opts.set_compressed(false);
     value_type written{s.data(), s.size()};
     if (!fits_in_leaf(key.size, written.size))
@@ -3652,7 +3661,7 @@ bool barch::shard::setBufferAt(value_type unfiltered_key, value_type buf, size_t
 std::pair<art::value_type, bool> barch::shard::getBufferAt(value_type unfiltered_key, size_t offset) {
     std::string kbuf;
     value_type key = s_filter_key(kbuf, unfiltered_key);
-    node_ptr n = local_leaf(key);
+    node_ptr n = raw_leaf(key);
     if (n.null() || !n.is_leaf)
         return {{}, false};
     auto cl = n.const_leaf();
@@ -3704,10 +3713,12 @@ barch::abstract_shard::incr_result barch::shard::incrIntAt(value_type unfiltered
     return incr_result::ok;
 }
 
-void barch::shard::insert_cached_miss(value_type unfiltered_key, uint64_t ttl_ms, bool hashed) {
+void barch::shard::insert_cached_miss(value_type unfiltered_key, uint64_t ttl_ms) {
     std::string kbuf;
     value_type key = s_filter_key(kbuf, unfiltered_key);
     add_bloom(key);
+    // read under the latch, not by the caller before it - TODO 1130
+    const bool hashed = hash_only(key);
 
     node_ptr existing = hashed ? from_unordered_set(key) : (hybrid_active() ? from_unordered_set(key) : art::search(this, key));
     if (existing.null() && hybrid_active() && !hashed)
@@ -3789,7 +3800,7 @@ void barch::shard::fail_foreign(const char* msg, heap::vector<abstract_session_p
 bool barch::shard::is_present(value_type unfiltered_key) {
     std::string kbuf;
     value_type key = s_filter_key(kbuf, unfiltered_key);
-    if (!opt_ordered_keys) {
+    if (hash_only(key)) {
         auto n = from_unordered_set(key);
         return !n.null();
     }
@@ -3829,8 +3840,7 @@ void barch::shard::prefetch_search(value_type unfiltered_key, unsigned stage) co
 static art::node_ptr visible(const art::node_ptr& n) {
     if (n.null())
         return nullptr;
-    const art::leaf* l = n.cl();
-    if (l->is_tomb() || l->expired())
+    if (!n.cl()->live())
         return nullptr;
     return n;
 }
@@ -3840,7 +3850,7 @@ art::node_ptr barch::shard::search(value_type unfiltered_key) {
     value_type key = s_filter_key(kbuf, unfiltered_key);
     // the set takes its own seeded hash, never the routing hash a caller has - TODO 912
 
-    if (!opt_ordered_keys) {
+    if (hash_only(key)) {
         return visible(from_unordered_set(key));
     }
     if (hybrid_active()) {
@@ -3860,15 +3870,15 @@ art::node_ptr barch::shard::search(value_type unfiltered_key) {
         // this used to null last_leaf_added and return it, which returns the same
         // nullptr but writes a shard member from the read path - two GETs missing
         // at once raced on it, and it also threw away the leaf an insert had left
-        // there for get_last_leaf_added(). See TODO 214.
+        // there for raw_last_added(). See TODO 214.
         // TODO: retrieve if pull is enabled
         return nullptr;
     }
     return visible(r);
 }
-art::node_ptr barch::shard::tree_minimum() const {
+art::node_ptr barch::shard::raw_minimum() const {
     auto src = load_dependencies();
-    auto dmin = src ? src->tree_minimum() : nullptr;
+    auto dmin = src ? src->raw_minimum() : nullptr;
     auto tmin = art::minimum(this);
     if (dmin.is_leaf && tmin.is_leaf) {
         if (dmin.cl()->get_key() < tmin.cl()->get_key()) {
@@ -3880,9 +3890,9 @@ art::node_ptr barch::shard::tree_minimum() const {
     return tmin;
 
 }
-art::node_ptr barch::shard::tree_maximum() const {
+art::node_ptr barch::shard::raw_maximum() const {
     auto src = load_dependencies();
-    auto dmax = src ? src->tree_maximum() : nullptr;
+    auto dmax = src ? src->raw_maximum() : nullptr;
     auto tmax = art::maximum(this);
     if (dmax.is_leaf && tmax.is_leaf) {
         if (dmax.cl()->get_key() < tmax.cl()->get_key()) {
@@ -3966,9 +3976,8 @@ void barch::shard::merge(const shard_ptr& into, merge_options options, const mer
     // with the destination's, or the destination stores bytes it cannot read
     const std::string from_space = this->name;
     const std::string to_space = into->space_name();
-    const bool other_dictionary = from_space != to_space;
 
-    lc.iterate_pages([&into, &route, options, &from_space, &to_space, other_dictionary](size_t s, size_t , auto& data) {
+    lc.iterate_pages([&into, &route, options, &from_space, &to_space](size_t s, size_t , auto& data) {
         page_iterator(data, s, [&](const leaf *l, uint32_t ) {
             // the target's shard for this key, when its layout isn't this space's - TODO 718
             const shard_ptr to = route ? route(l->get_key()) : into;
@@ -3987,26 +3996,18 @@ void barch::shard::merge(const shard_ptr& into, merge_options options, const mer
              * with the target's when COMPRESS asks. The dictionary answers with
              * a view into a buffer it reuses, so the bytes are copied out.
              */
-            auto opts = l->options();
-            art::value_type v = l->get_value();
             std::string plain, packed;
-            if (opts.is_compressed() && (other_dictionary || options.is_decompress())) {
-                art::value_type vdec;
-                try {
-                    vdec = dictionary::decompress(from_space, v);
-                } catch (const std::exception&) {
-                    vdec = {};      // decompress throws since TODO 518
-                }
-                if (vdec.empty() && v.size) {
-                    // no way to read it: keep it as it was and say so, rather
-                    // than store something that is certainly wrong
-                    barch::err({"merge could not decompress a value from", from_space});
-                } else {
-                    plain.assign(vdec.chars(), vdec.size);
-                    v = art::value_type{plain};
-                    opts.set_compressed(false);
-                }
+            art::key_options opts;
+            try {
+                // the source's TTL, never the target's old one - TODO 1132
+                opts = barch::carried(l, from_space, to_space, plain, options.is_decompress());
+            } catch (const std::exception&) {
+                // no way to read it. It used to go across as it was, which the
+                // target certainly can't read; now it stays behind - TODO 1132
+                barch::err({"merge could not decompress a value from", from_space});
+                return true;
             }
+            art::value_type v{plain};
             // a leaf some reader takes raw stays raw - TODO 1098
             if (!opts.is_compressed() && options.is_compressed() && !read_raw(l)) {
                 auto vcomp = dictionary::compress(to_space, v);
@@ -4024,16 +4025,19 @@ void barch::shard::merge(const shard_ptr& into, merge_options options, const mer
 void barch::shard::load_hash() {
     auto &lc = get_leaves();
     size_t encountered = 0;
+    scratch::set<std::string> misfiled;   // TODO 1134, see below
 
-    lc.iterate_pages([this,&encountered](size_t s, size_t page, auto& data) {
-        page_iterator(data, s, [page,this,&encountered](const leaf *l, uint32_t pos) {
+    lc.iterate_pages([this,&encountered,&misfiled](size_t s, size_t page, auto& data) {
+        page_iterator(data, s, [page,this,&encountered,&misfiled](const leaf *l, uint32_t pos) {
 
             if (l->is_tomb()) {
                 tomb_stones.fetch_add(1, std::memory_order_relaxed);
             }else {
                 add_bloom(l->get_key());
             }
-            // a loaded leaf never went through make_leaf - TODO 843
+            // a loaded leaf never went through make_leaf - TODO 843, 1127
+            if (l->is_expiry())
+                expiry_seen.store(true, std::memory_order_relaxed);
             {
                 const auto k = l->get_key();
                 art::note_key_lead(k.bytes, k.size);
@@ -4045,6 +4049,9 @@ void barch::shard::load_hash() {
 
                 h.insert_unique(lad); // only possible because we know all keys are unique or should be at least
                 ++encountered;
+                const auto k = l->get_key();
+                if (k.size && art::is_container_lead(k.bytes[0]) && !old_hash_layout())
+                    misfiled.insert(std::string(k.chars(), k.size));
             }
             return true;
         });
@@ -4056,10 +4063,58 @@ void barch::shard::load_hash() {
     if (h.size() > 0) {
         opt_ordered_keys = false;
     }
+    if (!misfiled.empty())
+        refile_hashed_containers(misfiled);
     if (hybrid_active())
         rebuild_hybrid_index();
     if (log_loading_messages == 1)
         log({"loaded hash [",lc.get_name(),"] keys:",h.size(),", bytes per key:",sizeof(hashed_key)});
+}
+/**
+ * Moves container keys from the hash to the tree - TODO 1134.
+ *
+ * Before TODO 1130 a script field write set the hashed flag, so a save from
+ * then can hold a container key in an unordered space's hash. Reads look for
+ * container keys in the tree and missed it.
+ *
+ * Each key keeps its value, expiry, volatile and compressed flags, and a tomb
+ * stays a tomb. When the tree has the same key too, the tree's copy stays:
+ * every write since TODO 1130 goes to the tree, so it is the newer one.
+ */
+void barch::shard::refile_hashed_containers(const scratch::set<std::string>& keys) {
+    auto fc = [](const node_ptr&) {};
+    size_t moved = 0, dropped = 0;
+    std::string value;
+    for (const auto& k : keys) {
+        const value_type key{k};
+        auto i = h.find(key_query{key});
+        if (i == h.end()) continue;
+        const leaf* l = i->node(this).cl();
+        const bool tomb = l->is_tomb();
+        key_options options;
+        options.set_keep_ttl(false);
+        options.set_expiry(l->expiry_ms());
+        options.set_volatile(l->is_volatile());
+        options.set_compressed(l->is_compressed());
+        const auto v = l->get_value();
+        value.assign(v.chars(), v.size);
+        evict(l);       // takes it off the hash and the tomb count, and frees it
+        if (!art::find(this, key).null()) {
+            ++dropped;
+            continue;
+        }
+        if (tomb) {
+            tree_insert_tomb(options, key);
+        } else {
+            tree_insert(options, key, value_type{value}, true, fc);
+        }
+        // a move, not a write
+        --statistics::insert_ops;
+        --statistics::new_keys_added;
+        ++moved;
+    }
+    log({"moved", moved, "container keys from the hash to the tree in [", get_leaves().get_name(),
+         "], dropped", dropped, "the tree already had - TODO 1134"});
 }
 /**
  * "active" defragmentation: takes all the fragmented pages and removes the not deleted keys on those
@@ -4112,7 +4167,7 @@ static void defrag_page(barch::shard* shard, const std::pair<heap::buffer<uint8_
                 --statistics::insert_ops;
                 --statistics::new_keys_added;
             }
-            auto back = shard->get_last_leaf_added();
+            auto back = shard->raw_last_added();
             if (back.null())
                 abort_with("tombstone not added");
             back.l()->set_tomb();
@@ -4564,7 +4619,7 @@ void run_compress_cold_keys(barch::shard *t) {
         if (!guard) return;
 
         value_type key{ks.data(), ks.size()};
-        auto n = t->local_leaf(key);
+        auto n = t->raw_leaf(key);
         if (n.null() || !n.is_leaf) continue;
         // peek_leaf, not const_leaf: the compressor looking at a key must not
         // mark it as read, or the next pass would find it hot and never
@@ -4600,7 +4655,7 @@ void run_compress_cold_keys(barch::shard *t) {
          * allocator is told. The leaf is re-found under the write latch rather
          * than trusting a pointer taken before the upgrade.
          */
-        auto wn = t->local_leaf(key);
+        auto wn = t->raw_leaf(key);
         if (wn.null() || !wn.is_leaf) continue;
         barch::leaf *wl = wn.modify_leaf();
         const size_t old_size = wl->byte_size();

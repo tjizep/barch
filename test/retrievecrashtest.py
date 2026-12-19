@@ -33,7 +33,7 @@ REMOTE = LOCAL + 1
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 LOCAL_DATA = os.path.join(os.getcwd(), "retrievecrash_local")
 REMOTE_DATA = os.path.join(os.getcwd(), "retrievecrash_remote")

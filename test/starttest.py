@@ -35,7 +35,7 @@ NEXT = [scale.port(i, default=19700) for i in range(1, 6)]
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 DATA = os.path.join(os.getcwd(), "start_data")
 LOG = os.path.join(os.getcwd(), "start_barchd.log")

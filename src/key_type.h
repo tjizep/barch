@@ -157,7 +157,7 @@ namespace barch {
                     if (!k.starts_with(prefix))
                         break;
                     const art::leaf *l = m.current().peek_leaf();
-                    if (!l || l->is_tomb() || l->deleted() || l->expired())
+                    if (!l || !l->live())
                         continue;
                     found = true;
                     if (logged && tx_reading())
@@ -172,13 +172,13 @@ namespace barch {
                     (void) t->search(art::value_type{beneath.data(), beneath.size()});
                 return;
             }
-            art::node_ptr lb = t->lower_bound(prefix);
+            art::node_ptr lb = t->raw_lower_bound(prefix);
             if (lb.null() || !lb.is_leaf) return;
             if (lb.const_leaf()->prefix(prefix) != 0) return;
             // a removed key lingers as a tombstone, which lower_bound finds and search
             // does not. Walk past them, or a deleted collection reports itself as one
             // forever and GETRANGE on the name answers wrong type after a DEL
-            for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
+            for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
                 if (!i.key().starts_with(prefix)) return;
                 const art::leaf *l = i.l();
                 if (l && !l->is_tomb() && !l->deleted()) {
@@ -281,16 +281,16 @@ namespace barch {
                 if (!k.starts_with(prefix))
                     break;
                 const art::leaf *l = m.current().peek_leaf();
-                if (!l || l->is_tomb() || l->deleted() || l->expired())
+                if (!l || !l->live())
                     continue;
                 into.emplace_back(k.chars(), k.size);
             }
             return;
         }
-        art::node_ptr lb = t->lower_bound(prefix);
+        art::node_ptr lb = t->raw_lower_bound(prefix);
         if (lb.null()) return;
         if (lb.is_leaf && lb.const_leaf()->prefix(prefix) != 0) return;
-        for (art::iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
+        for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
             auto k = i.key();
             if (!k.starts_with(prefix)) break;
             into.emplace_back(k.chars(), k.size);

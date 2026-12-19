@@ -1595,6 +1595,12 @@ struct alloc_pair : public abstract_leaf_pair{
 
     size_t shard_number{};
     barch::latch_t latch{};
+    /*
+     * Set once a leaf with an expiry is made or loaded here, and only cleared
+     * with the shard - TODO 1127. A leaf past its expiry is still a tree node, so
+     * node counts only equal the live keys while this is false.
+     */
+    std::atomic<bool> expiry_seen{false};
 
 
     bool is_debug = false;

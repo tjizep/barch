@@ -34,7 +34,7 @@ WEB_PORT = scale.port(1, default=14381)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 ROOT = os.path.join(os.getcwd(), "queuecrash")
 shutil.rmtree(ROOT, ignore_errors=True)

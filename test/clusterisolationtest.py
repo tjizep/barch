@@ -35,7 +35,7 @@ BASE = scale.port(default=19600)
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
-    sys.exit(0)
+    sys.exit(scale.SKIPPED)
 
 SPACE = "orders"
 GROUP = "1"            # the first replicated space's group

@@ -144,7 +144,7 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
             finish(keep);
             return;
         }
-        auto leaf = t->local_leaf(key);
+        auto leaf = t->raw_leaf(key);
         if (leaf_stops_fetch(leaf)) {
             finish(keep);
             return;
@@ -157,12 +157,11 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
             });
             return;
         }
-        const bool hashed = !space->opt_ordered_keys;
         if (res.status == result::status::missing) {
             uint64_t ttl_ms = space->missing_ttl ? space->missing_ttl * 1000 : 0;
             // a replicated space's went in through its log, above
             if (!space->has_raft())
-                as_shard(t)->insert_cached_miss(key, ttl_ms, hashed);
+                as_shard(t)->insert_cached_miss(key, ttl_ms);
             /*
              * A miss makes no record, so it goes as a command of its own - TODO 686.
              * FOREIGN_MISS went without its space, so a replica ran it in whatever space
@@ -174,7 +173,6 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
                                                           : (int64_t) 0)});
         } else if (res.status == result::status::value) {
             art::key_options opts;
-            opts.set_hashed(hashed);
             // replicated by the shard itself, as every write is - TODO 498
             t->opt_rpc_insert(opts, key, art::value_type{res.payload}, true, [](const art::node_ptr&) {});
         }
@@ -263,7 +261,7 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
     bool overloaded = false;
     sharded_store store(space);
     store.with_key_write(key, [&](const shard_ptr& t) {
-        auto leaf = t->local_leaf(key);
+        auto leaf = t->raw_leaf(key);
         if (leaf_stops_fetch(leaf))
             return;
         auto it = as_shard(t)->flights.find(kstr);
@@ -387,7 +385,7 @@ static join_handle start_or_join(const key_space_ptr& space, art::value_type key
     uint64_t start_gen = 0;
     sharded_store store(space);
     store.with_key_write(key, [&](const shard_ptr& t) {
-        auto leaf = t->local_leaf(key);
+        auto leaf = t->raw_leaf(key);
         if (leaf_stops_fetch(leaf))
             return;
         auto it = as_shard(t)->flights.find(h.kstr);
@@ -637,7 +635,7 @@ void kick(const key_space_ptr& space, const std::string& kstr) {
         if (it == as_shard(t)->flights.end())
             return;
         auto fl = it->second;
-        auto leaf = t->local_leaf(key);
+        auto leaf = t->raw_leaf(key);
         if (leaf_stops_fetch(leaf) || fl->state == shard::foreign_flight::state::failed
             || fl->state == shard::foreign_flight::state::cancelled) {
             fl->settle([] {});
@@ -744,10 +742,9 @@ bool miss_from_log(const key_space_ptr& space, const std::vector<std::string>& w
         ttl_ms = left > 0 ? (uint64_t) left : 1;
     }
     art::value_type key{words[1]};
-    const bool hashed = !space->opt_ordered_keys;
     sharded_store store(space);
     store.with_key_write(key, [&](const shard_ptr& t) {
-        as_shard(t)->insert_cached_miss(key, ttl_ms, hashed);
+        as_shard(t)->insert_cached_miss(key, ttl_ms);
     });
     return true;
 }
@@ -775,10 +772,9 @@ int MISS(caller& call, const arg_t& argv) {
     }
     auto converted = call.kspace()->encode_key(k);
     auto key = converted.get_value();
-    const bool hashed = !call.kspace()->opt_ordered_keys;
     sharded_store store(call.kspace());
     store.with_key_write(key, [&](const shard_ptr& t) {
-        as_shard(t)->insert_cached_miss(key, ttl_ms, hashed);
+        as_shard(t)->insert_cached_miss(key, ttl_ms);
     });
     return call.push_simple("OK");
 }

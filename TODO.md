@@ -4504,3 +4504,5 @@
 1143. [Done] NuRaft timer handler ran on a freed asio_rpc_client [19-12-2026] Nr 1090 4472569
 
 1144. [Done] TestReplyKeep under TSan was measuring zstd [19-12-2026] Nr 1089 4472569
+
+1145. [Done] A member of a split group joined the new group as an outsider [20-12-2026] Nr 1091 638f796

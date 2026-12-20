@@ -52891,3 +52891,52 @@ ctest with no ASan or UBSan reports.
 
 The test change and the pin bump must be committed together. The new test
 fails on the old pin.
+
+## 1091. A member of a split group joined the new group as an outsider [20-12-2026]
+TestClusterTxSplit failed in the cluster TSan job on CI (run 50542951566). It
+had not failed in the earlier cluster runs back to 11-12. Its last check failed:
+after CLUSTER SPLIT the three members never agreed.
+
+The node logs showed it. Node 1 started the new group 3 "waiting to be added",
+after copying the space key by key (0 records). Nobody added it. Nodes 2 and 3
+started group 3 from the hand-off. Node 1 led the cluster group and followed
+the split group.
+
+Cause: group_rt::apply_control, on the Raft apply thread, shrank the old
+group's run (`to = m`), logged, and only then queued the hand-off.
+open_spaces, on the cluster thread, leaves a split's new group alone while the
+hand-off is queued, or while an old group still owns the shards. Between the
+two steps neither was true, so the node took itself for an outsider and
+joined. TSan slowed things enough to hit that window.
+
+Test: TestClusterSplitHeld (test/clustersplitheldtest.py). BARCH_TEST_HANDOFF_HOLD
+makes each follower of the split group stop inside the hand-off apply. It
+waits until its cluster record lists the new group and two more cluster
+ticks have run, so open_spaces always sees the record while the hand-off is
+in that window. It's a latch on ticks, not a sleep; a 60s cap only stops a
+broken run from hanging. On the old order it failed 3 of 3 under ASan+UBSan:
+nodes 2 and 3 started the new group waiting to be added, and only the
+group's leader took the shards from the hand-off. In this test the leader
+added them back later. On CI nobody did.
+
+The first version of the test also failed with the fix: it read keys before
+the new group had a leader, then before node 1 knew who led. It now waits
+for both groups' leaders, and its reads and writes retry through every node.
+
+Fix, in src/cluster/cluster.cpp:
+- queue_handoff takes the shrink as a callback and runs it under
+  handoffs_lock, then queues the hand-off. The shrink and the queue are one
+  step.
+- open_spaces holds handoffs_lock through both checks, the queue and the old
+  groups' runs, so it sees one or the other.
+- the cluster thread counts its ticks (ticks, ticks_cv) for the hold.
+Nothing takes handoffs_lock while it holds groups_lock, so the new nesting
+doesn't invert an order.
+
+Verified:
+- ASan+UBSan (cmake-build-ubsan): TestClusterSplitHeld passed 8 of 8. The
+  split and transaction set (TestClusterSplit*, TestClusterTxSplit,
+  TestClusterTx, TestClusterTransactions, TestRaftGroup) passed, 12 of 12.
+- TSan: a scratch tree like CI's build-tsan, configured offline from the
+  ubsan tree's sources. TestClusterSplitHeld passed 4 of 4 and the same set
+  passed 12 of 12, with no TSan reports.

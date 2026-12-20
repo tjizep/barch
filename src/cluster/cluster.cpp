@@ -34,6 +34,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <filesystem>
 #include <future>
 #include <map>
@@ -1462,11 +1463,15 @@ namespace barch::cluster {
             void info(std::vector<std::string>& out);
             void routes(std::vector<std::string>& out);
         public:
-            /** a hand-off a group applied, for the cluster's thread to finish - TODO 616 */
+            /** a hand-off a group applied, for the cluster's thread to finish - TODO 616.
+                shrink runs under the same lock, before the hand-off is queued - TODO 1145 */
             void queue_handoff(uint32_t from_group, const std::string& space, size_t m, size_t b, uint32_t h,
-                               const std::string& label, const std::vector<int32_t>& voters);
+                               const std::string& label, const std::vector<int32_t>& voters,
+                               const std::function<void()>& shrink);
             /** where a member's server for a group listens, from the cluster space */
             std::string raft_endpoint(int32_t num, uint32_t group);
+            /** BARCH_TEST_HANDOFF_HOLD: hold a follower's hand-off apply open - TODO 1145 */
+            void hold_handoff_for_test(uint32_t h);
         private:
             struct handoff {
                 uint32_t from_group{0};
@@ -1478,6 +1483,10 @@ namespace barch::cluster {
             };
             std::mutex handoffs_lock;
             std::vector<handoff> handoffs;
+            // ticks the cluster's thread has finished, for the test hold - TODO 1145
+            std::mutex ticks_lock;
+            std::condition_variable ticks_cv;
+            uint64_t ticks{0};
             void process_handoffs();
             bool stored_range(uint32_t group, size_t& from, size_t& to);
             void keep_space_shards(const std::shared_ptr<group_rt>& g);
@@ -1605,10 +1614,6 @@ namespace barch::cluster {
             }
             if (to.load() <= m)
                 return;                                 // applied before: a replay
-            fence_from = m;
-            to = m;
-            if (auto* r = live.load())
-                r->save_range(from.load(), m);
             std::vector<int32_t> ids;
             std::istringstream vs(voters);
             for (std::string v; std::getline(vs, v, ',');) {
@@ -1616,9 +1621,22 @@ namespace barch::cluster {
                     ids.push_back(std::stoi(v));
                 } catch (...) {}
             }
+            /*
+             * The run shrinks and the hand-off is queued in one step - TODO 1145.
+             * open_spaces leaves the new group alone while either shows the shards
+             * aren't free yet. Between the two it saw neither, so this node copied
+             * the space and joined the new group as an outsider. Nobody added it.
+             */
+            rt.queue_handoff(number, space, m, b, h, label, ids, [&] {
+                fence_from = m;
+                to = m;
+                if (auto* r = live.load())
+                    r->save_range(from.load(), m);
+            });
             barch::log({"raft group", (uint64_t) number, "hands shards", (uint64_t) m, "to", (uint64_t) (b - 1),
                         "of", space, "to group", (uint64_t) h, "at", idx});
-            rt.queue_handoff(number, space, m, b, h, label, ids);
+            if (!ready())
+                rt.hold_handoff_for_test(h);
         }
 
         bool group_rt::hand_off(size_t m, uint32_t h, const std::string& new_label, std::string& err) {
@@ -3055,6 +3073,11 @@ namespace barch::cluster {
                     // nothing else in the tick runs meanwhile - TODO 794
                     if (const uint64_t took = now_ms() - began; took > 1000)
                         barch::warn({"cluster: a tick took", took, "ms"});
+                    {
+                        std::lock_guard t(ticks_lock);
+                        ++ticks;
+                    }
+                    ticks_cv.notify_all();
                     l.lock();
                 }
             });
@@ -3989,12 +4012,12 @@ namespace barch::cluster {
                 const bool split_born = s.given_run && s.group != s.first;
                 if (split_born && !have_log) {
                     bool waiting = false;
-                    {
-                        // applied here and queued: process_handoffs starts it
-                        std::lock_guard q(handoffs_lock);
-                        for (const auto& ho : handoffs)
-                            if (ho.h == s.group) waiting = true;
-                    }
+                    // held through both checks: a hand-off shrinks its old group's run
+                    // and is queued under it, so one of them sees it - TODO 1145
+                    std::lock_guard q(handoffs_lock);
+                    // applied here and queued: process_handoffs starts it
+                    for (const auto& ho : handoffs)
+                        if (ho.h == s.group) waiting = true;
                     std::lock_guard l(groups_lock);
                     for (const auto& [n, x] : groups) {
                         if (n != s.group && x->spaces.front() == s.name && x->running()
@@ -4683,9 +4706,42 @@ namespace barch::cluster {
          * epoch. Every node is in every group, so each knows them all.
          */
         void runtime_impl::queue_handoff(uint32_t from_group, const std::string& space, size_t m, size_t b,
-                                         uint32_t h, const std::string& label, const std::vector<int32_t>& voters) {
+                                         uint32_t h, const std::string& label, const std::vector<int32_t>& voters,
+                                         const std::function<void()>& shrink) {
             std::lock_guard l(handoffs_lock);
+            shrink();
             handoffs.push_back({from_group, space, m, b, h, label, voters});
+        }
+
+        /*
+         * A test hold - TODO 1145. On a follower of a group being split, the apply
+         * thread waits here, inside the hand-off, until this node's cluster record
+         * lists the new group and two more ticks have run. So open_spaces sees the
+         * record while the hand-off is half applied, every time. The 60s cap only
+         * keeps a broken test from hanging.
+         */
+        void runtime_impl::hold_handoff_for_test(uint32_t h) {
+            static const bool on = [] {
+                const char* v = std::getenv("BARCH_TEST_HANDOFF_HOLD");
+                return v && *v && std::string(v) != "0";
+            }();
+            if (!on) return;
+            barch::log({"cluster: test hold on the hand-off to group", (uint64_t) h});
+            const uint64_t give_up = now_ms() + 60000;
+            uint64_t until = UINT64_MAX;
+            std::unique_lock l(ticks_lock);
+            while (now_ms() < give_up && ticks < until) {
+                if (until == UINT64_MAX) {
+                    l.unlock();
+                    bool listed = false;
+                    for (const auto& s : read_spaces())
+                        listed = listed || s.group == h;
+                    l.lock();
+                    if (listed) until = ticks + 2;
+                }
+                ticks_cv.wait_for(l, std::chrono::milliseconds(250));
+            }
+            barch::log({"cluster: test hold on the hand-off to group", (uint64_t) h, "let go"});
         }
 
         std::string runtime_impl::raft_endpoint(int32_t num, uint32_t group) {

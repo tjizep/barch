@@ -4234,6 +4234,13 @@ if (BARCH_CLUSTER AND TEST_OD)
     set_tests_properties(TestClusterSplitLive PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+    # a follower's hand-off held open while its record lists the new group - TODO 1145
+    add_test(NAME TestClusterSplitHeld
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustersplitheldtest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterSplitHeld PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
     # the live split's write fence, and SPLIT again after an unknown answer - TODO 617
     add_test(NAME TestClusterSplitFence
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustersplitfencetest.py

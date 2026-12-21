@@ -4,6 +4,7 @@
 
 #ifndef CALLER_H
 #define CALLER_H
+#include "thread_safety.h"
 #include "value_type.h"
 #include "variable.h"
 #include "pair_shape_core.h"
@@ -135,12 +136,13 @@ public:
      * own, since the guard names the object it's in.
      */
     struct life_guard {
-        std::mutex mu;
-        caller* c{nullptr};
+        barch::mutex mu;
+        caller* c BARCH_GUARDED_BY(mu){nullptr};
     };
     std::shared_ptr<life_guard> guard() {
         if (!guard_.p) {
             guard_.p = std::make_shared<life_guard>();
+            barch::lock_guard lock(guard_.p->mu);   // not shared yet; the analysis wants it held
             guard_.p->c = this;
         }
         return guard_.p;
@@ -148,7 +150,7 @@ public:
     /** for the most derived destructor to call first; safe to call again */
     void revoke_guard() {
         if (guard_.p) {
-            std::lock_guard lock(guard_.p->mu);
+            barch::lock_guard lock(guard_.p->mu);
             guard_.p->c = nullptr;
         }
     }

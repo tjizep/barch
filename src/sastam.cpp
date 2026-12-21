@@ -1,6 +1,7 @@
 //
 // Created by linuxlite on 2/10/25.
 //
+#include "thread_safety.h"
 #include "../external/include/valkeymodule.h"
 #include "sastam.h"
 #include "memory_measurement.h"
@@ -329,8 +330,8 @@ static std::vector<long> cgroup_members(const std::string& dir) {
  * path rather than by a flag, so a change of `cgroup_memory_path` still releases
  * the file that was actually written.
  */
-static std::mutex written_mut;
-static std::string written_file;
+static barch::mutex written_mut;
+static std::string written_file BARCH_GUARDED_BY(written_mut);
 
 /** say a refusal once, not once per maintenance tick */
 static void say_once(const std::string& why) {
@@ -444,7 +445,7 @@ bool heap::apply_cgroup_memory_max(std::string& why) {
         return false;
     }
     {
-        std::lock_guard lock(written_mut);
+        barch::lock_guard lock(written_mut);
         written_file = file;
     }
     why.clear();
@@ -454,7 +455,7 @@ bool heap::apply_cgroup_memory_max(std::string& why) {
 void heap::release_cgroup_memory_max() {
     std::string file;
     {
-        std::lock_guard lock(written_mut);
+        barch::lock_guard lock(written_mut);
         file = written_file;
         written_file.clear();
     }

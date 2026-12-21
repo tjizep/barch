@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "fetch_luau.h"
 
 #ifdef BARCH_HAS_COFETCH
@@ -169,10 +170,10 @@ request_build* check_request(lua_State* L) {
 
 /** waits for a request that could not be parked */
 struct sync_box {
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    bool done{false};
-    fetch_result result;
+    bool done BARCH_GUARDED_BY(mu){false};
+    fetch_result result BARCH_GUARDED_BY(mu);
 };
 
 /*
@@ -228,14 +229,15 @@ int fetch_verb(lua_State* L, int method) {
     auto box = std::make_shared<sync_box>();
     start_request(std::move(sending), [box](fetch_result r) {
         {
-            std::lock_guard<std::mutex> lk(box->mu);
+            barch::lock_guard lk(box->mu);
             box->result = std::move(r);
             box->done = true;
         }
         box->cv.notify_one();
     });
-    std::unique_lock<std::mutex> lk(box->mu);
-    box->cv.wait(lk, [&] { return box->done; });
+    barch::unique_lock lk(box->mu);
+    while (!box->done)
+        box->cv.wait(lk.std_lock());
     fetch_result got = std::move(box->result);
     lk.unlock();
     barch::foreign::blocking_wait_end(L, started);

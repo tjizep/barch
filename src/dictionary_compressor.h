@@ -1,6 +1,7 @@
 #ifndef DICTIONARY_COMPRESSOR_H
 #define DICTIONARY_COMPRESSOR_H
 
+#include "thread_safety.h"
 #include <map>
 #include <memory>
 #include <mutex>
@@ -86,8 +87,8 @@ public:
      * own and never while taking another lock.
      */
     using known_map = std::map<uint32_t, buffer_type>;
-    std::shared_ptr<const known_map> known{std::make_shared<const known_map>()};
-    mutable std::mutex known_mut{};
+    mutable barch::mutex known_mut{};
+    std::shared_ptr<const known_map> known BARCH_GUARDED_BY(known_mut){std::make_shared<const known_map>()};
     /** add one to `known`, true when it's new */
     bool add_known(const buffer_type& dict);
     [[nodiscard]] std::shared_ptr<const known_map> known_now() const;
@@ -184,8 +185,8 @@ namespace dictionary {
      */
     typedef std::map<std::string, std::unique_ptr<dictionary_compressor>> mains_t;
     struct store {
-        std::mutex mut{};
-        mains_t mains{};
+        barch::mutex mut{};
+        mains_t mains BARCH_GUARDED_BY(mut){};
     };
     /** the meta key the dictionary is kept under */
     constexpr const char* meta_name = "dict";

@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "mail_luau.h"
 
 #ifdef BARCH_HAS_COFETCH
@@ -80,9 +81,9 @@ struct mail_result {
  * half sent message at exit.
  */
 struct mail_pool {
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    std::deque<std::function<void()>> jobs;
+    std::deque<std::function<void()>> jobs BARCH_GUARDED_BY(mu);
 
     mail_pool() {
         curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -95,8 +96,9 @@ struct mail_pool {
         for (;;) {
             std::function<void()> job;
             {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [this] { return !jobs.empty(); });
+                barch::unique_lock lk(mu);
+                while (jobs.empty())
+                    cv.wait(lk.std_lock());
                 job = std::move(jobs.front());
                 jobs.pop_front();
             }
@@ -110,7 +112,7 @@ struct mail_pool {
 
     void post(std::function<void()> job) {
         {
-            std::lock_guard<std::mutex> lk(mu);
+            barch::lock_guard lk(mu);
             jobs.push_back(std::move(job));
         }
         cv.notify_one();
@@ -575,10 +577,10 @@ int push_result(lua_State* L, const mail_result& r) {
 }
 
 struct mail_sync_box {
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    bool done{false};
-    mail_result result;
+    bool done BARCH_GUARDED_BY(mu){false};
+    mail_result result BARCH_GUARDED_BY(mu);
 };
 
 int mail_send(lua_State* L) {
@@ -618,14 +620,15 @@ int mail_send(lua_State* L) {
     pool().post([job, box] {
         mail_result r = deliver(*job);
         {
-            std::lock_guard<std::mutex> lk(box->mu);
+            barch::lock_guard lk(box->mu);
             box->result = std::move(r);
             box->done = true;
         }
         box->cv.notify_one();
     });
-    std::unique_lock<std::mutex> lk(box->mu);
-    box->cv.wait(lk, [&] { return box->done; });
+    barch::unique_lock lk(box->mu);
+    while (!box->done)
+        box->cv.wait(lk.std_lock());
     mail_result got = std::move(box->result);
     lk.unlock();
     barch::foreign::blocking_wait_end(L, started);

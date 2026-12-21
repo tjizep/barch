@@ -2,6 +2,7 @@
 // Created by teejip on 5/22/25.
 //
 
+#include "../thread_safety.h"
 #include "server.h"
 #include "replace_file.h"
 #include "cluster_hooks.h"
@@ -235,32 +236,29 @@ namespace barch {
         std::atomic<size_t> threads_started = 0;
         std::atomic<size_t> resp_distributor{};
         std::atomic<size_t> asio_resp_distributor{};
-        std::mutex session_latch;
+        barch::mutex session_latch;
         bool use_ssl = false;
         bool use_uring = false;
         typedef asio::local::stream_protocol uds;
-        std::vector<std::shared_ptr<resp_session<tcp::socket>>> tcp_sessions;
-        std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_sessions;
-        std::vector<std::shared_ptr<resp_session<ssl_stream>>> ssl_sessions;
+        std::vector<std::shared_ptr<resp_session<tcp::socket>>> tcp_sessions BARCH_GUARDED_BY(session_latch);
+        std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_sessions BARCH_GUARDED_BY(session_latch);
+        std::vector<std::shared_ptr<resp_session<ssl_stream>>> ssl_sessions BARCH_GUARDED_BY(session_latch);
 #ifdef BARCH_URING
-        std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_sessions;
-        heap::unordered_set<size_t> open_pos_uring;
+        std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_sessions BARCH_GUARDED_BY(session_latch);
+        heap::unordered_set<size_t> open_pos_uring BARCH_GUARDED_BY(session_latch);
 #endif
         moodycamel::LightweightSemaphore collector_control{};
         moodycamel::LightweightSemaphore collector_exit{};
-        heap::unordered_set<size_t> open_pos_tcp;
-        heap::unordered_set<size_t> open_pos_uds;
-        heap::unordered_set<size_t> open_pos_ssl;
+        heap::unordered_set<size_t> open_pos_tcp BARCH_GUARDED_BY(session_latch);
+        heap::unordered_set<size_t> open_pos_uds BARCH_GUARDED_BY(session_latch);
+        heap::unordered_set<size_t> open_pos_ssl BARCH_GUARDED_BY(session_latch);
         std::thread session_collector;
-        // must be called in mutext
         template<typename Sock_T>
         void register_(
             const std::shared_ptr<resp_session<Sock_T>>& session, // the session which must be registered
             heap::unordered_set<size_t>& open, //open positions
             std::vector<std::shared_ptr<resp_session<Sock_T>>> &sessions // array of sessions to register into
-            ) {
-            std::lock_guard lock(session_latch);
-
+            ) BARCH_REQUIRES(session_latch) {
             if (open.empty()) {
                 sessions.push_back(session);
             }else {
@@ -270,16 +268,20 @@ namespace barch {
             }
         }
         void register_session(const std::shared_ptr<resp_session<tcp::socket>>& session) {
+            barch::lock_guard lock(session_latch);
             register_(session, open_pos_tcp, tcp_sessions);
         }
         void register_session(const std::shared_ptr<resp_session<uds::socket>>& session) {
+            barch::lock_guard lock(session_latch);
             register_(session,open_pos_uds, uds_sessions);
         }
         void register_session(const std::shared_ptr<resp_session<ssl_stream>>& session) {
+            barch::lock_guard lock(session_latch);
             register_(session, open_pos_ssl, ssl_sessions);
         }
 #ifdef BARCH_URING
         void register_session(const std::shared_ptr<resp_session<uring::socket>>& session) {
+            barch::lock_guard lock(session_latch);
             register_(session, open_pos_uring, uring_sessions);
         }
         uring::context& get_uring_unit() {
@@ -300,8 +302,8 @@ namespace barch {
             return asio_resp_ios[r % asio_resp_ios.size()];
         }
         template<typename Sock_T>
-        void collect_sessions(heap::unordered_set<size_t>& open_pos, std::vector<std::shared_ptr<resp_session<Sock_T>>> &sessions) {
-            std::lock_guard lock(session_latch); // TODO: this can block new connections
+        void collect_sessions(heap::unordered_set<size_t>& open_pos, std::vector<std::shared_ptr<resp_session<Sock_T>>> &sessions)
+                BARCH_REQUIRES(session_latch) {     // TODO: this can block new connections
             size_t pos = 0;
             for (auto &s : sessions) {
                 if (s) {
@@ -364,7 +366,7 @@ namespace barch {
             std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_copy;
             std::vector<std::shared_ptr<resp_session<ssl_stream>>> ssl_copy;
             {
-                std::lock_guard lock(session_latch);
+                barch::lock_guard lock(session_latch);
                 tcp_copy = tcp_sessions;
                 uds_copy = uds_sessions;
                 ssl_copy = ssl_sessions;
@@ -375,7 +377,7 @@ namespace barch {
 #ifdef BARCH_URING
             std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_copy;
             {
-                std::lock_guard lock(session_latch);
+                barch::lock_guard lock(session_latch);
                 uring_copy = uring_sessions;
             }
             append_lines(out, uring_copy);
@@ -387,11 +389,23 @@ namespace barch {
             session_collector = std::thread([this]() {
                 log({"starting session collector thread"});
                 while (!this->collector_control.wait((int64_t)get_maintenance_poll_delay()*1000ll)) {
-                    collect_sessions<tcp::socket>(open_pos_tcp,tcp_sessions);
-                    collect_sessions<uds::socket>(open_pos_uds,uds_sessions);
-                    collect_sessions<ssl_stream>(open_pos_ssl,ssl_sessions);
+                    {
+                        barch::lock_guard lock(session_latch);
+                        collect_sessions<tcp::socket>(open_pos_tcp,tcp_sessions);
+                    }
+                    {
+                        barch::lock_guard lock(session_latch);
+                        collect_sessions<uds::socket>(open_pos_uds,uds_sessions);
+                    }
+                    {
+                        barch::lock_guard lock(session_latch);
+                        collect_sessions<ssl_stream>(open_pos_ssl,ssl_sessions);
+                    }
 #ifdef BARCH_URING
-                    collect_sessions<uring::socket>(open_pos_uring,uring_sessions);
+                    {
+                        barch::lock_guard lock(session_latch);
+                        collect_sessions<uring::socket>(open_pos_uring,uring_sessions);
+                    }
 #endif
                     ++statistics::collector_sweeps;
                 }
@@ -431,7 +445,7 @@ namespace barch {
                 std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_copy;
                 std::vector<std::shared_ptr<resp_session<ssl_stream>>> ssl_copy;
                 {
-                    std::lock_guard lock(session_latch);
+                    barch::lock_guard lock(session_latch);
                     tcp_copy = tcp_sessions;
                     uds_copy = uds_sessions;
                     ssl_copy = ssl_sessions;
@@ -445,7 +459,7 @@ namespace barch {
 #ifdef BARCH_URING
                 std::vector<std::shared_ptr<resp_session<uring::socket>>> uring_copy;
                 {
-                    std::lock_guard lock(session_latch);
+                    barch::lock_guard lock(session_latch);
                     uring_copy = uring_sessions;
                 }
                 for (auto& s : uring_copy)
@@ -493,7 +507,7 @@ namespace barch {
              * See TODO 196.
              */
             {
-                std::lock_guard lock(session_latch);
+                barch::lock_guard lock(session_latch);
                 tcp_sessions.clear();
                 uds_sessions.clear();
                 ssl_sessions.clear();
@@ -1318,14 +1332,14 @@ namespace barch {
                 bool held_said{false};
             };
 
-            std::mutex m;               // buffer and destinations
+            barch::mutex m;             // buffer and destinations
             std::mutex sending;         // one sender at a time, which is what keeps the order
-            heap::vector<entry> buffer;
-            size_t buffer_bytes{0};
-            bool overflowed{false};     // the buffer was dropped since the last distribute
-            std::map<std::string, uint64_t> overflow_spaces{};  // and what it held - TODO 504
-            uint64_t next_seq{0};       // the last sequence handed out, under m
-            heap::string_map<std::shared_ptr<destination>> destinations;
+            heap::vector<entry> buffer BARCH_GUARDED_BY(m);
+            size_t buffer_bytes BARCH_GUARDED_BY(m){0};
+            bool overflowed BARCH_GUARDED_BY(m){false};     // the buffer was dropped since the last distribute
+            std::map<std::string, uint64_t> overflow_spaces BARCH_GUARDED_BY(m){};  // and what it held - TODO 504
+            uint64_t next_seq BARCH_GUARDED_BY(m){0};       // the last sequence handed out
+            heap::string_map<std::shared_ptr<destination>> destinations BARCH_GUARDED_BY(m);
             // read on every shard write, so an atomic rather than the mutex
             std::atomic<bool> active{false};
             // TODO 505: writes counted while nothing is published, once a copy is out
@@ -1355,6 +1369,7 @@ namespace barch {
             }
 
             consumers() {
+                barch::lock_guard l(m);     // nothing else has it yet; the analysis wants it held
                 resume();
             }
             ~consumers() {
@@ -1371,7 +1386,7 @@ namespace barch {
              * the file goes as it's read, so a crash from here on starts a new
              * incarnation, which is what a crash is.
              */
-            void resume() {
+            void resume() BARCH_REQUIRES(m) {
                 std::ifstream in(resume_file());
                 if (!in)
                     return;
@@ -1412,7 +1427,7 @@ namespace barch {
              */
             void keep_for_restart() {
                 std::unique_lock send(sending);
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (exit || destinations.empty() || origin.empty())
                     return;
                 if (!buffer.empty() || overflowed) {
@@ -1443,11 +1458,11 @@ namespace barch {
             }
             /** the last sequence handed out: every write up to it is in memory */
             uint64_t last_numbered() {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 return next_seq;
             }
             std::string copy_mark() {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (origin.empty())
                     origin = node_id() + "/" + make_origin();
                 copies_served = true;
@@ -1466,7 +1481,7 @@ namespace barch {
                     distribute();
                     {
                         std::unique_lock send(sending);
-                        std::lock_guard l(m);
+                        barch::lock_guard l(m);
                         bool left = !buffer.empty();
                         for (const auto& [name, d] : destinations)
                             left = left || (!d->behind && !d->pending.empty());
@@ -1534,7 +1549,7 @@ namespace barch {
                 dest.behind = true;
             }
             void queue(entry&& e) {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (destinations.empty()) return;
                 // numbered here, under the lock, so the numbers are the queue
                 // order. A plain command takes one too, so the replica can tell
@@ -1560,7 +1575,7 @@ namespace barch {
                 heap::vector<std::pair<std::string, std::shared_ptr<destination>>> active_list;
                 std::string from;
                 {
-                    std::lock_guard l(m);
+                    barch::lock_guard l(m);
                     if (destinations.empty()) return;
                     from = origin;
                     todo.swap(buffer);
@@ -1781,7 +1796,7 @@ namespace barch {
                 const auto owed = resumed ? std::map<std::string, uint64_t>{} : spaces_with_data();
                 // `sending` too: the old destination's queue is only read under it
                 std::unique_lock send(sending);
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 std::string addr = host;
                 addr += ":";
                 addr += std::to_string(port);
@@ -1822,7 +1837,7 @@ namespace barch {
                 return active;
             }
             void stop() {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 active = false;
                 destinations.clear();
                 buffer.clear();

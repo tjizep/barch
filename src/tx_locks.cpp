@@ -98,7 +98,7 @@ namespace barch {
     std::vector<std::string> tx_locks::ring_through(const std::string& start) const {
         std::set<std::string> seen;
         std::vector<std::string> path;
-        std::function<bool(const std::string&)> follow = [&](const std::string& o) {
+        std::function<bool(const std::string&)> follow = [&](const std::string& o) BARCH_REQUIRES(m) {
             const auto w = waits.find(o);
             if (w == waits.end())
                 return false;
@@ -138,7 +138,7 @@ namespace barch {
 
     tx_locks::taken tx_locks::take(const std::string& owner, const std::string& key, bool exclusive,
                                    std::chrono::steady_clock::time_point until) {
-        std::unique_lock l(m);
+        barch::unique_lock l(m);
         // `until` already past: only tried, as a parked session does - TODO 721
         const bool parks = until <= std::chrono::steady_clock::now();
         for (;;) {
@@ -167,7 +167,7 @@ namespace barch {
                 auto first = ring.front();
                 return {false, std::move(first), key, true, std::move(ring)};
             }
-            if (freed.wait_until(l, until) == std::cv_status::timeout) {
+            if (freed.wait_until(l.std_lock(), until) == std::cv_status::timeout) {
                 // one last look: it may have gone just as the time ran out
                 const std::string still = blocker(key, owner, exclusive);
                 if (!still.empty()) {
@@ -181,7 +181,7 @@ namespace barch {
 
     tx_locks::taken tx_locks::take_span(const std::string& owner, const span& s,
                                         std::chrono::steady_clock::time_point until) {
-        std::unique_lock l(m);
+        barch::unique_lock l(m);
         for (;;) {
             auto [key, other] = span_blocker(s, owner);
             if (other.empty()) {
@@ -208,7 +208,7 @@ namespace barch {
                 auto first = ring.front();
                 return {false, std::move(first), std::move(key), true, std::move(ring)};
             }
-            if (freed.wait_until(l, until) == std::cv_status::timeout) {
+            if (freed.wait_until(l.std_lock(), until) == std::cv_status::timeout) {
                 auto still = span_blocker(s, owner);
                 if (!still.second.empty())
                     return {false, std::move(still.second), std::move(still.first)};
@@ -219,7 +219,7 @@ namespace barch {
     std::set<std::string> tx_locks::release(const std::string& owner, const std::set<std::string>& keys) {
         std::set<std::string> wake = keys;
         {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             unwait(owner);
             const auto had = spans.find(owner);
             if (keys.empty() && had == spans.end() && writer_left.empty())
@@ -264,7 +264,7 @@ namespace barch {
     std::set<std::string> tx_locks::stop_waiting(const std::string& owner) {
         std::set<std::string> wake;
         {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             if (!unwait(owner))
                 return wake;
             wake.swap(writer_left);
@@ -274,14 +274,14 @@ namespace barch {
     }
 
     bool tx_locks::waiting(const std::string& owner) const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return waits.count(owner) > 0;
     }
 
     std::string tx_locks::held_by_other(const std::string& owner, const std::string& key) const {
         if (!any())
             return {};
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return blocker(key, owner, true);
     }
 
@@ -289,7 +289,7 @@ namespace barch {
                                     std::chrono::steady_clock::time_point until) {
         if (!any())
             return {};
-        std::unique_lock l(m);
+        barch::unique_lock l(m);
         for (;;) {
             std::string other;
             for (const auto& k : keys)
@@ -297,7 +297,7 @@ namespace barch {
                     break;
             if (other.empty())
                 return {};
-            if (freed.wait_until(l, until) == std::cv_status::timeout && std::chrono::steady_clock::now() >= until)
+            if (freed.wait_until(l.std_lock(), until) == std::cv_status::timeout && std::chrono::steady_clock::now() >= until)
                 return other;
         }
     }

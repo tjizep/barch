@@ -4,6 +4,7 @@
 
 #ifndef BARCH_ABSTRACT_SHARD_H
 #define BARCH_ABSTRACT_SHARD_H
+#include "thread_safety.h"
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -219,8 +220,8 @@ namespace barch {
          * shard of the space; null when there's no such file.
          */
         struct orphan_log_state {
-            std::mutex mut;
-            std::string path;
+            barch::mutex mut;
+            std::string path BARCH_GUARDED_BY(mut);
         };
         std::shared_ptr<orphan_log_state> orphan_log{};
         /** this shard has changed and its interval or modification count says save */
@@ -325,11 +326,11 @@ namespace barch {
          * the latch. storage_release lets the latch go again until none is, and new
          * single-key writes wait behind it meanwhile.
          */
-        std::mutex raft_gate;
+        barch::mutex raft_gate;
         std::condition_variable raft_gate_cv;
-        size_t raft_committing{0};                  // under raft_gate
-        size_t raft_writers_waiting{0};             // under raft_gate
-        std::set<std::string> raft_pending{};       // keys of single-key writes, under raft_gate
+        size_t raft_committing BARCH_GUARDED_BY(raft_gate){0};
+        size_t raft_writers_waiting BARCH_GUARDED_BY(raft_gate){0};
+        std::set<std::string> raft_pending BARCH_GUARDED_BY(raft_gate){};       // keys of single-key writes
         /** called by storage_release holding the latch; see above */
         void gate_writes_after_lock();
         /** a single-key write's key, before it takes the latch; and after it lets it go */

@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "data_dir.h"
 #include "lzr_log.h"
 
@@ -23,11 +24,11 @@ namespace barch {
         // never destroyed: every save reads it, and a save can still be running on a
         // maintenance thread while the process exits - TODO 57's pattern
         struct pin_state {
-            std::mutex mut;
-            std::string dir;
-            bool done = false;
-            bool held = false;      // hold_dir got the directory - TODO 571
-            std::string why;        // and why not, when it didn't
+            barch::mutex mut;
+            std::string dir BARCH_GUARDED_BY(mut);
+            bool done BARCH_GUARDED_BY(mut) = false;
+            bool held BARCH_GUARDED_BY(mut) = false;      // hold_dir got the directory - TODO 571
+            std::string why BARCH_GUARDED_BY(mut);        // and why not, when it didn't
         };
         pin_state& pin() {
             static auto* p = new pin_state;
@@ -36,7 +37,7 @@ namespace barch {
     }
 
     void pin_data_dir() {
-        std::lock_guard l(pin().mut);
+        barch::lock_guard l(pin().mut);
         if (pin().done)
             return;
         std::error_code ec;
@@ -58,13 +59,15 @@ namespace barch {
             barch::err({pin().why});
     }
 
-    const std::string& data_dir() {
+    // a copy: the analysis can't know the string stops changing once it's pinned
+    std::string data_dir() {
         {
-            std::lock_guard l(pin().mut);
+            barch::lock_guard l(pin().mut);
             if (pin().done)
                 return pin().dir;
         }
         pin_data_dir();
+        barch::lock_guard l(pin().mut);
         return pin().dir;
     }
 
@@ -84,8 +87,8 @@ namespace barch {
         // under two names - the data directory and a change log kept in it - is one
         // claim. flock on a second descriptor would conflict with this process's own
         struct held_dirs {
-            std::mutex mut;
-            std::map<std::pair<dev_t, ino_t>, int> fds;   // kept open for the process's life
+            barch::mutex mut;
+            std::map<std::pair<dev_t, ino_t>, int> fds BARCH_GUARDED_BY(mut);   // kept open for the process's life
         };
         held_dirs& held() {
             static auto* h = new held_dirs;     // never destroyed, like pin_state
@@ -194,7 +197,7 @@ namespace barch {
             err = "could not look at " + dir + " to hold it: " + std::strerror(errno);
             return false;
         }
-        std::lock_guard l(held().mut);
+        barch::lock_guard l(held().mut);
         const auto key = std::make_pair(st.st_dev, st.st_ino);
         if (held().fds.count(key))
             return true;
@@ -224,7 +227,7 @@ namespace barch {
 
     bool data_dir_held(std::string& err) {
         data_dir();             // pins, and so asks, if nothing has yet
-        std::lock_guard l(pin().mut);
+        barch::lock_guard l(pin().mut);
         if (!pin().held)
             err = pin().why;
         return pin().held;

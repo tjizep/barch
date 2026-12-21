@@ -5,6 +5,7 @@
 #ifndef BARCH_RESTARTER_H
 #define BARCH_RESTARTER_H
 
+#include "../thread_safety.h"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -36,14 +37,14 @@ struct restarter {
 
     void shutdown() {
         {
-            std::lock_guard l(mut);
+            barch::lock_guard l(mut);
             shutting_down.store(true);
             pending.clear();
         }
         wake.notify_all();
         std::thread w;
         {
-            std::lock_guard l(mut);
+            barch::lock_guard l(mut);
             w = std::move(worker);
         }
         if (w.joinable())
@@ -74,13 +75,13 @@ private:
         int port;
         bool ssl;
     };
-    std::mutex mut;
+    barch::mutex mut;
     std::condition_variable wake;
-    std::deque<request> pending;
-    std::thread worker;
+    std::deque<request> pending BARCH_GUARDED_BY(mut);
+    std::thread worker BARCH_GUARDED_BY(mut);
 
     void post(request r) {
-        std::lock_guard l(mut);
+        barch::lock_guard l(mut);
         if (shutting_down.load())
             return;
         pending.push_back(std::move(r));
@@ -94,8 +95,9 @@ private:
         for (;;) {
             request r;
             {
-                std::unique_lock l(mut);
-                wake.wait(l, [this] { return shutting_down.load() || !pending.empty(); });
+                barch::unique_lock l(mut);
+                while (!shutting_down.load() && pending.empty())
+                    wake.wait(l.std_lock());
                 if (shutting_down.load())
                     return;
                 r = std::move(pending.front());

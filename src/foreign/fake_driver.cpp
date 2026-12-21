@@ -17,7 +17,7 @@ struct fake_driver_t : driver {
         std::string value;
         bool found = false;
         {
-            std::lock_guard lk(ks->fake_mu);
+            barch::lock_guard lk(ks->fake_mu);
             ++ks->fake_queries;
             delay = ks->fake_delay_ms;
             fail = ks->fake_fail;

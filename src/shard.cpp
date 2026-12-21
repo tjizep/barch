@@ -677,7 +677,7 @@ void barch::shard::read_extra(std::istream &in) {
  * first; the rest find the path empty.
  */
 void barch::shard::set_orphan_log_aside() const {
-    std::lock_guard lock(orphan_log->mut);
+    barch::lock_guard lock(orphan_log->mut);
     if (orphan_log->path.empty())
         return;
     const std::string from = orphan_log->path;
@@ -2501,7 +2501,7 @@ bool barch::shard::raft_batching() const {
 void barch::abstract_shard::gate_writes_after_lock() {
     if (!raft || repl::applying_now() || cluster::narrowing() == this)
         return;
-    std::unique_lock g(raft_gate);
+    barch::unique_lock g(raft_gate);
     if (raft_committing == 0)
         return;
     // let the latch go until no single-key write of this shard is committing; new
@@ -2511,7 +2511,8 @@ void barch::abstract_shard::gate_writes_after_lock() {
         g.unlock();
         unlock_unique();
         g.lock();
-        raft_gate_cv.wait(g, [this] { return raft_committing == 0; });
+        while (raft_committing > 0)
+            raft_gate_cv.wait(g.std_lock());
         g.unlock();
         try {
             lock_unique();
@@ -2528,15 +2529,16 @@ void barch::abstract_shard::gate_writes_after_lock() {
 }
 
 void barch::abstract_shard::narrow_begin(const std::string& key) {
-    std::unique_lock g(raft_gate);
-    raft_gate_cv.wait(g, [&] { return raft_writers_waiting == 0 && raft_pending.count(key) == 0; });
+    barch::unique_lock g(raft_gate);
+    while (raft_writers_waiting > 0 || raft_pending.count(key) > 0)
+        raft_gate_cv.wait(g.std_lock());
     raft_pending.insert(key);
 }
 
 void barch::abstract_shard::command_begin() {
     get_latch().lock();
     {
-        std::lock_guard g(raft_gate);
+        barch::lock_guard g(raft_gate);
         ++raft_committing;
     }
     get_latch().unlock();
@@ -2544,7 +2546,7 @@ void barch::abstract_shard::command_begin() {
 
 void barch::abstract_shard::command_end() {
     {
-        std::lock_guard g(raft_gate);
+        barch::lock_guard g(raft_gate);
         --raft_committing;
     }
     raft_gate_cv.notify_all();
@@ -2552,7 +2554,7 @@ void barch::abstract_shard::command_end() {
 
 void barch::abstract_shard::narrow_end(const std::string& key) {
     {
-        std::lock_guard g(raft_gate);
+        barch::lock_guard g(raft_gate);
         raft_pending.erase(key);
     }
     raft_gate_cv.notify_all();
@@ -2632,7 +2634,7 @@ bool barch::shard::commit_held(write_hold& h, std::string& why) {
     bool busy = false;
     {
         // can't happen while the lock has been held since the first write, as it has
-        std::lock_guard g(raft_gate);
+        barch::lock_guard g(raft_gate);
         busy = raft_committing > 0;
     }
     if (busy) {
@@ -2720,7 +2722,7 @@ bool barch::shard::raft_commit(aof::record_type type, value_type unfiltered_key,
          */
         restore(unfiltered_key, was);
         {
-            std::lock_guard g(raft_gate);
+            barch::lock_guard g(raft_gate);
             ++raft_committing;
         }
         unlock_unique();
@@ -2732,7 +2734,7 @@ bool barch::shard::raft_commit(aof::record_type type, value_type unfiltered_key,
         }
         get_latch().lock();             // no timeout: the caller's guard owns it again
         {
-            std::lock_guard g(raft_gate);
+            barch::lock_guard g(raft_gate);
             --raft_committing;
         }
         raft_gate_cv.notify_all();
@@ -2752,7 +2754,7 @@ bool barch::shard::raft_commit(aof::record_type type, value_type unfiltered_key,
             throw_exception<std::runtime_error>(cluster::command_writes::error().c_str());
         }
         {
-            std::lock_guard g(raft_gate);
+            barch::lock_guard g(raft_gate);
             if (raft_committing > 0) {
                 undo_refused(unfiltered_key, was);
                 throw_exception<std::runtime_error>("TRYAGAIN single-key writes to this shard are committing");
@@ -2777,7 +2779,7 @@ bool barch::shard::raft_commit(aof::record_type type, value_type unfiltered_key,
          * single-key write of this shard is committing; a path that took the latch
          * some other way (a region) answers TRYAGAIN rather than wait on itself.
          */
-        std::lock_guard g(raft_gate);
+        barch::lock_guard g(raft_gate);
         if (raft_committing > 0) {
             undo_refused(unfiltered_key, was);
             throw_exception<std::runtime_error>("TRYAGAIN single-key writes to this shard are committing");
@@ -3794,21 +3796,12 @@ void barch::shard::cancel_flight(value_type key) {
     auto it = flights.find(k);
     if (it == flights.end())
         return;
-    auto& fl = *it->second;
-    if (fl.state != foreign_flight::state::pending)
-        return;
-    fl.settle([&] {
-        ++fl.generation;
-        fl.state = foreign_flight::state::cancelled;
-    });
+    it->second->cancel_if_pending();
 }
 
 void barch::shard::fail_foreign(const char* msg, heap::vector<abstract_session_ptr>& sessions) {
     for (auto& [k, fl] : flights) {
-        fl->settle([&] {
-            fl->state = foreign_flight::state::failed;
-            fl->error = msg;
-        });
+        fl->settle_failed(msg);
     }
     for (auto& [k, vec] : blocked_sessions) {
         sessions.insert(sessions.end(), vec.begin(), vec.end());

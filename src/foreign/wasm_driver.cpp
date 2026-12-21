@@ -10,6 +10,7 @@
 //
 #ifdef BARCH_HAS_WASM
 
+#include "../thread_safety.h"
 #include "wasm_driver.h"
 #include "pool.h"
 #include "key_space.h"
@@ -126,8 +127,8 @@ typedef std::shared_ptr<loaded_module> loaded_ptr;
 
 /** one per name, kept only while some instance holds it */
 struct module_cache {
-    std::mutex m;
-    std::unordered_map<std::string, std::weak_ptr<loaded_module>> by_key;
+    barch::mutex m;
+    std::unordered_map<std::string, std::weak_ptr<loaded_module>> by_key BARCH_GUARDED_BY(m);
 };
 module_cache& modules() {
     static module_cache c;
@@ -317,9 +318,9 @@ struct wasm_call {
  * back on the pool.
  */
 struct park_box {
-    std::mutex m;
-    bool woken{false};
-    std::function<void()> resume;
+    barch::mutex m;
+    bool woken BARCH_GUARDED_BY(m){false};
+    std::function<void()> resume BARCH_GUARDED_BY(m);
 };
 
 /** an instance of one function for one session, with the exec env it runs on */
@@ -1263,10 +1264,10 @@ int32_t n_uuid(wasm_exec_env_t env, uint32_t dst) {
 
 /** what a request answered, waited for where the call can't park */
 struct http_wait {
-    std::mutex m;
+    barch::mutex m;
     std::condition_variable cv;
-    bool done{false};
-    http_answer got;
+    bool done BARCH_GUARDED_BY(m){false};
+    http_answer got BARCH_GUARDED_BY(m);
 };
 
 /*
@@ -1333,7 +1334,7 @@ int32_t n_http_request(wasm_exec_env_t env, int32_t method, uint32_t url, uint32
     auto start = [&ask, box](std::function<void()> wake) {
         http_start(std::move(ask), [box, wake = std::move(wake)](http_answer a) {
             {
-                std::lock_guard<std::mutex> g(box->m);
+                barch::lock_guard g(box->m);
                 box->got = std::move(a);
                 box->done = true;
             }
@@ -1351,8 +1352,9 @@ int32_t n_http_request(wasm_exec_env_t env, int32_t method, uint32_t url, uint32
         c->clock.end_slice();
         start(nullptr);
         {
-            std::unique_lock<std::mutex> l(box->m);
-            box->cv.wait(l, [&] { return box->done; });
+            barch::unique_lock l(box->m);
+            while (!box->done)
+                box->cv.wait(l.std_lock());
         }
         if (c->clock.deadline)
             c->clock.deadline += art::now() - began;
@@ -1360,7 +1362,7 @@ int32_t n_http_request(wasm_exec_env_t env, int32_t method, uint32_t url, uint32
     }
     http_answer a;
     {
-        std::lock_guard<std::mutex> g(box->m);
+        barch::lock_guard g(box->m);
         a = std::move(box->got);
     }
     if (!a.ok && a.status == 0)
@@ -1559,7 +1561,7 @@ bool load_checked(loaded_module& mod, std::string& err) {
 loaded_ptr module_for(const std::string& key, const std::string& source, std::string& err) {
     auto& cache = modules();
     {
-        std::lock_guard<std::mutex> g(cache.m);
+        barch::lock_guard g(cache.m);
         auto it = cache.by_key.find(key);
         if (it != cache.by_key.end()) {
             if (auto have = it->second.lock()) {
@@ -1578,7 +1580,7 @@ loaded_ptr module_for(const std::string& key, const std::string& source, std::st
         if (!load_checked(*mod, err))
             return nullptr;
     }
-    std::lock_guard<std::mutex> g(cache.m);
+    barch::lock_guard g(cache.m);
     // forget the names nobody holds any more while the lock is here anyway
     if (cache.by_key.size() > 64) {
         for (auto it = cache.by_key.begin(); it != cache.by_key.end();)
@@ -1649,8 +1651,8 @@ bool stale(const std::string& key, wasm_instance& wi) {
 using namespace wasm_impl;
 
 struct wasm_sessions {
-    std::mutex m;
-    std::unordered_map<std::string, instance_ptr> by_key;
+    barch::mutex m;
+    std::unordered_map<std::string, instance_ptr> by_key BARCH_GUARDED_BY(m);
 };
 
 wasm_sessions_ptr make_wasm_sessions() {
@@ -1715,8 +1717,8 @@ constexpr size_t fiber_stack_reserve = 64 * 1024;
 constexpr size_t max_free_fibers = 64;
 
 struct fiber_pool {
-    std::mutex m;
-    std::vector<fiber*> free;
+    barch::mutex m;
+    std::vector<fiber*> free BARCH_GUARDED_BY(m);
 };
 fiber_pool& fibers() {
     static auto* p = new fiber_pool();   // never destroyed: a pool thread may outlive statics
@@ -1733,7 +1735,7 @@ thread_local fiber* running_fiber = nullptr;
 fiber* take_fiber() {
     {
         auto& p = fibers();
-        std::lock_guard<std::mutex> g(p.m);
+        barch::lock_guard g(p.m);
         if (!p.free.empty()) {
             auto* f = p.free.back();
             p.free.pop_back();
@@ -1770,7 +1772,7 @@ fiber* take_fiber() {
 void give_fiber(fiber* f) {
     {
         auto& p = fibers();
-        std::lock_guard<std::mutex> g(p.m);
+        barch::lock_guard g(p.m);
         if (p.free.size() < max_free_fibers) {
             p.free.push_back(f);
             return;
@@ -1853,7 +1855,7 @@ void park_here(wasm_call& c, const std::function<void(std::function<void()>)>& s
     start([box] {
         std::function<void()> go;
         {
-            std::lock_guard<std::mutex> g(box->m);
+            barch::lock_guard g(box->m);
             if (box->resume)
                 go = std::move(box->resume);
             else
@@ -2061,7 +2063,7 @@ void complete(wasm_job& job) {
     }
 
     if (job.kept) {
-        std::lock_guard<std::mutex> g(job.sessions->m);
+        barch::lock_guard g(job.sessions->m);
         wi.busy = false;
         // a trap can leave the instance's memory half updated, so the next call gets
         // a new one
@@ -2114,7 +2116,7 @@ void pump(const job_ptr& job) {
         job->pooled = true;
         // in overtime it comes back on the overtime pool - TODO 836
         const bool overtime = (bool) c.overtime;
-        std::unique_lock<std::mutex> g(box->m);
+        barch::unique_lock g(box->m);
         if (!box->woken) {
             box->resume = [job, overtime] { requeue(job, overtime); };
             return;
@@ -2141,7 +2143,7 @@ void launch(const std::shared_ptr<wasm_sessions>& sessions, const std::string& k
             const call_limits& limits, const function_done& done, const std::string& entry) {
     auto release = [&] {
         if (kept) {
-            std::lock_guard<std::mutex> g(sessions->m);
+            barch::lock_guard g(sessions->m);
             wi->busy = false;
         }
     };
@@ -2250,7 +2252,7 @@ bool start_wasm_warm(const wasm_sessions_ptr& sessions, const std::string& key, 
     instance_ptr wi;
     instance_ptr dropped;   // destroyed outside the session lock
     {
-        std::lock_guard<std::mutex> g(sessions->m);
+        barch::lock_guard g(sessions->m);
         auto it = sessions->by_key.find(key);
         if (it == sessions->by_key.end())
             return false;
@@ -2290,7 +2292,7 @@ void start_wasm(const wasm_sessions_ptr& sessions, const std::string& key, const
     bool kept = false;
     instance_ptr dropped;
     {
-        std::lock_guard<std::mutex> g(sessions->m);
+        barch::lock_guard g(sessions->m);
         auto it = sessions->by_key.find(key);
         if (it == sessions->by_key.end() || !it->second->busy) {
             if (it != sessions->by_key.end())

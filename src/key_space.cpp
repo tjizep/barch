@@ -4,6 +4,7 @@
 
 #include <mutex>
 #include <unordered_map>
+#include "thread_safety.h"
 #include "perm_index.h"
 #include "key_space.h"
 #include "data_dir.h"
@@ -204,7 +205,7 @@ namespace barch {
         void close() {
             std::vector<std::thread> going;
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 closing = true;
                 going.swap(workers);
             }
@@ -224,7 +225,7 @@ namespace barch {
 
         void add(const std::shared_ptr<maintenance_slot>& s) {
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (closing)
                     return;
                 if (workers.empty()) {
@@ -244,10 +245,11 @@ namespace barch {
          * from inside it), which can't wait for itself.
          */
         void remove(const std::shared_ptr<maintenance_slot>& s) {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             s->stopped = true;
             if (s->runner != std::this_thread::get_id())
-                idle.wait(l, [&] { return !s->running; });
+                while (s->running)
+                    idle.wait(l.std_lock());
         }
 
     private:
@@ -274,16 +276,16 @@ namespace barch {
             return std::chrono::milliseconds(std::max<uint64_t>(1, barch::get_maintenance_poll_delay()));
         }
 
-        /** with `m` held */
-        void queue_at(const std::shared_ptr<maintenance_slot>& s, std::chrono::steady_clock::time_point at) {
+        void queue_at(const std::shared_ptr<maintenance_slot>& s, std::chrono::steady_clock::time_point at)
+                BARCH_REQUIRES(m) {
             queue.push({at, ++order, s});
         }
 
         void work() {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             while (!closing) {
                 if (queue.empty()) {
-                    wake.wait(l);
+                    wake.wait(l.std_lock());
                     continue;
                 }
                 if (queue.top().slot->stopped) {
@@ -293,7 +295,7 @@ namespace barch {
                 // a copy: the queue can change while this waits
                 const auto due = queue.top().due;
                 if (due > std::chrono::steady_clock::now()) {
-                    wake.wait_until(l, due);
+                    wake.wait_until(l.std_lock(), due);
                     continue;
                 }
                 auto s = queue.top().slot;
@@ -325,13 +327,13 @@ namespace barch {
         }
 
         static inline std::atomic<maintenance_pool*> live{nullptr};
-        std::mutex m;
+        barch::mutex m;
         std::condition_variable wake;   // something new is due, or the pool is closing
         std::condition_variable idle;   // a pass has ended
-        std::priority_queue<queued, std::vector<queued>, std::greater<>> queue;
-        std::vector<std::thread> workers;
-        uint64_t order = 0;
-        bool closing = false;
+        std::priority_queue<queued, std::vector<queued>, std::greater<>> queue BARCH_GUARDED_BY(m);
+        std::vector<std::thread> workers BARCH_GUARDED_BY(m);
+        uint64_t order BARCH_GUARDED_BY(m) = 0;
+        bool closing BARCH_GUARDED_BY(m) = false;
     };
     struct key_spaces {
         key_spaces() {
@@ -518,8 +520,8 @@ namespace barch {
          * can let go after the registry is gone, at exit.
          */
         struct drop_opens_t {
-            std::mutex lock;
-            std::unordered_map<std::string, uint64_t> opens;
+            barch::mutex lock;
+            std::unordered_map<std::string, uint64_t> opens BARCH_GUARDED_BY(lock);
         };
         drop_opens_t& drop_opens() {
             static auto* d = new drop_opens_t;
@@ -529,13 +531,13 @@ namespace barch {
 
     uint64_t note_drop(const std::string& space_name) {
         auto& d = drop_opens();
-        std::lock_guard g(d.lock);
+        barch::lock_guard g(d.lock);
         return d.opens[space_name];
     }
 
     uint64_t opens_since_drop(const std::string& space_name) {
         auto& d = drop_opens();
-        std::lock_guard g(d.lock);
+        barch::lock_guard g(d.lock);
         auto i = d.opens.find(space_name);
         return i == d.opens.end() ? 0 : i->second;
     }
@@ -571,7 +573,7 @@ namespace barch {
         {
             // a name dropped before: its files are this space's now - TODO 945
             auto& d = drop_opens();
-            std::lock_guard g(d.lock);
+            barch::lock_guard g(d.lock);
             auto i = d.opens.find(name);
             if (i != d.opens.end())
                 ++i->second;
@@ -1021,6 +1023,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                                     " aside, since its records are older than what that"
                                     " save writes - TODO 522"});
                         orphan_log = std::make_shared<abstract_shard::orphan_log_state>();
+                        barch::lock_guard l(orphan_log->mut);
                         orphan_log->path = orphan;
                     }
                 }
@@ -1055,6 +1058,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                     const std::string failed = dir + "/" + name + ".aof";
                     if (::access(failed.c_str(), F_OK) == 0) {
                         orphan_log = std::make_shared<abstract_shard::orphan_log_state>();
+                        barch::lock_guard l(orphan_log->mut);
                         orphan_log->path = failed;
                     }
                 }
@@ -1533,7 +1537,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         }
         s->pooled_bytes = bytes;
         auto& lane = origin->idle_overlays[my_lane()];
-        std::lock_guard lock(lane.mu);
+        barch::lock_guard lock(lane.mu);
         lane.idle.push_back(std::move(s));
     }
 
@@ -1545,7 +1549,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         const size_t mine = my_lane();
         for (size_t i = 0; i < overlay_lanes; ++i) {
             auto& lane = idle_overlays[(mine + i) % overlay_lanes];
-            std::lock_guard lock(lane.mu);
+            barch::lock_guard lock(lane.mu);
             if (lane.idle.empty())
                 continue;
             auto o = std::move(lane.idle.back());
@@ -2266,7 +2270,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     uint64_t tx_versions::begin() {
-        std::lock_guard lock(mu);
+        barch::lock_guard lock(mu);
         const uint64_t s = ++current;
         open.emplace(s, std::chrono::steady_clock::now());
         any_open.store(true, std::memory_order_release);
@@ -2292,7 +2296,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
      */
     shard_ptr tx_versions::spare_or_new(size_t shard) {
         {
-            std::lock_guard lock(spare_mu);
+            barch::lock_guard lock(spare_mu);
             if (shard < spare.size() && !spare[shard].empty()) {
                 auto t = std::move(spare[shard].back());
                 spare[shard].pop_back();
@@ -2346,7 +2350,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                     continue;
                 const size_t n = t->get_shard_number();
                 {
-                    std::lock_guard lock(spare_mu);
+                    barch::lock_guard lock(spare_mu);
                     if (n < spare.size() && spare[n].size() >= 2)
                         continue;
                 }
@@ -2361,14 +2365,14 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                 storage_release hold(t);
                 const size_t bytes = resident_estimate(*sh, ++measured % 16 == 0);
                 {
-                    std::lock_guard lock(spare_mu);
+                    barch::lock_guard lock(spare_mu);
                     if (bytes > most || spare_bytes + bytes > most || (n < spare.size() && spare[n].size() >= 2))
                         continue;
                 }
                 if (!emptied_locked(sh, keys))
                     continue;
                 sh->set_tomb_count(0);
-                std::lock_guard lock(spare_mu);
+                barch::lock_guard lock(spare_mu);
                 if (spare.size() <= n)
                     spare.resize(n + 1);
                 if (spare[n].size() >= 2 || spare_bytes + bytes > most)
@@ -2383,7 +2387,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         // the layers dropped go once the lock is let go: a shard's destructor isn't quick
         std::map<uint64_t, layer> dropped;
         {
-            std::lock_guard lock(mu);
+            barch::lock_guard lock(mu);
             open.erase(snapshot);
             claimed.erase(snapshot);
             gone.erase(snapshot);
@@ -2394,7 +2398,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     bool tx_versions::claim(uint64_t snapshot) {
-        std::lock_guard lock(mu);
+        barch::lock_guard lock(mu);
         if (!open.count(snapshot))
             return false;
         claimed.insert(snapshot);
@@ -2402,7 +2406,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     bool tx_versions::expired(uint64_t snapshot) {
-        std::lock_guard lock(mu);
+        barch::lock_guard lock(mu);
         return gone.count(snapshot) > 0;
     }
 
@@ -2412,7 +2416,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         std::map<uint64_t, layer> dropped;
         size_t n = 0;
         {
-            std::lock_guard lock(mu);
+            barch::lock_guard lock(mu);
             const auto too_old = std::chrono::steady_clock::now() - std::chrono::milliseconds(max_age_ms);
             for (auto it = open.begin(); it != open.end();) {
                 if (it->second < too_old && !claimed.count(it->first)) {
@@ -2433,7 +2437,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
 
     shard_ptr tx_versions::layer_shard(size_t shard) {
         {
-            std::lock_guard lock(mu);
+            barch::lock_guard lock(mu);
             if (open.empty())
                 return nullptr;
             auto it = layers.find(current);
@@ -2452,7 +2456,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             return nullptr;
         shard_ptr out;
         {
-            std::lock_guard lock(mu);
+            barch::lock_guard lock(mu);
             if (!open.empty()) {
                 auto [it, fresh] = layers.try_emplace(current);
                 if (fresh)
@@ -2469,7 +2473,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         }
         if (made) {
             // not needed after all, and empty: back with the spares
-            std::lock_guard lock(spare_mu);
+            barch::lock_guard lock(spare_mu);
             const size_t n = made->get_shard_number();
             if (spare.size() <= n)
                 spare.resize(n + 1);
@@ -2483,7 +2487,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
 
     heap::vector<shard_ptr> tx_versions::layers_from(uint64_t s, size_t shard) {
         heap::vector<shard_ptr> out;
-        std::lock_guard lock(mu);
+        barch::lock_guard lock(mu);
         for (auto it = layers.lower_bound(s); it != layers.end(); ++it)
             if (shard < it->second.size() && it->second[shard])
                 out.push_back(it->second[shard]);
@@ -2505,7 +2509,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     bool tx_versions::changed_in(uint64_t s, art::value_type lo, art::value_type hi) {
         heap::vector<shard_ptr> from;
         {
-            std::lock_guard lock(mu);
+            barch::lock_guard lock(mu);
             for (auto it = layers.lower_bound(s); it != layers.end(); ++it)
                 for (const auto& t : it->second)
                     if (t)
@@ -2529,7 +2533,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     size_t tx_versions::layer_count() {
-        std::lock_guard lock(mu);
+        barch::lock_guard lock(mu);
         return layers.size();
     }
 
@@ -2568,7 +2572,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     bool key_space::attach_raft(const cluster::binding_ptr& b, size_t from, size_t to, std::string& err) {
-        std::lock_guard l(raft_lock);
+        barch::lock_guard l(raft_lock);
         if (b && change_log) {
             err = "space " + canonical_name + " keeps a change log, so it can't also be replicated with Raft";
             return false;
@@ -2592,7 +2596,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     cluster::binding_ptr key_space::get_raft() const {
-        std::lock_guard l(raft_lock);
+        barch::lock_guard l(raft_lock);
         cluster::binding_ptr one;
         for (const auto& b : shard_raft) {
             if (!b) continue;
@@ -2603,12 +2607,12 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     cluster::binding_ptr key_space::raft_for_shard(size_t shard) const {
-        std::lock_guard l(raft_lock);
+        barch::lock_guard l(raft_lock);
         return shard < shard_raft.size() ? shard_raft[shard] : nullptr;
     }
 
     std::vector<cluster::binding_ptr> key_space::raft_groups() const {
-        std::lock_guard l(raft_lock);
+        barch::lock_guard l(raft_lock);
         std::vector<cluster::binding_ptr> out;
         for (const auto& b : shard_raft)
             if (b && std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);

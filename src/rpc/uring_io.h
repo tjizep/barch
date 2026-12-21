@@ -15,6 +15,7 @@
 #ifdef BARCH_URING
 
 // asio first: its moodycamel queue has a BLOCK_SIZE the kernel headers define
+#include "../thread_safety.h"
 #include "asio_includes.h"
 #include <liburing.h>
 // linux/fs.h defines it, and it is a member name in moodycamel and others
@@ -128,8 +129,8 @@ namespace barch::uring {
         int wake_fd_{-1};
         wake_op wake_{};
 
-        std::mutex remote_mutex_{};
-        std::vector<task> remote_{};
+        barch::mutex remote_mutex_{};
+        std::vector<task> remote_ BARCH_GUARDED_BY(remote_mutex_){};
         std::atomic<size_t> remote_count_{0};
         std::vector<task> local_{};
 

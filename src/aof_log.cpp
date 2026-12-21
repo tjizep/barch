@@ -47,10 +47,11 @@ namespace barch::aof {
 
     log::log(const std::string& path, sync_policy sync)
         : queue(std::make_unique<queue_file>(path, sync)) {
+        barch::lock_guard lock(mut);    // nothing else has it yet; the analysis wants it held
         // carry on from the highest sequence already in the file. a log whose
         // tail is torn stops the scan, so the sequence continues from the last
         // record that verified rather than from a number read out of rubbish
-        const auto s = scan_locked();       // nothing else can see it yet
+        const auto s = scan_locked();
         sequence = s.highest_sequence + 1;
         last_added = s.highest_sequence;
         covered = s.found ? s.covers : 0;
@@ -85,7 +86,7 @@ namespace barch::aof {
         }
         // which shards have records in the file, for checkpoint_saved - TODO 484.
         // Only what verified is left by now
-        queue->for_each([&](const uint8_t* data, uint32_t size) {
+        queue->for_each([&](const uint8_t* data, uint32_t size) BARCH_REQUIRES(mut) {
             record r;
             if (decode(data, size, r) != decoded::ok)
                 return false;
@@ -99,7 +100,7 @@ namespace barch::aof {
     thread_local log::reservation* log::active = nullptr;
 
     log::reservation::reservation(log& owner, uint64_t bytes) : owner(owner) {
-        std::lock_guard lock(owner.mut);
+        barch::lock_guard lock(owner.mut);
         owner.not_replaying_locked("room reserved");
         owner.queue->reserve(bytes);    // throws holding nothing
         remaining = bytes;
@@ -108,7 +109,7 @@ namespace barch::aof {
     }
 
     log::reservation::~reservation() {
-        std::lock_guard lock(owner.mut);
+        barch::lock_guard lock(owner.mut);
         owner.queue->release(remaining);
         active = previous;
     }
@@ -189,7 +190,7 @@ namespace barch::aof {
         static const bool fail_marker_sync = std::getenv("BARCH_TEST_AOF_FAIL_MARKER_SYNC") != nullptr;
         if (fail_marker_sync)
             queue_file::failing_syncs_for_test = 1;
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return append_locked(r);
     }
 
@@ -208,7 +209,7 @@ namespace barch::aof {
         r.shard = shard;
         r.shard_count = shard_count;
         r.tx = tagged;
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return append_locked(r);
     }
 
@@ -222,7 +223,7 @@ namespace barch::aof {
         r.shard = shard;
         r.shard_count = shard_count;
         r.tx = tagged;
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return append_locked(r);
     }
 
@@ -231,17 +232,17 @@ namespace barch::aof {
         r.type = record_type::clear;
         r.space = space;
         r.shard_count = shard_count;
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return append_locked(r);
     }
 
     uint64_t log::mark() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return sequence - 1;
     }
 
     uint64_t log::checkpoint(const std::string& space, uint64_t covers) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return checkpoint_locked(space, covers);
     }
 
@@ -292,7 +293,7 @@ namespace barch::aof {
     }
 
     void log::ensure_identity(const std::string& space) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         if (ident)
             return;
         while (ident == 0)
@@ -302,14 +303,14 @@ namespace barch::aof {
     }
 
     void log::advance_past(uint64_t seq) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         not_replaying_locked("its sequence moved");
         if (seq >= sequence)
             sequence = seq + 1;
     }
 
     bool log::checkpoint_saved(const std::string& space, const std::vector<uint64_t>& saved) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         // the newest write, not the newest record: a checkpoint is a record
         // too, and covering it would write another one on every call
         uint64_t covers = last_data;
@@ -365,7 +366,7 @@ namespace barch::aof {
     }
 
     log::outcome log::replay(const std::function<void(const record&)>& apply) const {
-        std::unique_lock lock(mut);
+        barch::unique_lock lock(mut);
         not_replaying_locked("a second replay");
         // room held means a commit is part way through; nothing should be, see below
         if (queue->held_bytes() != 0)
@@ -381,11 +382,13 @@ namespace barch::aof {
          * it's cleared, anything that would change the file throws instead.
          */
         replaying = true;
+        // the file, for the walk below: the pointer never changes once the log is open
+        queue_file* const file = queue.get();
         lock.unlock();
         struct replayed {
             const log& l;
             ~replayed() {
-                std::lock_guard relock(l.mut);
+                barch::lock_guard relock(l.mut);
                 l.replaying = false;
             }
         } done{*this};
@@ -407,7 +410,7 @@ namespace barch::aof {
          * between keep their order against them. So two passes: the markers first.
          */
         std::set<uint32_t> committed;
-        queue->for_each([&](const uint8_t* data, uint32_t size) {
+        file->for_each([&](const uint8_t* data, uint32_t size) {
             record r;
             if (decode(data, size, r) != decoded::ok)
                 return false;
@@ -415,7 +418,7 @@ namespace barch::aof {
                 committed.insert(r.tx);
             return true;
         });
-        queue->for_each([&](const uint8_t* data, uint32_t size) {
+        file->for_each([&](const uint8_t* data, uint32_t size) {
             record r;
             const decoded why = decode(data, size, r);
             if (why != decoded::ok) {
@@ -436,7 +439,7 @@ namespace barch::aof {
     }
 
     log::outcome log::trim_to_last_checkpoint() {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         not_replaying_locked("a trim");
         const scan s = scan_locked();
         outcome out;
@@ -488,7 +491,7 @@ namespace barch::aof {
     }
 
     void log::sync_pending() const {
-        std::unique_lock lock(mut);
+        barch::unique_lock lock(mut);
         // broken is said once, and every write since is refused already
         if (queue->broken() || queue->unsynced_bytes() == 0)
             return;
@@ -496,7 +499,7 @@ namespace barch::aof {
     }
 
     void log::sync() const {
-        std::unique_lock lock(mut);
+        barch::unique_lock lock(mut);
         // said once when it broke; a timer asking every tick would only repeat it
         if (queue->broken())
             return;
@@ -504,12 +507,17 @@ namespace barch::aof {
     }
 
     void log::sync_committed() const {
-        std::unique_lock lock(mut);
+        barch::unique_lock lock(mut);
         queue->usable();            // throws once it's broken
         sync_locked(lock);
     }
 
-    void log::sync_locked(std::unique_lock<std::mutex>& lock) const {
+    /*
+     * Not checked by the analysis: clang 18 can't follow a scoped lock passed in by
+     * reference, and takes lock.unlock() for releasing a lock it never saw taken.
+     * Callers are still checked: they must hold mut.
+     */
+    void log::sync_locked(barch::unique_lock& lock) const BARCH_NO_THREAD_SAFETY_ANALYSIS {
         not_replaying_locked("a sync");
         if (queue->synced_by_adds()) {
             queue->sync();
@@ -530,7 +538,7 @@ namespace barch::aof {
         const uint64_t need = syncs_begun + 1;
         while (syncs_done < need) {
             if (syncing) {
-                sync_finished.wait(lock);
+                sync_finished.wait(lock.std_lock());
                 continue;
             }
             queue->usable();

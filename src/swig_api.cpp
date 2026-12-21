@@ -234,7 +234,7 @@ List::List(const std::string &host, int port) {
 }
 
 long long List::push(const std::string &key, const std::vector<std::string> &items) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"LPUSH", key};
     params.insert(params.end(), items.begin(), items.end());
     int r = sc.call(params, LPUSH);
@@ -245,7 +245,7 @@ long long List::push(const std::string &key, const std::vector<std::string> &ite
 
 }
 long long List::len(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"LLEN", key};
 
     int r = sc.call(params, LLEN);
@@ -256,12 +256,12 @@ long long List::len(const std::string &key) {
 
 }
 Value List::brpop(const std::string &key, double timeout) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"BRPOP", key, std::to_string(timeout)};
     return sc.callv(params, BRPOP);
 }
 Value List::blpop(const std::string &key, double timeout) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"BLPOP", key, std::to_string(timeout)};
     return sc.callv(params, BLPOP);
 }
@@ -273,7 +273,7 @@ Value List::blpop(const std::string &key, double timeout) {
  * `.i()` on the old form would read an array and terminate. Use len() for the length.
  */
 std::vector<Value> List::pop(const std::string &key, long long count) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"LPOP", key, std::to_string(count)};
     int r = sc.call(params, LPOP);
@@ -285,13 +285,13 @@ std::vector<Value> List::pop(const std::string &key, long long count) {
 }
 
 std::string List::back(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"LBACK", key};
     return  sc.callv(params, LBACK).s();
 }
 
 std::string List::front(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"LFRONT", key};
     return sc.callv(params, LFRONT).s();
 }
@@ -300,6 +300,7 @@ KeyValue::KeyValue() {
 
 }
 long long KeyValue::getShards() const {
+    barch::lock_guard l(lock);
     return sc.kspace()->opt_shard_count;
 }
 
@@ -307,25 +308,27 @@ void KeyValue::flush() {
 }
 
 bool KeyValue::getOrdered() const {
+    barch::lock_guard l(lock);
     return sc.kspace()->opt_ordered_keys;
 }
 
 bool KeyValue::getRangeSharded() const {
+    barch::lock_guard l(lock);
     return sc.kspace()->opt_range_sharded;
 }
 
 bool KeyValue::begin() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"BEGIN"};
     return sc.callv(params, ::BEGIN) == "OK";
 }
 bool KeyValue::commit() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"COMMIT"};
     return sc.callv(params, ::COMMIT) == "OK";
 }
 bool KeyValue::rollback() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"ROLLBACK"};
     return sc.callv(params, ::ROLLBACK) == "OK";
 }
@@ -341,73 +344,79 @@ KeyValue::KeyValue(const std::string& host, int port, const std::string& keys_sp
     Caller::use(keys_space);
 }
 bool KeyValue::put(const std::string &key, const std::string& value) {
-    return sc.kspace()->buffer_insert(key, value);
+    barch::key_space_ptr space;
+    {
+        // use() can change the space meanwhile; the insert runs outside the lock
+        barch::lock_guard l(lock);
+        space = sc.kspace();
+    }
+    return space->buffer_insert(key, value);
 }
 Value KeyValue::set(const std::string &key, const std::string &value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SET", key, value};
     return sc.callv(params, SET);
 }
 
 Value KeyValue::seti(long long key, long long value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SET", Value{key}.s(), Value{value}.s()};
     return sc.callv(params, SET);
 }
 
 Value KeyValue::set(const std::string &key, long long value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SET", key, Variable{value}.s()};
     return sc.callv(params, SET);
 }
 Value KeyValue::set(const std::string &key, double value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SET", key, Variable{value}.s()};
     return sc.callv(params, SET);
 }
 std::string KeyValue::get(const std::string &key) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"GET", key};
     return  sc.callv(params, ::GET).s();
 }
 
 Value KeyValue::vget(const std::string &key) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"GET", key};
     return sc.callv(params, ::GET);
 }
 
 Value KeyValue::erase(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"REM", key};
     return sc.callv(params, ::REM);
 }
 bool KeyValue::exists(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"EXISTS", key};
     return sc.callv(params, ::EXISTS).b(); // may be too short
 }
 
 long long KeyValue::append(const std::string& key, const std::string& value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"APPEND", key, value};
     return sc.callv(params, ::APPEND).i();// errors convert to 0
 }
 
 long long KeyValue::prepend(const std::string& key, const std::string& value) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"PREPEND", key, value};
     return sc.callv(params, ::PREPEND).i();
 }
 
 bool KeyValue::clear() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"CLEAR"};
     return sc.callv(params, ::CLEAR) == "OK";
 }
 
 bool KeyValue::expire(const std::string &key, long long sec, const std::string& flag) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     if (flag.empty()) {
         params = {"EXPIRE", key, std::to_string(sec)};
     }else
@@ -420,7 +429,7 @@ bool KeyValue::expire(const std::string &key, long long sec, const std::string& 
 }
 
 long long KeyValue::ttl(const std::string &key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"TTL", key};
 
     int r = sc.call(params, ::TTL);
@@ -431,46 +440,46 @@ long long KeyValue::ttl(const std::string &key) {
 }
 
 Value KeyValue::min() const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"MIN"};
 
     return sc.callv(params, ::MIN);
 }
 Value KeyValue::firstKey() const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"MIN"};
 
     return sc.callv(params, ::MIN);
 }
 Value KeyValue::max() const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"MAX"};
     return sc.callv(params, ::MAX);
 }
 Value KeyValue::lastKey() const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"MAX"};
     return sc.callv(params, ::MAX);
 }
 
 Value KeyValue::incr(const std::string& key, double by) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"INCRBY",key, Value((long long)by).s()};
     return sc.callv(params, ::INCRBY);
 }
 
 Value KeyValue::decr(const std::string& key, double by) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"DECRBY", key, Value((long long)by).s()};
     return sc.callv(params, ::DECRBY);
 }
 Value KeyValue::decr(const std::string& key) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     return decr(key, 1ll);
 }
 
 Value KeyValue::incr(const std::string& key, long long by) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"INCRBY",key, Value(by).s()};
     return sc.callv(params, ::INCRBY);
 }
@@ -479,19 +488,19 @@ Value KeyValue::incr(const std::string& key) {
 }
 
 Value KeyValue::decr(const std::string& key, long long by) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"DECRBY", key, Value{by}.s()};
     return sc.callv(params, ::DECRBY);
 
 }
 long long KeyValue::count(const std::string &start, const std::string &end) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"COUNT", start, end} ;
     return sc.callv(params, ::COUNT).i();
 }
 std::vector<Value> KeyValue::range(const std::string &start, const std::string &end, long long limit) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"RANGE", start, end, std::to_string(limit)} ;
     int r = sc.call(params, ::RANGE);
@@ -503,7 +512,7 @@ std::vector<Value> KeyValue::range(const std::string &start, const std::string &
 }
 
 std::vector<Value> KeyValue::glob(const std::string &glob, long long max_) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
 
     if ( max_ > 0) {
@@ -520,27 +529,27 @@ std::vector<Value> KeyValue::glob(const std::string &glob, long long max_) const
     return result;
 }
 size_t KeyValue::globCount(const std::string& glob) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"KEYS", glob, "COUNT"};
 
     return sc.callv(params, ::KEYS).i();
 
 }
 Value KeyValue::lowerBound(const std::string& key) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"LB", key};
     return  sc.callv(params, ::LB);
 }
 
 Value KeyValue::upperBound(const std::string& key) const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"UB", key};
 
     return sc.callv(params, ::UB, "");
 }
 
 long long KeyValue::size() const {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     std::vector<std::string_view> params = {"SIZE"};
     return sc.callv(params, ::SIZE, 0).i();
 }
@@ -680,40 +689,42 @@ Caller::Caller(const std::string& host, int port) {
     sc.host = barch::repl::create(host,port);
 }
 bool Caller::use(const std::string& key_space) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"USE",key_space};
     return sc.callv(params, ::USE) == "OK";
 }
 long long Caller::getShardCount() const {
+    barch::lock_guard l(lock);
     return sc.kspace()->opt_shard_count;
 }
 bool Caller::getOrdered() const {
+    barch::lock_guard l(lock);
     return sc.kspace()->opt_ordered_keys;
 }
 bool Caller::setOrdered(bool ordered) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SPACES", "OPTION", "SET", "ORDERED", ordered?"ON":"OFF"};
     return sc.callv(params, ::SPACES) == "OK";
 }
 bool Caller::reload() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"RELOAD"};
     return sc.callv(params, ::RELOAD) == "OK";
 }
 bool Caller::save() {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SAVE"};
     return sc.callv(params, ::SAVE) == "OK";
 }
 
 bool Caller::setLru(std::string lru) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"SPACES", "OPTION", "SET", "LRU", lru};
     return sc.callv(params, ::SPACES) == "OK";
 }
 
 std::vector<Value> Caller::call(const std::string &method, const std::vector<Value> &args) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     // the command to run is the one just asked for. this used to read params[0], which
     // still held whatever the previous call on this object left there - and on a freshly
     // constructed one params is empty, so it read past the end and crashed
@@ -749,7 +760,7 @@ HashSet::HashSet(const std::string &host, int port) {
 }
 
 void HashSet::set(const std::string &k, const std::vector<std::string>& members) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"HSET", k};
     params.insert(params.end(), members.begin(), members.end());
     int r = sc.call(params, ::HSET);
@@ -759,12 +770,12 @@ void HashSet::set(const std::string &k, const std::vector<std::string>& members)
 
 }
 Value HashSet::get(const std::string &k, const std::string &member) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     params = {"HGET", k, member};
     return sc.callv(params, ::HGET);
 }
 std::vector<Value> HashSet::mget(const std::string& k, const std::vector<std::string> &fields) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HMGET", k};
     params.insert(params.end(), fields.begin(), fields.end());
@@ -778,7 +789,7 @@ std::vector<Value> HashSet::mget(const std::string& k, const std::vector<std::st
 }
 
 std::vector<Value> HashSet::getall(const std::string& k) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HGETALL", k};
     sc.call(params, ::HGETALL);
@@ -788,7 +799,7 @@ std::vector<Value> HashSet::getall(const std::string& k) {
     return result;
 }
 std::vector<Value> HashSet::expiretime(const std::string &k, const std::vector<std::string> &fields) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HEXPIRETIME", k, "FIELDS", Value{(long long)fields.size()}.s()};
 
@@ -800,7 +811,7 @@ std::vector<Value> HashSet::expiretime(const std::string &k, const std::vector<s
     return result;
 }
 Value HashSet::exists(const std::string &k, const std::string &member) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HEXISTS", k, member};
     sc.call(params, ::HEXISTS);
@@ -810,7 +821,7 @@ Value HashSet::exists(const std::string &k, const std::string &member) {
 }
 
 Value HashSet::remove(const std::string &k, const std::vector<std::string> &member) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HDEL", k};
     params.insert(params.end(), member.begin(), member.end());
@@ -821,7 +832,7 @@ Value HashSet::remove(const std::string &k, const std::vector<std::string> &memb
 }
 
 Value HashSet::getdel(const std::string &k, const std::vector<std::string> &member) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HGETDEL", k , "FIELDS", std::to_string(member.size())};
     params.insert(params.end(), member.begin(), member.end());
@@ -831,7 +842,7 @@ Value HashSet::getdel(const std::string &k, const std::vector<std::string> &memb
     return result[0];
 }
 std::vector<Value> HashSet::ttl(const std::string &k, const std::vector<std::string> &member) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HTTL", k , "FIELDS", std::to_string(member.size())};
     params.insert(params.end(), member.begin(), member.end());
@@ -841,7 +852,7 @@ std::vector<Value> HashSet::ttl(const std::string &k, const std::vector<std::str
 }
 // k+args+fields
 std::vector<Value> HashSet::expire(const std::string &k, const std::vector<std::string> &args, const std::vector<std::string> &fields) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HEXPIRE", k};
     params.insert(params.end(), args.begin(), args.end());
@@ -853,7 +864,7 @@ std::vector<Value> HashSet::expire(const std::string &k, const std::vector<std::
     return result;
 }
 std::vector<Value> HashSet::expireat(const std::string &k, long long exp, const std::string &flags, const std::vector<std::string> &fields) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HEXPIREAT", k, std::to_string(exp), flags,"FIELDS", std::to_string(fields.size())};
     params.insert(params.end(), fields.begin(), fields.end());
@@ -862,7 +873,7 @@ std::vector<Value> HashSet::expireat(const std::string &k, long long exp, const 
     return result;
 }
 Value HashSet::incrby(const std::string &k, const std::string& field, long long by) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"HINCRBY", k, field, std::to_string(by)};
     sc.call(params, ::HINCRBY);
@@ -879,7 +890,7 @@ OrderedSet::OrderedSet(const std::string &host, int port) {
 }
 
 Value OrderedSet::add(const std::string &k, const std::vector<std::string>& flags, const std::vector<std::string>& members) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZADD", k};
     params.insert(params.end(), flags.begin(), flags.end());
@@ -890,7 +901,7 @@ Value OrderedSet::add(const std::string &k, const std::vector<std::string>& flag
 }
 
 std::vector<Value> OrderedSet::range(const std::string &k, double start, double stop, const std::vector<std::string>& flags) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     // the bounds here are scores - the signature takes doubles - so the command has
     // to be told that. ZRANGE reads start and stop as positions by default now, the
@@ -904,7 +915,7 @@ std::vector<Value> OrderedSet::range(const std::string &k, double start, double 
     return result;
 }
 std::vector<Value> OrderedSet::revrange(const std::string &k, double start, double stop, const std::vector<std::string>& flags) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     // the bounds here are scores - the signature takes doubles - so the command has
     // to be told that. ZRANGE reads start and stop as positions by default now, the
@@ -924,7 +935,7 @@ std::vector<Value> OrderedSet::revrange(const std::string &k, double start, doub
 }
 
 Value OrderedSet::card(const std::string &k) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZCARD", k};
     sc.call(params, ::ZCARD);
@@ -933,7 +944,7 @@ Value OrderedSet::card(const std::string &k) {
 }
 
 Value OrderedSet::popmin(const std::string &k) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZPOPMIN", k};
     sc.call(params, ::ZPOPMIN);
@@ -942,7 +953,7 @@ Value OrderedSet::popmin(const std::string &k) {
 }
 
 Value OrderedSet::popmax(const std::string &k) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZPOPMAX", k};
     sc.call(params, ::ZPOPMAX);
@@ -951,7 +962,7 @@ Value OrderedSet::popmax(const std::string &k) {
 }
 
 Value OrderedSet::rank(const std::string &k, double lower, double upper) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZFASTRANK", k, std::to_string(lower), std::to_string(upper)};
     sc.call(params, ::ZFASTRANK);
@@ -960,7 +971,7 @@ Value OrderedSet::rank(const std::string &k, double lower, double upper) {
 }
 
 Value OrderedSet::remove(const std::string &k, const std::vector<std::string>& members) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZREM", k};
     params.insert(params.end(), members.begin(), members.end());
@@ -969,7 +980,7 @@ Value OrderedSet::remove(const std::string &k, const std::vector<std::string>& m
     return sc.flat_at(0);
 }
 std::vector<Value> OrderedSet::diff(const std::vector<std::string>& keys, const std::vector<std::string>& flags) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZDIFF", std::to_string(keys.size())};
     params.insert(params.end(), keys.begin(), keys.end());
@@ -980,7 +991,7 @@ std::vector<Value> OrderedSet::diff(const std::vector<std::string>& keys, const 
 }
 
 Value OrderedSet::diffstore(const std::string &destkey, const std::vector<std::string>& keys) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZDIFFSTORE", destkey, std::to_string(keys.size())};
     params.insert(params.end(), keys.begin(), keys.end());
@@ -989,7 +1000,7 @@ Value OrderedSet::diffstore(const std::string &destkey, const std::vector<std::s
 }
 
 Value OrderedSet::incrby(const std::string &key, double val, const std::string &field) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZINCRBY", key, std::to_string(val), field};
     sc.call(params, ::ZINCRBY);
@@ -998,7 +1009,7 @@ Value OrderedSet::incrby(const std::string &key, double val, const std::string &
 }
 
 std::vector<Value> OrderedSet::inter(const std::vector<std::string>& keys, const std::vector<std::string>& flags) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZINTER", std::to_string(keys.size())};
     params.insert(params.end(), keys.begin(), keys.end());
@@ -1009,7 +1020,7 @@ std::vector<Value> OrderedSet::inter(const std::vector<std::string>& keys, const
 }
 
 Value OrderedSet::interstore(const std::string &destkey, const std::vector<std::string>& keys) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZINTERSTORE", destkey, std::to_string(keys.size())};
     params.insert(params.end(), keys.begin(), keys.end());
@@ -1019,7 +1030,7 @@ Value OrderedSet::interstore(const std::string &destkey, const std::vector<std::
 }
 
 Value OrderedSet::intercard(const std::vector<std::string>& keys) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZINTERCARD", std::to_string(keys.size())};
     params.insert(params.end(), keys.begin(), keys.end());
@@ -1029,7 +1040,7 @@ Value OrderedSet::intercard(const std::vector<std::string>& keys) {
 }
 
 Value OrderedSet::remrangebylex(const std::string &key, const std::string& lower, const std::string& upper) {
-    std::unique_lock l(lock);
+    barch::lock_guard l(lock);
     result.clear();
     params = {"ZREMRANGEBYLEX", key, lower, upper};
     sc.call(params, ::ZREMRANGEBYLEX);

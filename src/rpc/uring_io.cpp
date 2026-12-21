@@ -233,7 +233,7 @@ namespace barch::uring {
         // what's left holds sessions, whose sockets post here. Those are dropped now
         std::vector<task> drop;
         {
-            std::lock_guard lk(remote_mutex_);
+            barch::lock_guard lk(remote_mutex_);
             drop.swap(remote_);
             remote_count_.store(0);
         }
@@ -304,7 +304,7 @@ namespace barch::uring {
             return;
         }
         {
-            std::lock_guard lk(remote_mutex_);
+            barch::lock_guard lk(remote_mutex_);
             remote_.push_back(std::move(t));
             remote_count_.fetch_add(1, std::memory_order_seq_cst);
         }
@@ -388,7 +388,7 @@ namespace barch::uring {
         if (remote_count_.load(std::memory_order_acquire)) {
             std::vector<task> got;
             {
-                std::lock_guard lk(remote_mutex_);
+                barch::lock_guard lk(remote_mutex_);
                 got.swap(remote_);
                 remote_count_.store(0, std::memory_order_relaxed);
             }

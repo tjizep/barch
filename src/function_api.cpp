@@ -2,6 +2,7 @@
 // Created by teejip on 8/23/26.
 //
 
+#include "thread_safety.h"
 #include "stream_backup.h"
 #include <atomic>
 #include <shared_mutex>
@@ -300,10 +301,10 @@ namespace functions {
         barch::tx_lock_busy busy;
         std::chrono::steady_clock::time_point until;
 
-        std::mutex m;
-        std::function<void()> wake;
-        bool fired{false};
-        bool by_lock{false};
+        barch::mutex m;
+        std::function<void()> wake BARCH_GUARDED_BY(m);
+        bool fired BARCH_GUARDED_BY(m){false};
+        bool by_lock BARCH_GUARDED_BY(m){false};
 
         [[nodiscard]] const std::string& key() const override { return lock; }
         [[nodiscard]] bool behind_parked() const override { return busy.behind_parked; }
@@ -325,7 +326,7 @@ namespace functions {
 
         void time_up() {
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (fired)
                     return;
             }
@@ -339,7 +340,7 @@ namespace functions {
         void fire(bool woken_by_lock) {
             std::function<void()> w;
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (fired)
                     return;
                 fired = true;
@@ -354,7 +355,7 @@ namespace functions {
         void went_on() override {
             bool pass = false;
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 std::swap(pass, by_lock);
             }
             if (pass)
@@ -368,21 +369,21 @@ namespace functions {
      * condition, and a waiter that's gone by the time it's due is skipped.
      */
     class lock_wait_timer {
-        std::mutex m;
+        barch::mutex m;
         std::condition_variable cv;
-        std::multimap<std::chrono::steady_clock::time_point, std::weak_ptr<script_lock_park>> due;
-        bool started{false};
+        std::multimap<std::chrono::steady_clock::time_point, std::weak_ptr<script_lock_park>> due BARCH_GUARDED_BY(m);
+        bool started BARCH_GUARDED_BY(m){false};
 
         void run() {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             for (;;) {
                 if (due.empty()) {
-                    cv.wait(l);
+                    cv.wait(l.std_lock());
                     continue;
                 }
                 const auto first = due.begin()->first;
                 if (std::chrono::steady_clock::now() < first) {
-                    cv.wait_until(l, first);
+                    cv.wait_until(l.std_lock(), first);
                     continue;
                 }
                 auto w = due.begin()->second;
@@ -396,7 +397,7 @@ namespace functions {
 
     public:
         void add(std::chrono::steady_clock::time_point at, std::weak_ptr<script_lock_park> p) {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             due.emplace(at, std::move(p));
             if (!started) {
                 started = true;
@@ -413,7 +414,7 @@ namespace functions {
 
     void script_lock_park::park(std::function<void()> w) {
         {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             wake = std::move(w);
         }
         barch::tx_lock_waiting(status.get(), command, &busy);
@@ -515,7 +516,7 @@ namespace functions {
             // the connection's transaction, which the script's commands share - TODO 705
             std::shared_ptr<barch::tx_session> outer_tx;
             {
-                std::lock_guard lock(g->mu);
+                barch::lock_guard lock(g->mu);
                 if (!g->c) {
                     err = "FUNCTION the connection that started this call has closed";
                     return false;
@@ -782,12 +783,12 @@ namespace functions {
      * dense map with no lock: two requests filling it at once corrupted the heap
      * - TODO 559.
      */
-    static std::mutex cats_mu;
-    static std::unordered_map<std::string, heap::vector<bool>> cats_built;
+    static barch::mutex cats_mu;
+    static std::unordered_map<std::string, heap::vector<bool>> cats_built BARCH_GUARDED_BY(cats_mu);
 
     /** one category on its own, for a right that is not about a key at all */
     static const heap::vector<bool>& cat_of(const char* a) {
-        std::lock_guard lock(cats_mu);
+        barch::lock_guard lock(cats_mu);
         auto it = cats_built.find(a);
         if (it != cats_built.end())
             return it->second;
@@ -799,7 +800,7 @@ namespace functions {
     /** the categories an equivalent command would ask for */
     static const heap::vector<bool>& cats_of(const char* a, const char* b) {
         std::string k = std::string(a) + "|" + b;
-        std::lock_guard lock(cats_mu);
+        barch::lock_guard lock(cats_mu);
         auto it = cats_built.find(k);
         if (it != cats_built.end())
             return it->second;
@@ -2244,12 +2245,12 @@ namespace functions {
 
     typedef heap::string_map<exposed_command> exposed_map;
 
-    static std::mutex& exposed_mu() {
-        static std::mutex m;
+    static barch::mutex& exposed_mu() {
+        static barch::mutex m;
         return m;
     }
 
-    static heap::string_map<std::shared_ptr<exposed_map>>& exposed_cache() {
+    static heap::string_map<std::shared_ptr<exposed_map>>& exposed_cache() BARCH_REQUIRES(exposed_mu()) {
         static heap::string_map<std::shared_ptr<exposed_map>> c;
         return c;
     }
@@ -2266,18 +2267,18 @@ namespace functions {
     }
 
     /** name -> the epoch at which it was last published. See function_api.h */
-    static std::shared_mutex published_mu;
-    static heap::string_map<uint64_t> published_names;
+    static barch::shared_mutex published_mu;
+    static heap::string_map<uint64_t> published_names BARCH_GUARDED_BY(published_mu);
 
     uint64_t published_at(const std::string& key) {
-        std::shared_lock lock(published_mu);
+        barch::shared_lock lock(published_mu);
         auto it = published_names.find(key);
         return it == published_names.end() ? 0 : it->second;
     }
 
     void publish_compiled(const std::string& key) {
         auto now = the_compile_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
-        std::unique_lock lock(published_mu);
+        barch::lock_guard lock(published_mu);
         published_names[key] = now;
     }
 
@@ -2302,16 +2303,16 @@ namespace functions {
 
     /** see function_api.h - the SETF ... AOT set. Plain mutex: touched on
      *  write and on cold compile only, never on a warm call. */
-    static std::mutex aot_mu;
-    static heap::string_map<char> aot_names;
+    static barch::mutex aot_mu;
+    static heap::string_map<char> aot_names BARCH_GUARDED_BY(aot_mu);
 
     bool wants_aot(const std::string& qualified_key) {
-        std::lock_guard lock(aot_mu);
+        barch::lock_guard lock(aot_mu);
         return aot_names.find(qualified_key) != aot_names.end();
     }
 
     void set_aot(const std::string& qualified_key, bool on) {
-        std::lock_guard lock(aot_mu);
+        barch::lock_guard lock(aot_mu);
         if (on)
             aot_names[qualified_key] = 1;
         else
@@ -2319,7 +2320,7 @@ namespace functions {
     }
 
     void clear_aot(const std::string& qualified_key) {
-        std::lock_guard lock(aot_mu);
+        barch::lock_guard lock(aot_mu);
         aot_names.erase(qualified_key);
     }
 
@@ -2333,7 +2334,7 @@ namespace functions {
 
     void forget_exposed(const std::string& space) {
         definitions_changed.fetch_add(1, std::memory_order_acq_rel);
-        std::lock_guard<std::mutex> lk(exposed_mu());
+        barch::lock_guard lk(exposed_mu());
         exposed_cache().erase(space);
     }
 
@@ -2460,7 +2461,7 @@ namespace functions {
             return nullptr;
         const std::string canon = space->canonical();
         {
-            std::lock_guard<std::mutex> lk(exposed_mu());
+            barch::lock_guard lk(exposed_mu());
             auto it = exposed_cache().find(canon);
             if (it != exposed_cache().end())
                 return it->second;
@@ -2493,7 +2494,7 @@ namespace functions {
                 built->emplace(m.name, std::move(e));
             }
         }
-        std::lock_guard<std::mutex> lk(exposed_mu());
+        barch::lock_guard lk(exposed_mu());
         auto it = exposed_cache().find(canon);
         if (it != exposed_cache().end())
             return it->second;
@@ -2823,9 +2824,9 @@ namespace functions {
      * comes back.
      */
     struct state_pool {
-        std::mutex mu;
-        uint64_t generation{0};
-        heap::string_map<std::vector<barch::foreign::function_states_ptr>> idle;
+        barch::mutex mu;
+        uint64_t generation BARCH_GUARDED_BY(mu){0};
+        heap::string_map<std::vector<barch::foreign::function_states_ptr>> idle BARCH_GUARDED_BY(mu);
     };
     struct taken_states {
         barch::foreign::function_states_ptr states;
@@ -2842,7 +2843,7 @@ namespace functions {
         auto& p = server_states();
         const uint64_t now = definitions_changed.load(std::memory_order_acquire);
         {
-            std::lock_guard lock(p.mu);
+            barch::lock_guard lock(p.mu);
             if (p.generation != now) {
                 p.idle.clear();
                 p.generation = now;
@@ -2861,7 +2862,7 @@ namespace functions {
         if (!t.states)
             return;
         auto& p = server_states();
-        std::lock_guard lock(p.mu);
+        barch::lock_guard lock(p.mu);
         // compiled before a definition changed: let it go rather than keep it
         if (t.generation != definitions_changed.load(std::memory_order_acquire)
             || t.generation != p.generation)
@@ -3028,16 +3029,16 @@ namespace functions {
                          const std::function<void(call_done)>& start, Variable& out,
                          std::string& err) {
         struct waiting {
-            std::mutex mu;
+            barch::mutex mu;
             std::condition_variable cv;
-            bool done{false};
-            bool ok{false};
-            Variable value;
-            std::string error;
+            bool done BARCH_GUARDED_BY(mu){false};
+            bool ok BARCH_GUARDED_BY(mu){false};
+            Variable value BARCH_GUARDED_BY(mu);
+            std::string error BARCH_GUARDED_BY(mu);
         };
         auto slot = std::make_shared<waiting>();
         start([slot](bool ok, Variable value, std::string failed) {
-            std::unique_lock lock(slot->mu);
+            barch::lock_guard lock(slot->mu);
             slot->ok = ok;
             slot->value = std::move(value);
             slot->error = std::move(failed);
@@ -3045,7 +3046,7 @@ namespace functions {
             slot->cv.notify_all();
         });
 
-        std::unique_lock lock(slot->mu);
+        barch::unique_lock lock(slot->mu);
         // as long as the call can run: its longest deadline, times the wall ceiling,
         // which is what ends one that keeps waiting - TODO 434
         uint64_t wait_ms = 30000;
@@ -3055,8 +3056,8 @@ namespace functions {
             if (longest)
                 wait_ms = longest * std::max<uint64_t>(lim.wall_factor, 1) + 1000;
         }
-        slot->cv.wait_for(lock, std::chrono::milliseconds(wait_ms),
-                          [&] { return slot->done; });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        while (!slot->done && slot->cv.wait_until(lock.std_lock(), until) == std::cv_status::no_timeout) {}
         if (!slot->done) {
             err = what + " did not finish";
             return false;
@@ -3322,7 +3323,7 @@ namespace functions {
             // parked when its connection closed has lost it, and its writes would go in
             // plain, outside the transaction it ran in - TODO 869
             auto session_of = [g = call.guard()]() -> std::shared_ptr<barch::tx_session> {
-                std::lock_guard lock(g->mu);
+                barch::lock_guard lock(g->mu);
                 if (!g->c)
                     throw std::runtime_error("FUNCTION the connection that started this call has closed");
                 return g->c->shared_transaction();
@@ -3349,7 +3350,7 @@ namespace functions {
                         return false;
                     heap::vector<bool> rights;
                     {
-                        std::lock_guard lock(g->mu);
+                        barch::lock_guard lock(g->mu);
                         if (!g->c)
                             return false;
                         rights = g->c->acl_for(other->get_canonical_name());

@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "pool.h"
 #include "memory_measurement.h"
 #include "configuration.h"
@@ -16,10 +17,10 @@ namespace foreign {
 
 namespace {
 struct pool {
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    std::queue<std::function<void()>> jobs;
-    std::vector<std::thread> workers;
+    std::queue<std::function<void()>> jobs BARCH_GUARDED_BY(mu);
+    std::vector<std::thread> workers BARCH_GUARDED_BY(mu);
     std::once_flag started;
 };
 
@@ -38,8 +39,9 @@ void worker(pool* s) {
     for (;;) {
         std::function<void()> job;
         {
-            std::unique_lock lk(s->mu);
-            s->cv.wait(lk, [&] { return !s->jobs.empty(); });
+            barch::unique_lock lk(s->mu);
+            while (s->jobs.empty())
+                s->cv.wait(lk.std_lock());
             job = std::move(s->jobs.front());
             s->jobs.pop();
         }
@@ -54,6 +56,8 @@ void worker(pool* s) {
 }
 
 void start_pool(pool& s, uint64_t threads) {
+    // once, by call_once; the lock is for the analysis
+    barch::lock_guard lk(s.mu);
     for (uint64_t i = 0; i < threads; ++i)
         s.workers.emplace_back(worker, &s);
     for (auto& t : s.workers)
@@ -69,7 +73,7 @@ void put(pool& s, uint64_t threads, std::function<void()> job) {
     }
     std::call_once(s.started, [&] { start_pool(s, threads); });
     {
-        std::lock_guard lk(s.mu);
+        barch::lock_guard lk(s.mu);
         s.jobs.push(std::move(job));
     }
     s.cv.notify_one();

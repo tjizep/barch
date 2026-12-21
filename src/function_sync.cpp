@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "function_sync.h"
 
 #include "configuration.h"
@@ -61,7 +62,7 @@ struct checkout_file {
     bool luau{false};
 };
 
-std::mutex mu;
+barch::mutex mu;     // one sync at a time - TODO 583
 /*
  * The poller sleeps on `cv` under `wake_mu`, and every flag that wakes it is set
  * under `wake_mu` too - TODO 941. Set without it, a flag and its notify could land
@@ -98,13 +99,13 @@ struct repo_state {
     std::string elsewhere;
 };
 
-std::mutex state_mu;
-heap::string_map<repo_state> states;
+barch::mutex state_mu;
+heap::string_map<repo_state> states BARCH_GUARDED_BY(state_mu);
 /** which repository owns a key space, so one cannot swap away another's work */
-heap::string_map<std::string> managed_by;
-heap::string_map<heap::string_set> managed_data;
+heap::string_map<std::string> managed_by BARCH_GUARDED_BY(mu);
+heap::string_map<heap::string_set> managed_data BARCH_GUARDED_BY(mu);
 /** repositories asked for by name, and the "everything" flag */
-heap::string_set kick_names;
+heap::string_set kick_names BARCH_GUARDED_BY(state_mu);
 /** kick_names gained a name since the poller last read it. The wait reads this, not the set */
 std::atomic<bool> kick_named{false};
 std::atomic<bool> kick_all{false};
@@ -179,7 +180,7 @@ bool libraries_elsewhere() {
     return barch::keyspace_exists(name) && led_elsewhere(barch::get_keyspace(name));
 }
 
-repo_state& state_of(const std::string& name) {
+repo_state& state_of(const std::string& name) BARCH_REQUIRES(state_mu) {
     return states[name];
 }
 
@@ -853,7 +854,7 @@ std::string managed_value(const std::string& repo, const heap::string_set& keys)
 }
 
 /** seed the two maps for `space` from its meta key, when this process has nothing */
-void remember(const std::string& space, const barch::key_space_ptr& dest) {
+void remember(const std::string& space, const barch::key_space_ptr& dest) BARCH_REQUIRES(mu) {
     if (!dest || managed_by.count(space))
         return;
     std::string v;
@@ -889,7 +890,7 @@ void remember(const std::string& space, const barch::key_space_ptr& dest) {
  */
 bool apply_dest(const barch::key_space_ptr& tmp, const barch::key_space_ptr& dest,
                 const std::vector<const checkout_file*>& data, const std::string& space,
-                const std::string& repo, std::string& err) {
+                const std::string& repo, std::string& err) BARCH_REQUIRES(mu) {
     remember(space, dest);
     barch::staged batch(dest);
 
@@ -978,7 +979,7 @@ bool apply_dest(const barch::key_space_ptr& tmp, const barch::key_space_ptr& des
  * and a package's `load` list both end. `seen` gets every space written.
  */
 std::string import_keys(const barch::repo_conf& r, std::vector<checkout_file>& files,
-                        heap::string_set& seen) {
+                        heap::string_set& seen) BARCH_REQUIRES(mu) {
     std::string err;
     heap::string_map<std::vector<checkout_file>> by_space;
     for (auto& f : files)
@@ -1030,7 +1031,7 @@ std::string import_keys(const barch::repo_conf& r, std::vector<checkout_file>& f
 }
 
 /** the checkout imported the way a repository without a package.luau is */
-std::string import_checkout(const barch::repo_conf& r) {
+std::string import_checkout(const barch::repo_conf& r) BARCH_REQUIRES(mu) {
     std::string err;
     /*
      * `as = fs` puts the checkout in the chunked file store rather than turning it
@@ -1127,7 +1128,7 @@ std::string repo_key(const std::string& repo, const std::string& setting) {
 thread_local std::vector<std::string> sync_stack;
 const size_t max_depends_depth = 8;
 
-std::string run_repo(const barch::repo_conf& r, const std::string& pin);
+std::string run_repo(const barch::repo_conf& r, const std::string& pin) BARCH_REQUIRES(mu);
 
 /** the space a package last started HTTP in */
 heap::string_map<std::string> package_http;
@@ -1163,7 +1164,7 @@ bool added_under(barch::foreign::store_access& acc, std::string repo, const std:
     return false;
 }
 
-std::string apply_settings(const barch::repo_conf& r, const barch::package::spec& p) {
+std::string apply_settings(const barch::repo_conf& r, const barch::package::spec& p) BARCH_REQUIRES(mu) {
     auto conf = barch::get_keyspace("configuration");
     if (!conf)
         return "no configuration space";
@@ -1253,7 +1254,7 @@ std::string apply_settings(const barch::repo_conf& r, const barch::package::spec
     return {};
 }
 
-std::string import_listed(const barch::repo_conf& r, const barch::package::spec& p) {
+std::string import_listed(const barch::repo_conf& r, const barch::package::spec& p) BARCH_REQUIRES(mu) {
     const std::string top = lfs::real_path(r.dir);
     const std::string self = r.dir + "/" + barch::package::file_name;
     auto folder = [&](const barch::package::load_entry& l) {
@@ -1356,13 +1357,13 @@ heap::vector<std::string> repo_keys(barch::foreign::store_access& acc, const std
     return keys;
 }
 
-void remove_repo_tree(const std::string& name, size_t depth);
+void remove_repo_tree(const std::string& name, size_t depth) BARCH_REQUIRES(mu);
 
 /**
  * A package that was there and is gone takes its settings, its server and the
  * dependencies it added with it. `depth` only bounds a chain that removes itself.
  */
-void drop_package(const barch::repo_conf& r, size_t depth = 0) {
+void drop_package(const barch::repo_conf& r, size_t depth = 0) BARCH_REQUIRES(mu) {
     package_keys.erase(r.name);
     std::string previous;
     bool switched = false;
@@ -1404,7 +1405,7 @@ void drop_package(const barch::repo_conf& r, size_t depth = 0) {
 }
 
 /** a repository a package added, gone again with everything that came with it */
-void remove_repo_tree(const std::string& name, size_t depth) {
+void remove_repo_tree(const std::string& name, size_t depth) BARCH_REQUIRES(mu) {
     if (depth > max_depends_depth)
         return;
     for (const auto& r : barch::read_repos()) {
@@ -1431,7 +1432,7 @@ void remove_repo_tree(const std::string& name, size_t depth) {
 }
 
 void note_depends(const std::string& repo, const std::string& text) {
-    std::lock_guard<std::mutex> g(state_mu);
+    barch::lock_guard g(state_mu);
     state_of(repo).depends = text;
 }
 
@@ -1462,7 +1463,7 @@ struct probed {
     barch::package::spec spec;
 };
 
-std::string probe_dependency(const barch::package::dependency& dep, probed& found) {
+std::string probe_dependency(const barch::package::dependency& dep, probed& found) BARCH_REQUIRES(mu) {
     const auto dir = mirror_dir(dep.name);
     std::string out, e2;
     bool fetched = false;
@@ -1588,7 +1589,7 @@ std::string list_tree(const std::string& dir, const std::string& sha,
  * A version already stored is complete, and so are the ones it links to.
  */
 std::string install_library(const barch::package::dependency& dep, const probed& pr,
-                            std::vector<std::string>& stack) {
+                            std::vector<std::string>& stack) BARCH_REQUIRES(mu) {
     auto failed = barch::library::claim(dep.name, dep.url);
     if (!failed.empty())
         return failed;
@@ -1668,7 +1669,7 @@ std::string install_library(const barch::package::dependency& dep, const probed&
  * not wake the repository watcher (TODO 584) into another rescan.
  */
 std::string apply_depends(const barch::repo_conf& r, const barch::package::spec& p,
-                          std::optional<barch::library::pins>& library_pins) {
+                          std::optional<barch::library::pins>& library_pins) BARCH_REQUIRES(mu) {
     auto conf = barch::get_keyspace("configuration");
     if (!conf)
         return "no configuration space";
@@ -1887,7 +1888,7 @@ std::string run_hook(const barch::repo_conf& r, const barch::package::hook& h,
 }
 
 void note_package(const std::string& repo, const std::string& package, const std::string& hooks) {
-    std::lock_guard<std::mutex> g(state_mu);
+    barch::lock_guard g(state_mu);
     auto& st = state_of(repo);
     st.package = package;
     if (!hooks.empty())
@@ -1901,7 +1902,7 @@ void note_package(const std::string& repo, const std::string& package, const std
  * running there resolves require("@lib") through its package - TODO 593. Before
  * the HTTP server and the after hook, which may call those functions.
  */
-std::string bind_library_spaces(const barch::repo_conf& r) {
+std::string bind_library_spaces(const barch::repo_conf& r) BARCH_REQUIRES(mu) {
     if (libraries_elsewhere())          // TODO 683
         return {};
     std::set<std::string> spaces;
@@ -1915,7 +1916,7 @@ std::string bind_library_spaces(const barch::repo_conf& r) {
     return barch::library::bind_spaces(r.name, spaces);
 }
 
-std::string do_sync_repo(const barch::repo_conf& r, const std::string& pin) {
+std::string do_sync_repo(const barch::repo_conf& r, const std::string& pin) BARCH_REQUIRES(mu) {
     if (r.dir.empty())
         return "repository " + r.name + " has no checkout directory";
 
@@ -2027,13 +2028,13 @@ std::string do_sync_repo(const barch::repo_conf& r, const std::string& pin) {
         (void) git_head(r.dir, new_head);
         bool first;
         {
-            std::lock_guard<std::mutex> g(state_mu);
+            barch::lock_guard g(state_mu);
             first = !state_of(r.name).after_ran;
         }
         if (!had_checkout || new_head != old_head || first) {
             hook_err = run_hook(r, *pkg.after, "after", old_head, new_head, hooks);
             if (hook_err.empty() && !r.user.empty()) {
-                std::lock_guard<std::mutex> g(state_mu);
+                barch::lock_guard g(state_mu);
                 state_of(r.name).after_ran = true;
             }
         }
@@ -2092,7 +2093,7 @@ void collect_libraries() {
 }
 
 /** run one repository and record what happened. Returns the error, if any */
-std::string run_repo(const barch::repo_conf& r, const std::string& pin) {
+std::string run_repo(const barch::repo_conf& r, const std::string& pin) BARCH_REQUIRES(mu) {
     // one line, always: a luau compile error is as multi line as git's stderr, and
     // both end up in a RESP error - see one_line
     /*
@@ -2135,7 +2136,7 @@ std::string run_repo(const barch::repo_conf& r, const std::string& pin) {
         left_here = nullptr;
         last_left = left;
     }
-    std::lock_guard<std::mutex> g(state_mu);
+    barch::lock_guard g(state_mu);
     auto& st = state_of(r.name);
     if (outermost) {
         std::string spaces;
@@ -2175,7 +2176,7 @@ bool scan_directory(const std::string& dir, const std::string& prefix,
 std::string sync_functions(const std::string& pin) {
     if (hook_running.load())
         return "a package.luau hook is running; a sync now would wait for it, and one sent from the hook would wait for itself";
-    std::lock_guard<std::mutex> g(mu);
+    barch::lock_guard g(mu);
     auto repos = read_repos();
     if (repos.empty())
         return "no git repositories are configured";
@@ -2187,7 +2188,7 @@ std::string sync_functions(const std::string& pin) {
             first = line;
     }
     {
-        std::lock_guard<std::mutex> sg(state_mu);
+        barch::lock_guard sg(state_mu);
         for (const auto& r : repos) {
             if (!r.enabled)
                 state_of(r.name).state = first.empty() ? "disabled" : "conflict";
@@ -2232,7 +2233,7 @@ std::string sync_functions(const std::string& pin) {
 std::string sync_repo(const std::string& name, const std::string& pin) {
     if (hook_running.load())
         return "a package.luau hook is running; a sync now would wait for it, and one sent from the hook would wait for itself";
-    std::lock_guard<std::mutex> g(mu);
+    barch::lock_guard g(mu);
     auto repos = read_repos();
     auto conflicts = refuse_overlap(repos);
     for (const auto& r : repos) {
@@ -2272,7 +2273,7 @@ bool any_repo_configured() {
  * anything is served, so a failure here is a failure to start.
  */
 std::string sync_startup_repos() {
-    std::lock_guard<std::mutex> g(mu);
+    barch::lock_guard g(mu);
     auto repos = read_repos();
     auto conflicts = refuse_overlap(repos);
     for (const auto& line : conflicts)
@@ -2304,7 +2305,7 @@ std::string functions_sync_status() {
     auto conflicts = refuse_overlap(repos);
     // read before state_mu: it walks the repository graph
     auto libraries = library::app_summaries();
-    std::lock_guard<std::mutex> g(state_mu);
+    barch::lock_guard g(state_mu);
     std::ostringstream o;
     if (repos.empty())
         return "no repositories";
@@ -2381,7 +2382,7 @@ void request_function_sync() {
 
 void request_repo_sync(const std::string& name) {
     {
-        std::lock_guard<std::mutex> g(state_mu);
+        barch::lock_guard g(state_mu);
         kick_names.insert(name);
     }
     wake_poller(kick_named, true);
@@ -2464,7 +2465,7 @@ void start_function_sync() {
             size_t index = 0;
             std::vector<barch::repo_conf> due;
             {
-                std::lock_guard<std::mutex> g(state_mu);
+                barch::lock_guard g(state_mu);
                 bool all = kick_all.exchange(false);
                 // before the read, as kick_rescan: a name added during it asks again
                 kick_named.store(false);
@@ -2498,7 +2499,7 @@ void start_function_sync() {
                     break;
                 // as FUNCTIONS SYNC does, one repository at a time, so a client's
                 // sync can come between two of the poller's - TODO 583
-                std::lock_guard<std::mutex> g(mu);
+                barch::lock_guard g(mu);
                 (void) run_repo(r, {});
             }
             if (!running.load())

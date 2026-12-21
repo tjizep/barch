@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "http_api.h"
 #include "traffic.h"
 
@@ -196,11 +197,11 @@ struct space_http {
     uint16_t asked_port{0};
     std::string asked_bind;
     std::atomic<bool> running{false};
-    std::mutex pool_mu;
+    barch::mutex pool_mu;
     std::condition_variable pool_cv;
-    std::vector<std::shared_ptr<http_vm_slot>> idle;
+    std::vector<std::shared_ptr<http_vm_slot>> idle BARCH_GUARDED_BY(pool_mu);
     /** how many slots the pool was built with, so executing = pool_size - idle */
-    size_t pool_size{0};
+    size_t pool_size BARCH_GUARDED_BY(pool_mu){0};
     /** what this space's VMs hold, counted by the Luau allocator - TODO 181 */
     std::shared_ptr<std::atomic<uint64_t>> luau_bytes{std::make_shared<std::atomic<uint64_t>>(0)};
     /*
@@ -209,16 +210,17 @@ struct space_http {
      * app: a response ends on its connection's io thread, and a stopped app runs
      * nothing posted there.
      */
-    std::mutex calls_mu;
+    barch::mutex calls_mu;
     std::condition_variable calls_cv;
-    std::unordered_set<std::shared_ptr<http_pending>> calls;
-    size_t owed{0};
-    bool stopping{false};
+    std::unordered_set<std::shared_ptr<http_pending>> calls BARCH_GUARDED_BY(calls_mu);
+    size_t owed BARCH_GUARDED_BY(calls_mu){0};
+    bool stopping BARCH_GUARDED_BY(calls_mu){false};
 };
 
 std::shared_ptr<http_vm_slot> pop_vm(space_http& s) {
-    std::unique_lock<std::mutex> g(s.pool_mu);
-    s.pool_cv.wait(g, [&] { return !s.idle.empty() || !s.running.load(); });
+    barch::unique_lock g(s.pool_mu);
+    while (s.idle.empty() && s.running.load())
+        s.pool_cv.wait(g.std_lock());
     if (s.idle.empty())
         return nullptr;
     auto v = std::move(s.idle.back());
@@ -233,7 +235,7 @@ void push_vm(space_http& s, std::shared_ptr<http_vm_slot> v) {
         return;
     std::function<void()> next;
     {
-        std::lock_guard<std::mutex> g(s.pool_mu);
+        barch::lock_guard g(s.pool_mu);
         if (!v->waiting.empty()) {
             next = std::move(v->waiting.front());
             v->waiting.pop_front();
@@ -265,7 +267,7 @@ void with_slot(const std::shared_ptr<space_http>& s, const std::shared_ptr<http_
         fn();
     };
     {
-        std::lock_guard<std::mutex> g(s->pool_mu);
+        barch::lock_guard g(s->pool_mu);
         if (v->busy) {
             v->waiting.push_back(std::move(run));
             return;
@@ -393,8 +395,8 @@ bool load_route_spec(http_vm_slot& slot, const std::string& name, const std::str
     return barch::foreign::read_wasm_route(source, spec, err);
 }
 
-std::mutex http_mu;
-heap::string_map<std::shared_ptr<space_http>> http_servers;
+barch::mutex http_mu;
+heap::string_map<std::shared_ptr<space_http>> http_servers BARCH_GUARDED_BY(http_mu);
 
 /*
  * Templated routes - TODO 222.
@@ -805,8 +807,8 @@ struct leader_web {
     std::string base;       // "http://host:port", empty when it serves no web for the space
     std::chrono::steady_clock::time_point at;
 };
-std::mutex leader_web_mu;
-std::unordered_map<std::string, leader_web> leader_webs;
+barch::mutex leader_web_mu;
+std::unordered_map<std::string, leader_web> leader_webs BARCH_GUARDED_BY(leader_web_mu);
 
 /** the space's NOTLEADER when this node doesn't lead every group of it, else empty */
 std::string not_led_here(const barch::key_space_ptr& space) {
@@ -833,7 +835,7 @@ std::string leader_base(const barch::key_space_ptr& space, const std::string& re
     const auto canon = space->canonical();
     const auto now = std::chrono::steady_clock::now();
     {
-        std::lock_guard<std::mutex> g(leader_web_mu);
+        barch::lock_guard g(leader_web_mu);
         auto it = leader_webs.find(canon);
         if (it != leader_webs.end() && it->second.node == where && now - it->second.at < std::chrono::seconds(30))
             return it->second.base;
@@ -860,7 +862,7 @@ std::string leader_base(const barch::key_space_ptr& space, const std::string& re
     } else {
         barch::warn({"HTTP could not ask the leader of", canon, "where it serves:", why});
     }
-    std::lock_guard<std::mutex> g(leader_web_mu);
+    barch::lock_guard g(leader_web_mu);
     leader_webs[canon] = {where, base, now};
     return base;
 }
@@ -1086,7 +1088,7 @@ void answer_stopping(const std::shared_ptr<http_pending>& call) {
         call->res->end();
         auto& s = *call->server;
         {
-            std::lock_guard<std::mutex> g(s.calls_mu);
+            barch::lock_guard g(s.calls_mu);
             s.calls.erase(call);
             --s.owed;
         }
@@ -1101,7 +1103,7 @@ void resume_http(const std::shared_ptr<http_pending>& call,
     with_slot(call->server, call->slot, [call, segment = std::move(segment)] {
         bool live;
         {
-            std::lock_guard<std::mutex> g(call->server->calls_mu);
+            barch::lock_guard g(call->server->calls_mu);
             live = !std::holds_alternative<http_pending::abandoned>(call->phase);
             if (live)
                 call->phase = http_pending::running_segment{};
@@ -1119,7 +1121,7 @@ void resume_http(const std::shared_ptr<http_pending>& call,
         // next resume
         bool answer = false;
         {
-            std::lock_guard<std::mutex> g(call->server->calls_mu);
+            barch::lock_guard g(call->server->calls_mu);
             if (std::holds_alternative<http_pending::running_segment>(call->phase)) {
                 if (call->server->stopping) {
                     call->phase = http_pending::abandoned{};
@@ -1140,7 +1142,7 @@ void http_done(const std::shared_ptr<http_pending>& call, std::string err) {
     bool first;
     bool abandoned;
     {
-        std::lock_guard<std::mutex> g(call->server->calls_mu);
+        barch::lock_guard g(call->server->calls_mu);
         first = std::holds_alternative<http_pending::first_running>(call->phase);
         abandoned = std::holds_alternative<http_pending::abandoned>(call->phase);
         call->phase = http_pending::finished{};
@@ -1159,7 +1161,7 @@ void http_done(const std::shared_ptr<http_pending>& call, std::string err) {
         finish_response(*call);
         auto& s = *call->server;
         {
-            std::lock_guard<std::mutex> g(s.calls_mu);
+            barch::lock_guard g(s.calls_mu);
             s.calls.erase(call);
             --s.owed;
         }
@@ -1385,7 +1387,7 @@ void handle_route(const std::shared_ptr<space_http>& server,
     bool parked = false;
     bool refused = false;
     {
-        std::lock_guard<std::mutex> g(server->calls_mu);
+        barch::lock_guard g(server->calls_mu);
         if (std::holds_alternative<http_pending::first_running>(call->phase)) {
             parked = true;
             if (server->stopping) {
@@ -1755,7 +1757,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
                              std::vector<std::string>& reply, std::string& err) {
     auto canon = space->canonical();
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         auto found = http_servers.find(canon);
         if (found != http_servers.end()) {
             // an entry whose server is not running is not a running server. STATUS
@@ -1931,9 +1933,12 @@ std::string start_space_http(const barch::key_space_ptr& space,
         pool = 2;
     if (pool > 8)
         pool = 8;
-    server->pool_size = pool;
     slot0->epoch = barch::functions::compile_epoch();
-    server->idle.push_back(std::move(slot0));
+    {
+        barch::lock_guard g(server->pool_mu);
+        server->pool_size = pool;
+        server->idle.push_back(std::move(slot0));
+    }
     for (unsigned i = 1; i < pool; ++i) {
         auto slot = make_vm_slot(space, deadline, server->luau_bytes);
         for (const auto& r : server->routes) {
@@ -1946,6 +1951,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
             }
         }
         slot->epoch = barch::functions::compile_epoch();
+        barch::lock_guard g(server->pool_mu);
         server->idle.push_back(std::move(slot));
     }
 
@@ -2125,7 +2131,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
     server->running.store(true);
 
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         http_servers[canon] = server;
     }
 
@@ -2151,7 +2157,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
 int status_space_http(caller& call, const barch::key_space_ptr& space) {
     std::shared_ptr<space_http> server;
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         auto it = http_servers.find(space->canonical());
         if (it != http_servers.end())
             server = it->second;
@@ -2162,14 +2168,14 @@ int status_space_http(caller& call, const barch::key_space_ptr& space) {
     size_t idle = 0;
     size_t pool_size = 0;
     {
-        std::lock_guard<std::mutex> g(server->pool_mu);
+        barch::lock_guard g(server->pool_mu);
         idle = server->idle.size();
         pool_size = server->pool_size;
     }
     size_t executing = pool_size > idle ? pool_size - idle : 0;
     size_t parked = 0;
     {
-        std::lock_guard<std::mutex> g(server->calls_mu);
+        barch::lock_guard g(server->calls_mu);
         parked = server->owed;
     }
     call.start_array();
@@ -2208,7 +2214,7 @@ void stop_http_server(const std::string& space) {
 #ifdef BARCH_HAS_CROW
     std::shared_ptr<space_http> server;
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         auto it = http_servers.find(space);
         if (it == http_servers.end())
             return;
@@ -2227,7 +2233,7 @@ void stop_http_server(const std::string& space) {
          */
         std::vector<std::shared_ptr<http_pending>> waiting;
         {
-            std::lock_guard<std::mutex> g(server->calls_mu);
+            barch::lock_guard g(server->calls_mu);
             server->stopping = true;
             for (const auto& c : server->calls) {
                 if (!std::holds_alternative<http_pending::parked>(c->phase))
@@ -2241,8 +2247,9 @@ void stop_http_server(const std::string& space) {
             answer_stopping(c);
         waiting.clear();
         {
-            std::unique_lock<std::mutex> g(server->calls_mu);
-            server->calls_cv.wait(g, [&] { return server->owed == 0; });
+            barch::unique_lock g(server->calls_mu);
+            while (server->owed != 0)
+                server->calls_cv.wait(g.std_lock());
         }
         close_websockets(*server->ws);
         if (server->app) {
@@ -2269,7 +2276,12 @@ void stop_http_server(const std::string& space) {
     if (server) {
         server->app.reset();
         server->routes.clear();
-        server->idle.clear();
+        std::vector<std::shared_ptr<http_vm_slot>> going;   // freed outside the lock
+        {
+            barch::lock_guard g(server->pool_mu);
+            going.swap(server->idle);
+        }
+        going.clear();
         // a handler still running finds its socket gone and sends nothing
         std::lock_guard<std::recursive_mutex> g(server->ws->mu);
         server->ws->peers.clear();
@@ -2288,7 +2300,7 @@ std::string ensure_http_server(const key_space_ptr& space, const std::string& ke
     auto canon = space->canonical();
     auto folded = fold_name(key);
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         auto it = http_servers.find(canon);
         if (it != http_servers.end() && it->second && it->second->running.load() &&
             it->second->asked_key == folded && it->second->asked_port == port &&
@@ -2329,7 +2341,7 @@ bool ws_parse_id(const std::string& text, uint64_t& id, std::string& err) {
 #ifdef BARCH_HAS_CROW
 /** this space's sockets, if it serves HTTP */
 std::shared_ptr<ws_hub> ws_hub_of(const key_space_ptr& space) {
-    std::lock_guard<std::mutex> g(http_mu);
+    barch::lock_guard g(http_mu);
     auto it = http_servers.find(space->canonical());
     if (it == http_servers.end() || !it->second)
         return nullptr;
@@ -2398,7 +2410,7 @@ void stop_http_servers() {
 #ifdef BARCH_HAS_CROW
     std::vector<std::string> names;
     {
-        std::lock_guard<std::mutex> g(http_mu);
+        barch::lock_guard g(http_mu);
         names.reserve(http_servers.size());
         for (const auto& e : http_servers)
             names.push_back(e.first);

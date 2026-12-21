@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "statistics.h"
 #include "constants.h"
 #include "aof_log.h"
@@ -45,8 +46,8 @@ namespace {
      */
     struct logical_batch;
     struct batch_list {
-        std::mutex lock;
-        std::vector<logical_batch*> live;
+        barch::mutex lock;
+        std::vector<logical_batch*> live BARCH_GUARDED_BY(lock);
     };
     // never freed: a thread can end after the statics are gone
     batch_list& batches() {
@@ -56,11 +57,11 @@ namespace {
     struct logical_batch {
         std::atomic<int64_t> pending = 0;
         logical_batch() {
-            std::lock_guard g(batches().lock);
+            barch::lock_guard g(batches().lock);
             batches().live.push_back(this);
         }
         ~logical_batch() {
-            std::lock_guard g(batches().lock);
+            barch::lock_guard g(batches().lock);
             auto& live = batches().live;
             live.erase(std::remove(live.begin(), live.end(), this), live.end());
             statistics::logical_handed_in.fetch_add(pending.load(std::memory_order_relaxed),
@@ -86,7 +87,7 @@ uint64_t statistics::logical_allocated_settled() {
     // the batches first, then the total: see add_logical
     int64_t v = 0;
     {
-        std::lock_guard g(batches().lock);
+        barch::lock_guard g(batches().lock);
         for (auto* b : batches().live)
             v += b->pending.load(std::memory_order_acquire);
     }

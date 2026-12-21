@@ -4,6 +4,7 @@
 // Carved out of barch.cpp, which now holds only the module entry points.
 //
 
+#include "thread_safety.h"
 #include "repl_api.h"
 #include "replace_file.h"
 #include <ranges>
@@ -331,12 +332,12 @@ namespace {
         std::string held_said{};            // the last HOLD reason logged
     };
 
-    std::mutex repl_seen_lock;
-    std::map<std::string, position> repl_seen;       // node -> what's known of it
-    bool positions_read{false};
+    barch::mutex repl_seen_lock;
+    std::map<std::string, position> repl_seen BARCH_GUARDED_BY(repl_seen_lock);       // node -> what's known of it
+    bool positions_read BARCH_GUARDED_BY(repl_seen_lock){false};
     // spaces a RETRIEVE is copying right now: batches that touch one are held,
     // so nothing lands in a space the copy is about to replace - TODO 505
-    std::map<std::string, int> copying;
+    std::map<std::string, int> copying BARCH_GUARDED_BY(repl_seen_lock);
 
     // the file keeps an empty set as "-", so it's still a field
     std::string join(const std::set<std::string>& names) {
@@ -346,7 +347,7 @@ namespace {
         return barch::repl::decode_spaces(field);
     }
 
-    void read_positions_locked() {
+    void read_positions_locked() BARCH_REQUIRES(repl_seen_lock) {
         if (positions_read)
             return;
         positions_read = true;
@@ -377,7 +378,7 @@ namespace {
         }
     }
 
-    bool write_positions_locked() {
+    bool write_positions_locked() BARCH_REQUIRES(repl_seen_lock) {
         const std::string tmp = positions_file() + ".tmp";
         {
             std::ofstream out(tmp, std::ios::trunc);
@@ -403,7 +404,7 @@ namespace {
     }
 
     /** the primary a space takes writes from here, or null */
-    const std::string* owner_of_locked(const std::string& space) {
+    const std::string* owner_of_locked(const std::string& space) BARCH_REQUIRES(repl_seen_lock) {
         for (const auto& [node, p] : repl_seen)
             if (p.spaces.contains(space))
                 return &node;
@@ -753,7 +754,7 @@ namespace barch::repl {
     }
 
     std::map<std::string, uint64_t> take_positions() {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         read_positions_locked();
         std::map<std::string, uint64_t> out;
         for (const auto& [node, p] : repl_seen) {
@@ -764,7 +765,7 @@ namespace barch::repl {
     }
 
     void positions_saved(const std::map<std::string, uint64_t>& taken) {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         read_positions_locked();
         bool moved = false;
         for (auto& [node, p] : repl_seen) {
@@ -779,7 +780,7 @@ namespace barch::repl {
     }
 
     void positions_loaded(const std::string& space) {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         read_positions_locked();
         const std::string* owner = owner_of_locked(space);
         if (!owner)
@@ -795,12 +796,12 @@ namespace barch::repl {
     }
 
     void positions_copy_begin(const std::string& space) {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         ++copying[space];
     }
 
     void positions_copy_end(const std::string& space) {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         if (auto at = copying.find(space); at != copying.end() && --at->second <= 0)
             copying.erase(at);
     }
@@ -808,7 +809,7 @@ namespace barch::repl {
     void positions_retrieved(const std::string& space, const std::string& source,
                              const std::string& incarnation, uint64_t copy_seq,
                              uint64_t unpublished) {
-        std::lock_guard l(repl_seen_lock);
+        barch::lock_guard l(repl_seen_lock);
         read_positions_locked();
         const std::string* owner = owner_of_locked(space);
         const std::string was = owner ? *owner : std::string();
@@ -896,7 +897,7 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
     // one origin's batches arrive in order on one connection, but two origins, or a
     // reconnect racing the old session, can overlap - so the check and the apply
     // are one step
-    std::lock_guard l(repl_seen_lock);
+    barch::lock_guard l(repl_seen_lock);
     read_positions_locked();
     // a space a RETRIEVE is copying takes nothing until the copy is in - TODO 505
     if (!copying.empty()) {
@@ -919,7 +920,7 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
      * primary writes here is left out: its writes to that space were refused,
      * not lost.
      */
-    const auto take_dropped = [&](position& p) {
+    const auto take_dropped = [&](position& p) BARCH_REQUIRES(repl_seen_lock) {
         bool changed = false;
         for (const auto& [d, last_dropped] : dropped) {
             const std::string space = canonical_space(d);
@@ -935,7 +936,7 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
     };
     // refused: the primary drops what it had queued for this replica, so every
     // space it writes here needs a copy from it before it starts over - TODO 504
-    const auto refuse = [&](const std::string& kind, const std::string& why) {
+    const auto refuse = [&](const std::string& kind, const std::string& why) BARCH_REQUIRES(repl_seen_lock) {
         if (known) {
             take_back_locked(seen->second);
             take_dropped(seen->second);
@@ -1079,7 +1080,7 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
         run.clear();
         return true;
     };
-    const auto flush_failed = [&]() {
+    const auto flush_failed = [&]() BARCH_REQUIRES(repl_seen_lock) {
         const bool passes = run_err.rfind("NOTLEADER", 0) == 0 || run_err.rfind("TRYAGAIN", 0) == 0;
         if (passes) {
             barch::log({"replication from", node, "held at write", run_first, "-", run_err});

@@ -14,6 +14,7 @@
 // crash left behind - which is why `poll` can be minutes and delivery is still
 // immediate.
 //
+#include "thread_safety.h"
 #include "queue_service.h"
 
 #include "configuration.h"
@@ -103,26 +104,26 @@ struct open_queue {
  * be stopped and started while the files stay open.
  */
 struct registry {
-    std::mutex mut;
-    std::unordered_map<std::string, open_queue> queues;
+    barch::mutex mut;
+    std::unordered_map<std::string, open_queue> queues BARCH_GUARDED_BY(mut);
     /*
      * A delivery of a replicated queue's head is out on this node - TODO 682. Those
      * have no entry in `queues`, which is for ring files.
      */
-    std::unordered_set<std::string> replicated_out;
+    std::unordered_set<std::string> replicated_out BARCH_GUARDED_BY(mut);
     /*
      * Every declaration, by queue name, as reconcile() last read them - TODO 682. A
      * replicated queue never opens a file, so it isn't in `queues`, and reading the
      * declarations on every push means compiling them all.
      */
-    std::unordered_map<std::string, barch::foreign::queue_spec> declared;
-    bool declared_read{false};
+    std::unordered_map<std::string, barch::foreign::queue_spec> declared BARCH_GUARDED_BY(mut);
+    bool declared_read BARCH_GUARDED_BY(mut){false};
     /*
      * The same read in full, broken ones too, and when it was made - TODO 1005.
      * A tick works from this. Compiling them on every tick starved a busy queue.
      */
-    heap::vector<barch::functions::queue_entry> entries;
-    std::chrono::steady_clock::time_point read_at{};
+    heap::vector<barch::functions::queue_entry> entries BARCH_GUARDED_BY(mut);
+    std::chrono::steady_clock::time_point read_at BARCH_GUARDED_BY(mut){};
 };
 
 registry& reg() {
@@ -146,7 +147,7 @@ heap::vector<barch::functions::queue_entry> read_declarations() {
 
 /** take the queue for one delivery; false while one is already out - TODO 517 */
 bool claim(const std::string& name) {
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     auto found = reg().queues.find(name);
     if (found == reg().queues.end() || found->second.out)
         return false;
@@ -155,14 +156,14 @@ bool claim(const std::string& name) {
 }
 
 void release(const std::string& name) {
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     auto found = reg().queues.find(name);
     if (found != reg().queues.end())
         found->second.out = false;
 }
 
 bool is_out(const std::string& name) {
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     if (reg().replicated_out.count(name))
         return true;
     auto found = reg().queues.find(name);
@@ -170,12 +171,12 @@ bool is_out(const std::string& name) {
 }
 
 bool claim_replicated(const std::string& name) {
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     return reg().replicated_out.insert(name).second;
 }
 
 void release_replicated(const std::string& name) {
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     reg().replicated_out.erase(name);
 }
 
@@ -261,7 +262,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
     barch::foreign::queue_spec was;
     bool was_declared = true;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         auto found = reg().queues.find(name);
         if (found != reg().queues.end()) {
             current = found->second.file;
@@ -279,7 +280,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
             err = std::string("could not apply the new declaration of queue '") + name + "': " + e.what();
             return nullptr;
         }
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         auto& slot = reg().queues[name];
         slot.spec = spec;
         slot.declared = true;
@@ -298,7 +299,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
         err = std::string("could not open queue '") + name + "': " + e.what();
         return nullptr;
     }
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     auto& slot = reg().queues[name];
     if (current) {
         // what's in the old file stays there: nothing moves messages between
@@ -329,7 +330,7 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
 std::shared_ptr<queue> queue_for(const std::string& name, std::string& err,
                                  barch::foreign::queue_spec* into = nullptr) {
     const auto cached = [&]() -> std::shared_ptr<queue> {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         auto found = reg().queues.find(name);
         if (found == reg().queues.end() || !found->second.declared)
             return nullptr;
@@ -385,7 +386,7 @@ void reconcile() {
             want.emplace(e.spec.name, e.spec);      // the first declaration of a name wins
     }
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         reg().declared = want;
         reg().declared_read = true;
         reg().entries = std::move(all);
@@ -393,14 +394,14 @@ void reconcile() {
     }
     std::vector<std::string> names;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         for (const auto& kv : reg().queues)
             names.push_back(kv.first);
     }
     for (const auto& name : names) {
         auto w = want.find(name);
         if (w == want.end()) {
-            std::lock_guard lock(reg().mut);
+            barch::lock_guard lock(reg().mut);
             auto& slot = reg().queues[name];
             if (slot.declared) {
                 slot.declared = false;
@@ -411,7 +412,7 @@ void reconcile() {
         }
         std::string err;
         const bool ok = apply_locked(name, w->second, err) != nullptr;
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         auto& slot = reg().queues[name];
         if (!ok && err != slot.apply_err)
             barch::err({err});                      // once, not once a tick
@@ -544,14 +545,14 @@ std::string target_space(const std::string& declared) {
 heap::vector<barch::functions::queue_entry> declarations_within(uint64_t max_age_ms) {
     bool stale = false;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         stale = !reg().declared_read
                 || std::chrono::steady_clock::now() - reg().read_at
                    >= std::chrono::milliseconds(max_age_ms);
     }
     if (stale)
         reconcile();
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     return reg().entries;
 }
 
@@ -559,12 +560,12 @@ heap::vector<barch::functions::queue_entry> declarations_within(uint64_t max_age
 bool find_declared(const std::string& name, barch::foreign::queue_spec& spec, std::string& err) {
     bool read = false;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         read = reg().declared_read;
     }
     if (!read)
         reconcile();
-    std::lock_guard lock(reg().mut);
+    barch::lock_guard lock(reg().mut);
     auto found = reg().declared.find(name);
     if (found == reg().declared.end()) {
         err = "no queue called '" + name + "' is declared under configuration:queues/";
@@ -1291,7 +1292,7 @@ bool parse_durability(const std::string& text, sync_policy& into) {
 void checkpoint_queues() {
     std::vector<std::pair<std::string, std::shared_ptr<queue>>> due;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         for (const auto& [name, q] : reg().queues)
             if (q.on_checkpoint)
                 due.emplace_back(name, q.file);
@@ -1325,7 +1326,7 @@ void sync_timer_queues() {
         return;
     std::vector<std::pair<std::string, std::shared_ptr<queue>>> due;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         for (const auto& [name, q] : reg().queues)
             if (q.on_timer)
                 due.emplace_back(name, q.file);
@@ -1413,7 +1414,7 @@ bool publish(const std::string& name, const std::string& data,
 uint64_t unsynced_of(const std::string& name) {
     std::shared_ptr<queue> file;
     {
-        std::lock_guard lock(reg().mut);
+        barch::lock_guard lock(reg().mut);
         auto found = reg().queues.find(name);
         if (found == reg().queues.end())
             return 0;           // not opened yet, so nothing written

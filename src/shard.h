@@ -472,20 +472,21 @@ namespace barch {
 
         struct foreign_flight {
             uint64_t generation{1};
-            enum class state { pending, cancelled, failed } state{state::pending};
-            std::string error{};
+            barch::mutex swig_mu{};
+            enum class state { pending, cancelled, failed } state BARCH_GUARDED_BY(swig_mu){state::pending};
+            std::string error BARCH_GUARDED_BY(swig_mu){};
             bool enqueued{false};
             bool owns_inflight{true};
-            std::mutex swig_mu{};
             std::condition_variable swig_cv{};
             uint32_t swig_waiters{0};
             uint32_t resp_pending{0};
-            bool finished{false};
+            bool finished BARCH_GUARDED_BY(swig_mu){false};
 
             /*
              * `finished`, `state` and `error` are the predicate a waiter blocks on,
              * and `swig_mu` is the mutex it blocks with - so they are written and
-             * read through these two and nowhere else. TODO 402.
+             * read through the functions below and nowhere else. TODO 402. The
+             * clang check holds every use to it - TODO 1148.
              *
              * Everything that settles a flight already holds the shard's write
              * latch. That is the order everywhere: the latch first, this mutex
@@ -493,15 +494,36 @@ namespace barch {
              * pair cannot cycle.
              */
 
-            /** settle the flight and wake whoever is waiting on it */
-            template <typename F>
-            void settle(F&& fn) {
+            /** settle the flight as it stands, and wake whoever is waiting on it */
+            void settle() {
                 {
-                    std::lock_guard<std::mutex> lk(swig_mu);
-                    fn();
+                    barch::lock_guard lk(swig_mu);
                     finished = true;
                 }
                 swig_cv.notify_all();
+            }
+            /** settle it as failed, saying why */
+            void settle_failed(std::string why) {
+                {
+                    barch::lock_guard lk(swig_mu);
+                    state = state::failed;
+                    error = std::move(why);
+                    finished = true;
+                }
+                swig_cv.notify_all();
+            }
+            /** settle it as cancelled, if it's still pending; true when it was */
+            bool cancel_if_pending() {
+                {
+                    barch::lock_guard lk(swig_mu);
+                    if (state != state::pending)
+                        return false;
+                    ++generation;
+                    state = state::cancelled;
+                    finished = true;
+                }
+                swig_cv.notify_all();
+                return true;
             }
 
             /** what a waiter or an eraser needs, read in one piece */
@@ -510,9 +532,10 @@ namespace barch {
                 bool failed{false};
                 bool cancelled{false};
                 std::string error{};
+                [[nodiscard]] bool pending() const { return !failed && !cancelled; }
             };
             settled look() {
-                std::lock_guard<std::mutex> lk(swig_mu);
+                barch::lock_guard lk(swig_mu);
                 return {finished, state == state::failed, state == state::cancelled, error};
             }
         };

@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "ids.h"
 
 #include <algorithm>
@@ -23,8 +24,8 @@ struct block {
 
 constexpr uint64_t max_step = 4096;
 
-std::mutex ids_mu;   // named for the unity build: function_sync.cpp has a `mu` - TODO 610
-heap::string_map<block> blocks;
+barch::mutex ids_mu;   // named for the unity build: function_sync.cpp has a `mu` - TODO 610
+heap::string_map<block> blocks BARCH_GUARDED_BY(ids_mu);
 
 std::string cache_key(const std::string& space, const std::string& name) {
     // a real NUL, not "\x00" in a literal, which appends nothing at all
@@ -54,7 +55,7 @@ bool reserve_ids(const key_space_ptr& space, const std::string& name,
         err = "no key space";
         return false;
     }
-    std::lock_guard<std::mutex> g(ids_mu);
+    barch::lock_guard g(ids_mu);
     block uncached;
     auto& have = cached ? blocks[cache_key(space->get_canonical_name(), name)] : uncached;
     if (!cached)
@@ -126,7 +127,7 @@ bool reserve_ids(const key_space_ptr& space, const std::string& name,
 }
 
 void forget_sequences(const std::string& space_name) {
-    std::lock_guard<std::mutex> g(ids_mu);
+    barch::lock_guard g(ids_mu);
     std::string prefix = space_name;
     prefix.push_back('\0');
     for (auto it = blocks.begin(); it != blocks.end();) {
@@ -138,7 +139,7 @@ void forget_sequences(const std::string& space_name) {
 }
 
 void forget_all_sequences() {
-    std::lock_guard<std::mutex> g(ids_mu);
+    barch::lock_guard g(ids_mu);
     blocks.clear();
 }
 
@@ -149,8 +150,8 @@ void forget_all_sequences() {
  * ms if it fills up. That's RFC 9562's "monotonic random", section 6.2 method 2.
  */
 namespace {
-std::mutex uuid_mu;
-uuid_sequence uuid_last;
+barch::mutex uuid_mu;
+uuid_sequence uuid_last BARCH_GUARDED_BY(uuid_mu);
 
 void advance_uuid_sequence(uuid_sequence& last, uint64_t ms, uint64_t r1, uint64_t r2) {
     constexpr uint64_t ms_mask = (1ull << 48) - 1;
@@ -199,7 +200,7 @@ void ordered_uuid_bytes(uint8_t out[16]) {
     const auto ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const uint64_t r1 = random(), r2 = random();
-    std::lock_guard<std::mutex> g(uuid_mu);
+    barch::lock_guard g(uuid_mu);
     next_uuid_bytes(uuid_last, ms, r1, r2, out);
 }
 

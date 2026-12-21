@@ -151,10 +151,10 @@ namespace barch {
         std::atomic<uint32_t> foreign_inflight{0};
         std::shared_ptr<foreign::sql_backend> sql{};
 
-        std::mutex fake_mu{};
-        std::unordered_map<std::string, std::string> fake_source{};
-        bool fake_fail{false};
-        uint64_t fake_delay_ms{0};
+        barch::mutex fake_mu{};
+        std::unordered_map<std::string, std::string> fake_source BARCH_GUARDED_BY(fake_mu){};
+        bool fake_fail BARCH_GUARDED_BY(fake_mu){false};
+        uint64_t fake_delay_ms BARCH_GUARDED_BY(fake_mu){0};
         std::atomic<uint64_t> fake_queries{0};
 
         [[nodiscard]] bool has_foreign() const { return opt_foreign != foreign_kind::off; }
@@ -191,8 +191,8 @@ namespace barch {
          */
         std::shared_ptr<aof::log> change_log{};
         // TODO 610, 615 - see attach_raft
-        mutable std::mutex raft_lock{};
-        std::vector<cluster::binding_ptr> shard_raft{};     // one per shard
+        mutable barch::mutex raft_lock{};
+        std::vector<cluster::binding_ptr> shard_raft BARCH_GUARDED_BY(raft_lock){};     // one per shard
         std::atomic<bool> raft_on{false};
         // TODO 519 - handed to every shard as it's built
         std::shared_ptr<abstract_shard::cross_shard_state> cross_shard =
@@ -379,12 +379,12 @@ namespace barch {
         class log_run {
         public:
             explicit log_run(const key_space& ks) : ks(ks) {
-                std::lock_guard l(ks.log_runs_lock);
+                barch::lock_guard l(ks.log_runs_lock);
                 ks.log_runners.push_back(std::this_thread::get_id());
             }
             ~log_run() {
                 {
-                    std::lock_guard l(ks.log_runs_lock);
+                    barch::lock_guard l(ks.log_runs_lock);
                     // one of this thread's, which may have more than one
                     auto& r = ks.log_runners;
                     for (size_t i = r.size(); i-- > 0;) {
@@ -409,7 +409,7 @@ namespace barch {
         /** whether any shard is in a transaction (BEGIN without COMMIT or ROLLBACK) - TODO 677 */
         [[nodiscard]] bool in_transaction() const;
         [[nodiscard]] bool log_run_under_way() const {
-            std::lock_guard l(log_runs_lock);
+            barch::lock_guard l(log_runs_lock);
             for (const auto& t : log_runners)
                 if (t != std::this_thread::get_id())
                     return true;
@@ -468,8 +468,8 @@ namespace barch {
         // A thread looks in its own lane first, then in the others, so what one thread
         // gave back is there for all of them. The count and the bytes are for all lanes.
         struct overlay_lane {
-            std::mutex mu;
-            heap::vector<key_space_ptr> idle;
+            barch::mutex mu;
+            heap::vector<key_space_ptr> idle BARCH_GUARDED_BY(mu);
             // so two lanes' locks are never on one cache line. Not alignas: that makes
             // key_space over aligned, and not every allocator of one honours it
             char apart[64];
@@ -485,7 +485,7 @@ namespace barch {
         mutable std::condition_variable tx_settled;
         /** a run from the log is under way on this thread - TODO 682 */
         [[nodiscard]] bool log_run_here() const {
-            std::lock_guard l(log_runs_lock);
+            barch::lock_guard l(log_runs_lock);
             for (const auto& t : log_runners)
                 if (t == std::this_thread::get_id())
                     return true;
@@ -493,20 +493,23 @@ namespace barch {
         }
         /** until no other thread has one under way; this thread's own can't finish while it waits */
         void wait_log_runs() const {
-            std::unique_lock l(log_runs_lock);
-            log_runs_done.wait(l, [this] {
+            barch::unique_lock l(log_runs_lock);
+            // the wait spelled out: the analysis can't see into a predicate
+            for (;;) {
+                bool others = false;
                 for (const auto& t : log_runners)
-                    if (t != std::this_thread::get_id())
-                        return false;
-                return true;
-            });
+                    others = others || t != std::this_thread::get_id();
+                if (!others)
+                    return;
+                log_runs_done.wait(l.std_lock());
+            }
         }
     private:
-        mutable std::mutex log_runs_lock;
+        mutable barch::mutex log_runs_lock;
         mutable std::condition_variable log_runs_done;
         // the thread of each run under way, under log_runs_lock: commits on different
         // shards run at once - TODO 775
-        mutable heap::vector<std::thread::id> log_runners;
+        mutable heap::vector<std::thread::id> log_runners BARCH_GUARDED_BY(log_runs_lock);
     public:
         const heap::vector<shard_ptr>& get_shards() ;
         size_t get_shard_index(const char* key, size_t key_len);

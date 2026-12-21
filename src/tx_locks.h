@@ -3,6 +3,7 @@
 // Key locks for pessimistic transactions, BEGINTX PESSIMISTIC - TODO 719. See
 // docs/TRANSACTIONS.md, "Pessimistic transactions".
 //
+#include "thread_safety.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -170,15 +171,15 @@ namespace barch {
         // the holder in the way of `owner` taking `e`, or empty
         static std::string in_way(const entry& e, const std::string& owner, bool exclusive);
         // in_way for `key`, a span another transaction holds over it included when exclusive
-        std::string blocker(const std::string& key, const std::string& owner, bool exclusive) const;
+        std::string blocker(const std::string& key, const std::string& owner, bool exclusive) const BARCH_REQUIRES(m);
         // the first key in `s` another transaction holds exclusively, and its holder
-        std::pair<std::string, std::string> span_blocker(const span& s, const std::string& owner) const;
+        std::pair<std::string, std::string> span_blocker(const span& s, const std::string& owner) const BARCH_REQUIRES(m);
         // every holder in the way, for following waits
         static std::vector<std::string> all_in_way(const entry& e, const std::string& owner, bool exclusive);
         // the others waiting to write `key`, which a new shared lock waits behind - TODO 869
-        std::vector<std::string> writers_waiting(const std::string& key, const std::string& owner) const;
+        std::vector<std::string> writers_waiting(const std::string& key, const std::string& owner) const BARCH_REQUIRES(m);
         // `other` is a parked session waiting to write `key`
-        bool parked_writer(const std::string& other, const std::string& key) const;
+        bool parked_writer(const std::string& other, const std::string& key) const BARCH_REQUIRES(m);
         /*
          * What each waiting transaction waits for - TODO 724. A transaction waits for one
          * lock at a time, since a command takes its keys one after another.
@@ -189,30 +190,30 @@ namespace barch {
             bool span{false};       // a span's, which doesn't wait behind writers
             bool parked{false};     // a session parked on it, not a thread waiting in take
         };
-        std::map<std::string, wait> waits;
+        std::map<std::string, wait> waits BARCH_GUARDED_BY(m);
         /*
          * `owner` no longer waiting, and a write it waited for noted in `writer_left`.
          * True when that was a write, which readers may wait behind.
          */
-        bool unwait(const std::string& owner);
+        bool unwait(const std::string& owner) BARCH_REQUIRES(m);
         /*
          * keys a waiting writer gave up on, which readers behind it may have parked on:
          * woken by the next release or stop_waiting - TODO 869
          */
-        std::set<std::string> writer_left;
+        std::set<std::string> writer_left BARCH_GUARDED_BY(m);
         // the ring `owner` waiting would close, from the first holder on; empty when none
-        std::vector<std::string> ring_through(const std::string& owner) const;
-        mutable std::mutex m;
+        std::vector<std::string> ring_through(const std::string& owner) const BARCH_REQUIRES(m);
+        mutable barch::mutex m;
         std::condition_variable freed;
-        std::map<std::string, entry> held;
-        std::map<std::string, std::vector<span>> spans;     // owner -> its spans - TODO 749
-        size_t span_count{0};
+        std::map<std::string, entry> held BARCH_GUARDED_BY(m);
+        std::map<std::string, std::vector<span>> spans BARCH_GUARDED_BY(m);     // owner -> its spans - TODO 749
+        size_t span_count BARCH_GUARDED_BY(m){0};
         /*
          * keys someone was told a span holds, which may have parked on them: woken when a
          * span goes, since the span's owner never locked them by name - TODO 749
          */
-        mutable std::set<std::string> span_blocked;
-        void counted() { count.store(held.size() + span_count, std::memory_order_release); }
+        mutable std::set<std::string> span_blocked BARCH_GUARDED_BY(m);
+        void counted() BARCH_REQUIRES(m) { count.store(held.size() + span_count, std::memory_order_release); }
         std::atomic<size_t> count{0};
     };
 }

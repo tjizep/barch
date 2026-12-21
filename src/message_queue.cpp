@@ -131,6 +131,7 @@ namespace barch::mq {
         : path(path), policy(sync),
           max_attempts(max_attempts ? max_attempts : 1),
           file(std::make_unique<queue_file>(path, sync)) {
+        barch::lock_guard lock(mut);    // nothing else has it yet; the analysis wants it held
         /*
          * Carry on from the highest sequence in the file rather than storing the
          * next one anywhere else. Markers count too, which is what keeps a queue
@@ -160,7 +161,7 @@ namespace barch::mq {
         std::string why;
         std::unordered_map<uint64_t, uint32_t> started_of;
         try {
-            file->for_each([&](const uint8_t* d, uint32_t n) {
+            file->for_each([&](const uint8_t* d, uint32_t n) BARCH_REQUIRES(mut) {
                 message m;
                 marker k;
                 switch (classify(d, n, m, k)) {
@@ -272,12 +273,12 @@ namespace barch::mq {
     }
 
     void queue::set_max_attempts(uint32_t n) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         max_attempts = n ? n : 1;
     }
 
     void queue::set_policy(sync_policy sync) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         if (sync.when == policy.when && sync.bytes == policy.bytes)
             return;
         // what's written so far goes down under the old policy, then the new
@@ -298,14 +299,14 @@ namespace barch::mq {
     }
 
     void queue::started(const message& m) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         const auto at = attempts.find(m.sequence);
         append_marker_locked(m.sequence, (at == attempts.end() ? 0 : at->second) + 1);
     }
 
     uint64_t queue::publish(const std::string& data) {
         std::vector<uint8_t> buffer;
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         const uint64_t seq = sequence++;
         encode(seq, data, buffer);
         file->add(buffer);
@@ -355,12 +356,12 @@ namespace barch::mq {
     }
 
     bool queue::peek(message& into) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return peek_locked(into);
     }
 
     bool queue::peek_batch(std::vector<message>& into, uint32_t limit) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         into.clear();
         message head;
         if (!peek_locked(head))
@@ -372,7 +373,7 @@ namespace barch::mq {
         // peek_locked left the head message as the file's first record
         bool first = true;
         try {
-            file->for_each([&](const uint8_t* d, uint32_t n) {
+            file->for_each([&](const uint8_t* d, uint32_t n) BARCH_REQUIRES(mut) {
                 if (first) {
                     first = false;
                     return true;
@@ -400,7 +401,7 @@ namespace barch::mq {
     }
 
     void queue::batch_failed(uint64_t last) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         singly_through = std::max(singly_through, last);
     }
 
@@ -414,18 +415,18 @@ namespace barch::mq {
     }
 
     void queue::remove() {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         remove_locked();
     }
 
     void queue::remove(uint32_t n) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         for (uint32_t i = 0; i < n && file->size() > markers; ++i)
             remove_locked();
     }
 
     bool queue::failed(const message& m) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         const uint32_t tried = ++attempts[m.sequence];
         if (tried < max_attempts)
             return false;               // leave it where it is for the next go
@@ -440,17 +441,17 @@ namespace barch::mq {
     }
 
     void queue::sync() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         file->sync();
     }
 
     uint64_t queue::removal_mark() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return file->removal_mark();
     }
 
     void queue::checkpoint(uint64_t mark) {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         // adds go down first: a removal that sticks must not leave a hole
         // where a message it made room for was never written
         file->sync();
@@ -461,32 +462,32 @@ namespace barch::mq {
     }
 
     uint32_t queue::size() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return file->size() - markers;          // messages, not markers - TODO 511
     }
 
     bool queue::empty() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return file->size() == markers;
     }
 
     uint64_t queue::file_bytes() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return file->file_bytes();
     }
 
     uint64_t queue::unsynced_bytes() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return file->unsynced_bytes();
     }
 
     uint32_t queue::dead_size() const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         return dead ? dead->size() : 0;
     }
 
     bool queue::peek_dead(message& into) const {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         if (!dead)
             return false;
         std::vector<uint8_t> raw;
@@ -496,7 +497,7 @@ namespace barch::mq {
     }
 
     void queue::remove_dead() {
-        std::lock_guard lock(mut);
+        barch::lock_guard lock(mut);
         if (dead)
             dead->remove();
     }

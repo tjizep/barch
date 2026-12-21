@@ -72,14 +72,14 @@ static int reply_after_wait(caller& call, art::value_type key, bool as_exists, b
             --fl->resp_pending;
         if (dec_resp && statistics::foreign_waiters > 0)
             --statistics::foreign_waiters;
-        if (fl && fl->state == shard::foreign_flight::state::failed) {
-            maybe_erase(t, kstr, fl);
-            return;
-        }
         maybe_erase(t, kstr, fl);
     });
-    if (fl && fl->state == shard::foreign_flight::state::failed)
-        return call.push_error(fl->error.empty() ? "FOREIGN failed" : fl->error.c_str());
+    // read under swig_mu: fail_foreign can set the error again meanwhile - TODO 1148
+    if (fl) {
+        const auto st = fl->look();
+        if (st.failed)
+            return call.push_error(st.error.empty() ? "FOREIGN failed" : st.error.c_str());
+    }
 
     int r = call.ok();
     bool found = store.search(key, [&](const art::node_ptr& n) {
@@ -128,33 +128,35 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
     shard_ptr wake;
     try {
     store.with_key_write(key, [&](const shard_ptr& t) {
-        auto finish = [&](auto&& fn) {
-            fl->settle(fn);
+        // settle as it stands, or as failed when `why` is given
+        auto finish = [&](const std::string* why = nullptr) {
+            if (why)
+                fl->settle_failed(*why);
+            else
+                fl->settle();
             release_inflight(space, *fl);
             maybe_erase(t, kstr, fl);
             wake = t;
         };
-        auto keep = [] {}; // settled as it stands, nothing to change
-        if (fl->generation != generation || fl->state == shard::foreign_flight::state::cancelled) {
+        const auto st = fl->look();
+        if (fl->generation != generation || st.cancelled) {
             ++statistics::foreign_cancelled;
-            finish(keep);
+            finish();
             return;
         }
-        if (fl->state == shard::foreign_flight::state::failed) {
-            finish(keep);
+        if (st.failed) {
+            finish();
             return;
         }
         auto leaf = t->raw_leaf(key);
         if (leaf_stops_fetch(leaf)) {
-            finish(keep);
+            finish();
             return;
         }
         if (res.status == result::status::error) {
             ++statistics::foreign_errors;
-            finish([&] {
-                fl->state = shard::foreign_flight::state::failed;
-                fl->error = res.payload.empty() ? "FOREIGN failed" : res.payload;
-            });
+            const std::string why = res.payload.empty() ? "FOREIGN failed" : res.payload;
+            finish(&why);
             return;
         }
         if (res.status == result::status::missing) {
@@ -176,7 +178,7 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
             // replicated by the shard itself, as every write is - TODO 498
             t->opt_rpc_insert(opts, key, art::value_type{res.payload}, true, [](const art::node_ptr&) {});
         }
-        finish(keep);
+        finish();
     });
     if (wake) {
         /*
@@ -201,10 +203,7 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
     } catch (const std::exception& e) {
         // the lambda threw, so the write latch is gone and this is the one settle
         // that does not have it. See TODO 402 on what that still leaves open.
-        fl->settle([&] {
-            fl->state = shard::foreign_flight::state::failed;
-            fl->error = e.what();
-        });
+        fl->settle_failed(e.what());
         release_inflight(space, *fl);
         barch::err({"foreign write-back", space->get_canonical_name(), e.what()});
     }
@@ -266,12 +265,12 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
             return;
         auto it = as_shard(t)->flights.find(kstr);
         if (it != as_shard(t)->flights.end()) {
-            if (it->second->state == shard::foreign_flight::state::failed) {
+            const auto st = it->second->look();
+            if (st.failed) {
                 fl = it->second;
                 return;
             }
-            if (it->second->state == shard::foreign_flight::state::pending
-                && !it->second->finished) {
+            if (st.pending() && !st.finished) {
                 fl = it->second;
                 ++statistics::foreign_coalesced;
             }
@@ -346,9 +345,10 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
     // SWIG: enqueue here (no session race) and wait
     bool finished = false;
     {
-        std::unique_lock lk(fl->swig_mu);
-        fl->swig_cv.wait_for(lk, std::chrono::milliseconds(space->waiter_timeout_ms()),
-                             [&] { return fl->finished; });
+        barch::unique_lock lk(fl->swig_mu);
+        // the wait spelled out: the analysis can't see into a predicate
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(space->waiter_timeout_ms());
+        while (!fl->finished && fl->swig_cv.wait_until(lk.std_lock(), until) == std::cv_status::no_timeout) {}
         finished = fl->finished;
     }
     store.with_key_write(key, [&](const shard_ptr& t) {
@@ -390,14 +390,14 @@ static join_handle start_or_join(const key_space_ptr& space, art::value_type key
             return;
         auto it = as_shard(t)->flights.find(h.kstr);
         if (it != as_shard(t)->flights.end()) {
-            if (it->second->state == shard::foreign_flight::state::failed) {
+            const auto st = it->second->look();
+            if (st.failed) {
                 h.fl = it->second;
                 h.status = join_handle::status::failed;
-                h.error = it->second->error.empty() ? "FOREIGN failed" : it->second->error;
+                h.error = st.error.empty() ? "FOREIGN failed" : st.error;
                 return;
             }
-            if (it->second->state == shard::foreign_flight::state::pending
-                && !it->second->finished) {
+            if (st.pending() && !st.finished) {
                 h.fl = it->second;
                 ++statistics::foreign_coalesced;
             }
@@ -471,9 +471,9 @@ bool fetch_now(const key_space_ptr& space, art::value_type key, std::string& err
     bool finished = false;
     std::string flight_error;
     {
-        std::unique_lock lk(h.fl->swig_mu);
-        h.fl->swig_cv.wait_for(lk, std::chrono::milliseconds(space->waiter_timeout_ms()),
-                               [&] { return h.fl->finished; });
+        barch::unique_lock lk(h.fl->swig_mu);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(space->waiter_timeout_ms());
+        while (!h.fl->finished && h.fl->swig_cv.wait_until(lk.std_lock(), until) == std::cv_status::no_timeout) {}
         finished = h.fl->finished;
         flight_error = h.fl->error;
     }
@@ -510,9 +510,9 @@ static int wait_joins(caller& call, const key_space_ptr& space, std::vector<join
         if (left < 0) left = 0;
         shard::foreign_flight::settled st;
         {
-            std::unique_lock lk(h.fl->swig_mu);
-            h.fl->swig_cv.wait_for(lk, std::chrono::milliseconds(left),
-                                   [&] { return h.fl->finished; });
+            barch::unique_lock lk(h.fl->swig_mu);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(left);
+            while (!h.fl->finished && h.fl->swig_cv.wait_until(lk.std_lock(), until) == std::cv_status::no_timeout) {}
             st = {h.fl->finished, h.fl->state == shard::foreign_flight::state::failed,
                   h.fl->state == shard::foreign_flight::state::cancelled, h.fl->error};
         }
@@ -636,9 +636,9 @@ void kick(const key_space_ptr& space, const std::string& kstr) {
             return;
         auto fl = it->second;
         auto leaf = t->raw_leaf(key);
-        if (leaf_stops_fetch(leaf) || fl->state == shard::foreign_flight::state::failed
-            || fl->state == shard::foreign_flight::state::cancelled) {
-            fl->settle([] {});
+        const auto st = fl->look();
+        if (leaf_stops_fetch(leaf) || !st.pending()) {
+            fl->settle();
             t->call_unblock(kstr);
             release_inflight(space, *fl);
             maybe_erase(t, kstr, fl);
@@ -646,7 +646,7 @@ void kick(const key_space_ptr& space, const std::string& kstr) {
         }
         if (fl->enqueued)
             return;
-        if (fl->state == shard::foreign_flight::state::pending) {
+        if (st.pending()) {
             fl->enqueued = true;
             start_gen = fl->generation;
             start_fl = fl;
@@ -672,7 +672,7 @@ int FAKE(caller& call, const arg_t& argv) {
         auto converted = call.kspace()->encode_key(argv[3]);
         std::string k = key_bytes(converted.get_value());
         std::string v = argv[4].to_string();
-        std::lock_guard lk(space->fake_mu);
+        barch::lock_guard lk(space->fake_mu);
         space->fake_source[k] = std::move(v);
         return call.push_simple("OK");
     }
@@ -680,14 +680,14 @@ int FAKE(caller& call, const arg_t& argv) {
         if (argv.size() != 4) return call.wrong_arity();
         auto converted = call.kspace()->encode_key(argv[3]);
         std::string k = key_bytes(converted.get_value());
-        std::lock_guard lk(space->fake_mu);
+        barch::lock_guard lk(space->fake_mu);
         space->fake_source.erase(k);
         return call.push_simple("OK");
     }
     if (sub == "FAIL") {
         if (argv.size() != 4) return call.wrong_arity();
         std::string on = argv[3].to_string();
-        std::lock_guard lk(space->fake_mu);
+        barch::lock_guard lk(space->fake_mu);
         space->fake_fail = (on == "ON" || on == "on" || on == "1");
         return call.push_simple("OK");
     }
@@ -695,7 +695,7 @@ int FAKE(caller& call, const arg_t& argv) {
         if (argv.size() != 4) return call.wrong_arity();
         uint64_t ms = 0;
         conversion::to(argv[3], ms);
-        std::lock_guard lk(space->fake_mu);
+        barch::lock_guard lk(space->fake_mu);
         space->fake_delay_ms = ms;
         return call.push_simple("OK");
     }
@@ -714,7 +714,7 @@ int FAKE(caller& call, const arg_t& argv) {
     }
     if (sub == "RESET") {
         if (argv.size() != 3) return call.wrong_arity();
-        std::lock_guard lk(space->fake_mu);
+        barch::lock_guard lk(space->fake_mu);
         space->fake_source.clear();
         space->fake_fail = false;
         space->fake_delay_ms = 0;

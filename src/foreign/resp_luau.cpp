@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "resp_luau.h"
 
 #include "driver.h"
@@ -240,11 +241,11 @@ int finish(lua_State* L, int) {
 }
 
 struct wait_box {
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    bool done{false};
-    std::vector<Variable> replies;
-    std::string err;
+    bool done BARCH_GUARDED_BY(mu){false};
+    std::vector<Variable> replies BARCH_GUARDED_BY(mu);
+    std::string err BARCH_GUARDED_BY(mu);
 };
 
 int exchange(lua_State* L, const handle* h, std::vector<command> cmds, bool single) {
@@ -283,15 +284,16 @@ int exchange(lua_State* L, const handle* h, std::vector<command> cmds, bool sing
     barch::resp_client::run(h->ep, set, std::move(cmds),
         [box](std::vector<Variable> replies, std::string err) {
             {
-                std::lock_guard<std::mutex> lk(box->mu);
+                barch::lock_guard lk(box->mu);
                 box->replies = std::move(replies);
                 box->err = std::move(err);
                 box->done = true;
             }
             box->cv.notify_one();
         });
-    std::unique_lock<std::mutex> lk(box->mu);
-    box->cv.wait(lk, [&] { return box->done; });
+    barch::unique_lock lk(box->mu);
+    while (!box->done)
+        box->cv.wait(lk.std_lock());
     auto replies = std::move(box->replies);
     auto err = std::move(box->err);
     lk.unlock();

@@ -4,6 +4,7 @@
 #ifndef BARCH_AOF_LOG_H
 #define BARCH_AOF_LOG_H
 
+#include "thread_safety.h"
 #include "aof_record.h"
 #include "queue_file.h"
 
@@ -61,24 +62,24 @@ namespace barch::aof {
      * TODO 355.
      */
     class log {
-        mutable std::mutex mut;
+        mutable barch::mutex mut;
         /*
          * A sync runs outside mut, so appends go on while it waits on the device, and
          * one sync covers everyone who has appended by the time it starts - TODO 775.
          * All under mut: whether one is running, and how many have begun and finished.
          */
-        mutable bool syncing{false};
-        mutable uint64_t syncs_begun{0};
-        mutable uint64_t syncs_done{0};
+        mutable bool syncing BARCH_GUARDED_BY(mut){false};
+        mutable uint64_t syncs_begun BARCH_GUARDED_BY(mut){0};
+        mutable uint64_t syncs_done BARCH_GUARDED_BY(mut){0};
         mutable std::condition_variable sync_finished;
-        void sync_locked(std::unique_lock<std::mutex>& lock) const;
+        void sync_locked(barch::unique_lock& lock) const BARCH_REQUIRES(mut);
         /*
          * A replay walks the file outside mut - TODO 779. Under mut: whether one is
          * walking it, so anything that would change the file meanwhile is refused.
          */
-        mutable bool replaying{false};
+        mutable bool replaying BARCH_GUARDED_BY(mut){false};
         /** throws std::logic_error while a replay runs. Wants mut held */
-        void not_replaying_locked(const char* what) const;
+        void not_replaying_locked(const char* what) const BARCH_REQUIRES(mut);
 
     public:
         /** syncs run by sync() and sync_pending(), over every log - TODO 775 */
@@ -239,7 +240,7 @@ namespace barch::aof {
          * the newest checkpoint. 0 until `ensure_identity` has run.
          */
         [[nodiscard]] uint64_t id() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return ident;
         }
         /**
@@ -257,7 +258,7 @@ namespace barch::aof {
 
         /** what the newest checkpoint covers: every shard file holds that much */
         [[nodiscard]] uint64_t covered_through() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return covered;
         }
 
@@ -319,51 +320,54 @@ namespace barch::aof {
          * `why` says what was wrong, `at_sequence` is the last good record and
          * `records` is how many were dropped.
          */
-        [[nodiscard]] const outcome& cut_at_open() const { return opened; }
+        [[nodiscard]] outcome cut_at_open() const {
+            barch::lock_guard lock(mut);
+            return opened;
+        }
 
         // these read state an appending thread is changing, so they take the
         // same lock rather than being cheap and wrong
         [[nodiscard]] uint64_t next_sequence() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return sequence;
         }
         [[nodiscard]] uint32_t records() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return queue->size();
         }
         [[nodiscard]] uint64_t file_bytes() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return queue->file_bytes();
         }
         /** room reservations are holding, and room nobody has used yet (held included) */
         [[nodiscard]] uint64_t held_bytes() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return queue->held_bytes();
         }
         [[nodiscard]] uint64_t free_bytes() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return queue->file_bytes() - queue->used_bytes();
         }
         [[nodiscard]] uint64_t unsynced_bytes() const {
-            std::lock_guard lock(mut);
+            barch::lock_guard lock(mut);
             return queue->unsynced_bytes();
         }
 
     private:
-        std::unique_ptr<queue_file> queue;
+        std::unique_ptr<queue_file> queue BARCH_GUARDED_BY(mut);
         /** the reservation appends on this thread draw on, if any */
         static thread_local reservation* active;
-        uint64_t sequence{1};
+        uint64_t sequence BARCH_GUARDED_BY(mut){1};
         // a broken file is reported once, not on every refused append - TODO 499
-        bool said_broken{false};
+        bool said_broken BARCH_GUARDED_BY(mut){false};
         // the newest record in the file. Not sequence - 1: a refused append uses
         // up its number without writing anything - TODO 499
-        uint64_t last_added{0};
-        outcome opened{};
+        uint64_t last_added BARCH_GUARDED_BY(mut){0};
+        outcome opened BARCH_GUARDED_BY(mut){};
         /** what the newest checkpoint covers; a checkpoint never covers less - TODO 479 */
-        uint64_t covered{0};
+        uint64_t covered BARCH_GUARDED_BY(mut){0};
         /** see id() - TODO 520 */
-        uint64_t ident{0};
+        uint64_t ident BARCH_GUARDED_BY(mut){0};
 
         /**
          * The newest record each shard has in the log, the newest clear (which
@@ -371,9 +375,9 @@ namespace barch::aof {
          * TODO 484. Found by walking the file as it opens, then kept as records
          * are appended.
          */
-        std::vector<uint64_t> last_by_shard{};
-        uint64_t last_clear{0};
-        uint64_t last_data{0};
+        std::vector<uint64_t> last_by_shard BARCH_GUARDED_BY(mut){};
+        uint64_t last_clear BARCH_GUARDED_BY(mut){0};
+        uint64_t last_data BARCH_GUARDED_BY(mut){0};
         /**
          * The newest record written at each shard count. A record from another
          * count names a shard by that count's numbering, and a replay routes it
@@ -381,12 +385,12 @@ namespace barch::aof {
          * has it. While one is past the newest checkpoint, checkpoint_saved
          * makes no progress; SAVE still does.
          */
-        std::map<uint32_t, uint64_t> last_by_count{};
+        std::map<uint32_t, uint64_t> last_by_count BARCH_GUARDED_BY(mut){};
 
         /** all of these want `mut` already held */
-        uint64_t append_locked(record& r);
-        void note_locked(const record& r);
-        uint64_t checkpoint_locked(const std::string& space, uint64_t covers);
+        uint64_t append_locked(record& r) BARCH_REQUIRES(mut);
+        void note_locked(const record& r) BARCH_REQUIRES(mut);
+        uint64_t checkpoint_locked(const std::string& space, uint64_t covers) BARCH_REQUIRES(mut);
         /**
          * The last checkpoint, and how the walk ended.
          *
@@ -405,7 +409,7 @@ namespace barch::aof {
             uint64_t highest_sequence{0};
             uint64_t ident{0};          // the last checkpoint's, 0 when it has none
         };
-        [[nodiscard]] scan scan_locked() const;
+        [[nodiscard]] scan scan_locked() const BARCH_REQUIRES(mut);
     };
 }
 

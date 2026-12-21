@@ -1,6 +1,7 @@
 //
 // What the rest of barch sees of clustering - TODO 610.
 //
+#include "thread_safety.h"
 #include "cluster_hooks.h"
 #include "abstract_shard.h"
 #include "key_space.h"
@@ -209,8 +210,8 @@ namespace barch::cluster {
     }
 
     namespace {
-        std::mutex shard_counts_lock;
-        std::map<std::string, size_t>& shard_counts() {
+        barch::mutex shard_counts_lock;
+        std::map<std::string, size_t>& shard_counts() BARCH_REQUIRES(shard_counts_lock) {
             static std::map<std::string, size_t> m;
             return m;
         }
@@ -433,12 +434,12 @@ namespace barch::cluster {
     }
 
     void set_space_shards(const std::string& space, size_t shards) {
-        std::lock_guard l(shard_counts_lock);
+        barch::lock_guard l(shard_counts_lock);
         shard_counts()[space] = shards;
     }
 
     size_t space_shards(const std::string& space) {
-        std::lock_guard l(shard_counts_lock);
+        barch::lock_guard l(shard_counts_lock);
         const auto i = shard_counts().find(space);
         return i == shard_counts().end() ? 0 : i->second;
     }

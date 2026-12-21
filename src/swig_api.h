@@ -4,6 +4,11 @@
 
 #ifndef SWIG_API_H
 #define SWIG_API_H
+#include "thread_safety.h"
+#ifdef SWIG
+// SWIG reads this header without the include above
+#define BARCH_GUARDED_BY(x)
+#endif
 #include "rpc_caller.h"
 #include <memory>
 #include <string>
@@ -287,10 +292,10 @@ public:
     bool save();
     std::vector<Value> call(const std::string &method, const std::vector<Value> &args);
 protected:
-    mutable std::vector<std::string> params {};
-    mutable std::vector<Value> result{};
-    mutable rpc_caller sc{};
-    mutable std::mutex lock{};
+    mutable barch::mutex lock{};
+    mutable std::vector<std::string> params BARCH_GUARDED_BY(lock){};
+    mutable std::vector<Value> result BARCH_GUARDED_BY(lock){};
+    mutable rpc_caller sc BARCH_GUARDED_BY(lock){};
     std::shared_ptr<function_map> barch_functions = functions_by_name();
 };
 

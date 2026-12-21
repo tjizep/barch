@@ -4,6 +4,7 @@
 #ifndef BARCH_MESSAGE_QUEUE_H
 #define BARCH_MESSAGE_QUEUE_H
 
+#include "thread_safety.h"
 #include "configuration.h"
 #include "queue_file.h"
 
@@ -111,7 +112,7 @@ namespace barch::mq {
      * `each` would be a promise barch could not keep.
      */
     class queue {
-        mutable std::mutex mut;
+        mutable barch::mutex mut;
 
     public:
         /** how many times a message is handed over before it is dead lettered */
@@ -214,29 +215,29 @@ namespace barch::mq {
         [[nodiscard]] const std::string& where() const { return path; }
 
     private:
-        std::string path;
-        sync_policy policy{};
-        uint32_t max_attempts{default_max_attempts};
-        std::unique_ptr<queue_file> file;
-        mutable std::unique_ptr<queue_file> dead;   // made on first use
-        uint64_t sequence{1};
+        std::string path;           // set once, by the constructor
+        sync_policy policy BARCH_GUARDED_BY(mut){};
+        uint32_t max_attempts BARCH_GUARDED_BY(mut){default_max_attempts};
+        std::unique_ptr<queue_file> file BARCH_GUARDED_BY(mut);
+        mutable std::unique_ptr<queue_file> dead BARCH_GUARDED_BY(mut);   // made on first use
+        uint64_t sequence BARCH_GUARDED_BY(mut){1};
         /** sequence -> attempts so far, only for messages still in the queue */
-        std::unordered_map<uint64_t, uint32_t> attempts;
+        std::unordered_map<uint64_t, uint32_t> attempts BARCH_GUARDED_BY(mut);
         /** how many records in `file` are markers rather than messages */
-        uint32_t markers{0};
+        uint32_t markers BARCH_GUARDED_BY(mut){0};
         /** messages up to this sequence go out one at a time - TODO 1011 */
-        uint64_t singly_through{0};
+        uint64_t singly_through BARCH_GUARDED_BY(mut){0};
 
         /** all of these want `mut` held */
-        queue_file& dead_file() const;
-        [[nodiscard]] bool peek_locked(message& into);
-        void remove_locked();
-        void append_marker_locked(uint64_t about, uint32_t started);
+        queue_file& dead_file() const BARCH_REQUIRES(mut);
+        [[nodiscard]] bool peek_locked(message& into) BARCH_REQUIRES(mut);
+        void remove_locked() BARCH_REQUIRES(mut);
+        void append_marker_locked(uint64_t about, uint32_t started) BARCH_REQUIRES(mut);
         /** markers at the head, all but a last one that holds the sequence */
-        void skip_markers_locked();
+        void skip_markers_locked() BARCH_REQUIRES(mut);
         /** the head, leaving a marker behind when it's the last record */
-        void drop_head_locked();
-        void dead_letter_locked(const message& m, uint32_t tried, const char* why);
+        void drop_head_locked() BARCH_REQUIRES(mut);
+        void dead_letter_locked(const message& m, uint32_t tried, const char* why) BARCH_REQUIRES(mut);
     };
 
     /**

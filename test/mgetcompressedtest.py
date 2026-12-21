@@ -47,6 +47,11 @@ def main():
             scale.wait_for_port(PORT, proc=proc)
             with redis.Redis(host="127.0.0.1", port=PORT, socket_timeout=None, retry=None) as r:
                 r.config_set("compression", "zstd")
+                # With compression on and no eviction policy, each maintenance tick
+                # compresses cold keys. A key it reached first makes COMPRESS answer
+                # 0, which failed this under TSan - TODO 1151. volatile-ttl turns
+                # that pass off and evicts nothing here: no key has a TTL.
+                r.config_set("maxmemory-policy", "volatile-ttl")
                 # COMPRESS answers 0 while the dictionary trains, so train it first.
                 # Training takes about 512,000 bytes of samples
                 for i in range(300):

@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "repo_library.h"
 #include "scratch_container.h"
 
@@ -394,8 +395,8 @@ std::string switch_pins(const std::string& app, const pins& want, std::string& p
 }
 
 namespace {
-std::mutex holds_mu;
-std::unordered_map<uint64_t, uint64_t> holds;
+barch::mutex holds_mu;
+std::unordered_map<uint64_t, uint64_t> holds BARCH_GUARDED_BY(holds_mu);
 }
 
 void pinset_hold::take(uint64_t want) {
@@ -404,7 +405,7 @@ void pinset_hold::take(uint64_t want) {
     release();
     if (!want)
         return;
-    std::lock_guard<std::mutex> g(holds_mu);
+    barch::lock_guard g(holds_mu);
     ++holds[want];
     id = want;
 }
@@ -412,7 +413,7 @@ void pinset_hold::take(uint64_t want) {
 void pinset_hold::release() {
     if (!id)
         return;
-    std::lock_guard<std::mutex> g(holds_mu);
+    barch::lock_guard g(holds_mu);
     auto at = holds.find(id);
     if (at != holds.end() && --at->second == 0)
         holds.erase(at);
@@ -420,7 +421,7 @@ void pinset_hold::release() {
 }
 
 bool pinset_in_use(uint64_t id) {
-    std::lock_guard<std::mutex> g(holds_mu);
+    barch::lock_guard g(holds_mu);
     return holds.count(id) != 0;
 }
 

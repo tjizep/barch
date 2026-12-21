@@ -11,6 +11,7 @@
 #include <mutex>
 #include <vector>
 #include "commit_gate_core.h"
+#include "thread_safety.h"
 
 namespace barch {
     /**
@@ -30,11 +31,11 @@ namespace barch {
         commit_gate& operator=(const commit_gate&) = delete;
 
         void lock_shared() {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             if (!may_enter(c, mode::shared)) {
                 ++c.waiting_readers;
                 reads_waiting_now().fetch_add(1, std::memory_order_relaxed);
-                changed.wait(l, [this] { return may_enter(c, mode::shared); });
+                while (!may_enter(c, mode::shared)) changed.wait(l.std_lock());
                 reads_waiting_now().fetch_sub(1, std::memory_order_relaxed);
                 --c.waiting_readers;
             }
@@ -59,16 +60,16 @@ namespace barch {
         }
         void unlock_shared() {
             --held_here();
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             --c.readers;
             if (wakes(c, mode::shared))
                 changed.notify_all();
         }
         void lock_commit() {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             if (!may_enter(c, mode::commit)) {
                 ++c.waiting_committers;
-                changed.wait(l, [this] { return may_enter(c, mode::commit); });
+                while (!may_enter(c, mode::commit)) changed.wait(l.std_lock());
                 --c.waiting_committers;
             }
             ++c.committers;
@@ -76,16 +77,16 @@ namespace barch {
         }
         void unlock_commit() {
             --held_here();
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             --c.committers;
             if (wakes(c, mode::commit))
                 changed.notify_all();
         }
         void lock() {
-            std::unique_lock l(m);
+            barch::unique_lock l(m);
             if (!may_enter(c, mode::alone)) {
                 ++c.waiting_alone;
-                changed.wait(l, [this] { return may_enter(c, mode::alone); });
+                while (!may_enter(c, mode::alone)) changed.wait(l.std_lock());
                 --c.waiting_alone;
             }
             c.alone = true;
@@ -93,7 +94,7 @@ namespace barch {
         }
         void unlock() {
             --held_here();
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             c.alone = false;
             if (wakes(c, mode::alone))
                 changed.notify_all();
@@ -128,10 +129,10 @@ namespace barch {
 
     private:
         using mode = commit_gate_core::mode;
-        std::mutex m;
+        barch::mutex m;
         std::condition_variable changed;
-        // under m: who holds it and who waits - the rules are in commit_gate_core.h
-        commit_gate_core::counts c;
+        // who holds it and who waits - the rules are in commit_gate_core.h
+        commit_gate_core::counts c BARCH_GUARDED_BY(m);
     };
 
     /**
@@ -155,7 +156,7 @@ namespace barch {
          */
         template<typename Numbers>
         bool try_claim(const Numbers& numbers, bool all, bool& wanting) {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             if (wanting) {
                 --wanting_whole;
                 wanting = false;
@@ -181,15 +182,16 @@ namespace barch {
         }
         template<typename Numbers>
         void wait_free(const Numbers& numbers, bool all) {
-            std::unique_lock l(m);
-            changed.wait(l, [&] { return free(numbers, all); });
+            barch::unique_lock l(m);
+            while (!free(numbers, all))
+                changed.wait(l.std_lock());
         }
         /** for a commit that leaves while wanting every shard */
         void give_up(bool& wanting) {
             if (!wanting)
                 return;
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 --wanting_whole;
                 wanting = false;
             }
@@ -198,7 +200,7 @@ namespace barch {
         template<typename Numbers>
         void release(const Numbers& numbers, bool all) {
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 if (all) {
                     whole = false;
                 } else {
@@ -211,9 +213,8 @@ namespace barch {
         }
 
     private:
-        // under m
         template<typename Numbers>
-        [[nodiscard]] bool free(const Numbers& numbers, bool all) const {
+        [[nodiscard]] bool free(const Numbers& numbers, bool all) const BARCH_REQUIRES(m) {
             if (whole)
                 return false;
             if (all)
@@ -225,11 +226,11 @@ namespace barch {
                     return false;
             return true;
         }
-        std::mutex m;
+        mutable barch::mutex m;
         std::condition_variable changed;
-        std::vector<bool> claimed;
-        size_t some{0};         // how many are claimed
-        bool whole{false};      // every shard, by one commit
-        size_t wanting_whole{0}; // commits waiting for every shard
+        std::vector<bool> claimed BARCH_GUARDED_BY(m);
+        size_t some BARCH_GUARDED_BY(m){0};         // how many are claimed
+        bool whole BARCH_GUARDED_BY(m){false};      // every shard, by one commit
+        size_t wanting_whole BARCH_GUARDED_BY(m){0}; // commits waiting for every shard
     };
 }

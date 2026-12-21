@@ -1,3 +1,4 @@
+#include "thread_safety.h"
 #include "perm_index.h"
 
 #include "composite.h"
@@ -356,27 +357,27 @@ public:
         std::string k(key.chars(), key.size);
         if (k.back() != 0)
             k.push_back('\0');
-        std::lock_guard<std::mutex> g(mu);
+        barch::lock_guard g(mu);
         pending.push_back({std::move(k), erased});
         any.store(true, std::memory_order_release);
     }
     bool has_any() const { return any.load(std::memory_order_acquire); }
     std::vector<change> take() {
-        std::lock_guard<std::mutex> g(mu);
+        barch::lock_guard g(mu);
         std::vector<change> out;
         out.swap(pending);
         any.store(false, std::memory_order_release);
         return out;
     }
     size_t size() {
-        std::lock_guard<std::mutex> g(mu);
+        barch::lock_guard g(mu);
         return pending.size();
     }
     /** one drain at a time, so the writes land in the order they were made */
     std::mutex draining{};
 private:
-    std::mutex mu{};
-    std::vector<change> pending{};
+    barch::mutex mu{};
+    std::vector<change> pending BARCH_GUARDED_BY(mu){};
     std::atomic<bool> any{false};
 };
 

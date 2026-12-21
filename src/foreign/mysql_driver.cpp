@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "sql.h"
 #include "configuration.h"
 #include "key_space.h"
@@ -120,10 +121,10 @@ struct mysql_pool : sql_backend {
     std::string space_name;
     size_t cap{8};
     uint64_t max_age_override_ms{0};
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
-    std::vector<std::unique_ptr<mysql_conn>> idle;
-    size_t live{0};
+    std::vector<std::unique_ptr<mysql_conn>> idle BARCH_GUARDED_BY(mu);
+    size_t live BARCH_GUARDED_BY(mu){0};
 
     uint64_t max_age_ms() const {
         if (max_age_override_ms)
@@ -132,7 +133,7 @@ struct mysql_pool : sql_backend {
     }
 
     void drop_idle() override {
-        std::lock_guard lk(mu);
+        barch::lock_guard lk(mu);
         auto n = idle.size();
         drop_idle_older_than(idle, live, max_age_ms(), art::now());
         if (idle.size() != n)
@@ -159,7 +160,7 @@ struct mysql_pool : sql_backend {
 
     std::unique_ptr<mysql_conn> checkout(uint64_t deadline_ms) {
         int64_t until = art::now() + static_cast<int64_t>(deadline_ms ? deadline_ms : 1000);
-        std::unique_lock lk(mu);
+        barch::unique_lock lk(mu);
         for (;;) {
             if (!idle.empty()) {
                 auto c = std::move(idle.back());
@@ -171,7 +172,7 @@ struct mysql_pool : sql_backend {
                 lk.unlock();
                 auto c = connect(deadline_ms);
                 if (!c) {
-                    std::lock_guard g(mu);
+                    barch::lock_guard g(mu);
                     --live;
                     cv.notify_one();
                 }
@@ -180,12 +181,12 @@ struct mysql_pool : sql_backend {
             auto left = until - art::now();
             if (left <= 0)
                 return nullptr;
-            cv.wait_for(lk, std::chrono::milliseconds(left));
+            cv.wait_for(lk.std_lock(), std::chrono::milliseconds(left));
         }
     }
 
     void checkin(std::unique_ptr<mysql_conn> c) {
-        std::lock_guard lk(mu);
+        barch::lock_guard lk(mu);
         if (c) {
             c->idle_since = art::now();
             idle.push_back(std::move(c));

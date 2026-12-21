@@ -2,6 +2,7 @@
 // See traffic.h for the file layout, the per thread rule, and what is
 // deliberately not recorded.
 //
+#include "thread_safety.h"
 #include "traffic.h"
 
 #include <atomic>
@@ -52,8 +53,8 @@ namespace barch::traffic {
         std::atomic<uint64_t> generation{0};
 
         struct sink;
-        std::mutex registry_lock{};
-        std::vector<sink*> registry{};
+        barch::mutex registry_lock{};
+        std::vector<sink*> registry BARCH_GUARDED_BY(registry_lock){};
 
         /** one thread's file */
         struct sink {
@@ -93,11 +94,11 @@ namespace barch::traffic {
                 path.clear();
             }
             void close() {
-                std::unique_lock l(registry_lock);
+                barch::unique_lock l(registry_lock);
                 close_locked();
             }
             ~sink() {
-                std::unique_lock l(registry_lock);
+                barch::unique_lock l(registry_lock);
                 close_locked();
                 if (listed) {
                     for (auto it = registry.begin(); it != registry.end(); ++it) {
@@ -138,7 +139,7 @@ namespace barch::traffic {
             // everything that opens or closes a file holds the registry lock, so
             // that capture_changed never flushes one that is going away. Once per
             // thread per generation, so the cost of holding it here is nothing
-            std::unique_lock l(registry_lock);
+            barch::unique_lock l(registry_lock);
             me.close_locked();                // a stale generation, or nothing yet
             if (base.empty())
                 return nullptr;
@@ -275,7 +276,7 @@ namespace barch::traffic {
     uint64_t bytes_written() { return written.load(std::memory_order_relaxed); }
 
     uint64_t files() {
-        std::unique_lock l(registry_lock);
+        barch::unique_lock l(registry_lock);
         return registry.size();
     }
 
@@ -301,7 +302,7 @@ namespace barch::traffic {
          */
         baseline.store(written.load(std::memory_order_relaxed), std::memory_order_relaxed);
         generation.fetch_add(1, std::memory_order_release);
-        std::unique_lock l(registry_lock);
+        barch::unique_lock l(registry_lock);
         for (sink* s : registry) {
             if (!s->f) continue;
             flockfile(s->f);

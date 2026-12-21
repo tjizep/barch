@@ -54,7 +54,7 @@ use these with an annotated mutex.
 Run the check with `ci/thread_safety.sh <build dir>`, given a tree configured
 with `-G "Unix Makefiles"` and `-DBARCH_CLUSTER=ON`. It needs clang. It parses
 every `.cpp` file that includes `thread_safety.h`, directly or through another
-header. That is 71 files, about 30 seconds on 16 cores. Set `JOBS` to use
+header. That is 81 files, about 35 seconds on 16 cores. Set `JOBS` to use
 fewer. The Thread safety workflow runs it on each push.
 
 The analysis can't see into a condition variable's predicate. A predicate
@@ -63,17 +63,49 @@ that reads a guarded field gets a warning. Write the wait as a loop instead:
     while (!stopping && !sync_wanted)
         sync_cv.wait(l.std_lock());
 
-Annotated so far:
+A lambda that runs with a lock held, such as a callback handed to a walk,
+says so:
 
-- `src/cluster/cluster.cpp`: the runtime's 14 mutexes.
-- `src/cluster/group_store`: one mutex over the file and its state.
-- `src/cluster/raft_group`: `ptrs`, the lease, the lease marks, the call
-  count and the durable notice.
-- `tx_status` in `src/tx_session.h`: every field under `m`.
-- `key_space` in `src/key_space.h`: `versions` and `locks` under
-  `versions_mu`, and `tx_settle_lock`.
+    file->for_each([&](const uint8_t* d, uint32_t n) BARCH_REQUIRES(mut) { ... });
 
-Next: the rest of the mutexes in `src/`.
+State kept in a function-local static can't be marked. Mark the function that
+returns it instead:
+
+    std::vector<...>& listed() BARCH_REQUIRES(listed_lock()) { ... }
+
+A constructor fills fields before any other thread can see them. The analysis
+doesn't check constructors, but a lambda or a helper called from one is
+checked. Take the lock in the constructor rather than opt out.
+
+clang 18 can't follow a scoped lock passed by reference into a function that
+lets it go and takes it back. Two functions do that: `aof::log::sync_locked`
+and `resp_session::stream_wait`. Their bodies opt out with
+`BARCH_NO_THREAD_SAFETY_ANALYSIS`, and keep `BARCH_REQUIRES`, so callers are
+still checked.
+
+What's annotated: every mutex in `src/` that guards named state. That covers
+the cluster runtime, the Raft log and groups, transactions (status, locks,
+versions, commit gate, shard claims), the change log, the message queue and
+queue service, shard flights and the Raft write gate, dictionaries,
+replication, function sync, HTTP, the RPC server's sessions and publisher,
+the foreign drivers and pools, the Luau scheduler, wasm, and the Python API.
+
+Left as they are:
+
+- Recursive mutexes (`configuration`, the space registry, the HTTP
+  websocket hub, `srv_get`). clang 18 can't model taking one twice.
+- Locks that only keep two threads out of the same code and guard no fields:
+  `sending`, `socket_write_mutex`, `get_dc_mut`, `runtime_lock`, `log_mutex`,
+  `copy_mutex`, `save_load_mutex`, and the function-local statics that
+  serialise one function.
+- Locks over atomics only, for a condition variable: `wake_mu`, `stop_mu`,
+  `save_view_mut`, `post_mu`.
+- The lock types themselves: `debuggable_server_lock.h`, `shared_mutex.cpp`,
+  the shard latch and the commit gate. The commit gate's own state is
+  annotated; making the gate a capability would let the analysis check its
+  holders too.
+- Locals (`vklock`, `first_mut`): an attribute can't go on a local.
+- `circular_queue.h`, which nothing includes.
 
 ### 3. Crash points in the cluster
 

@@ -4,6 +4,7 @@
 
 #ifndef BARCH_ASIO_RESP_SESISON_H
 #define BARCH_ASIO_RESP_SESISON_H
+#include "../thread_safety.h"
 #include "park_core.h"
 #include "stream_core.h"
 #include <sys/socket.h>
@@ -860,8 +861,8 @@ namespace barch {
             if (now != was)
                 statistics::connection_buffer_bytes.fetch_add(now - was, std::memory_order_relaxed);
         }
-        /** the same for the streamed KEYS reply. Holding stream_mut */
-        void publish_stream_queue_locked() {
+        /** the same for the streamed KEYS reply */
+        void publish_stream_queue_locked() BARCH_REQUIRES(stream_mut) {
             const uint64_t pending = stream_pending.buf.size();
             account(omem_stream, stream_backlog, barch::measurement::output);
             // what isn't pending is in stream_writing, which only the socket's
@@ -1494,7 +1495,7 @@ namespace barch {
          * stops the batch. 0 waits for as long as it takes.
          */
         bool stream_out(const char* data, size_t n) {
-            std::unique_lock lk(stream_mut);
+            barch::unique_lock lk(stream_mut);
             if (!stream_wait(lk, rpc_stream_high_water))
                 return false;
             if (!n) return true;
@@ -1515,11 +1516,16 @@ namespace barch {
          * reply, so the two never have writes out on the socket at once.
          */
         bool stream_flush() {
-            std::unique_lock lk(stream_mut);
+            barch::unique_lock lk(stream_mut);
             return stream_wait(lk, 1);
         }
-        /** wait, holding `lk`, until the backlog is under `below`. false if the client is let go */
-        bool stream_wait(std::unique_lock<std::mutex>& lk, uint64_t below) {
+        /**
+         * wait, holding `lk`, until the backlog is under `below`. false if the client is
+         * let go. Not checked by the analysis: clang 18 can't follow a scoped lock passed
+         * in by reference, which this lets go when it gives up. Callers are checked.
+         */
+        bool stream_wait(barch::unique_lock& lk, uint64_t below) BARCH_REQUIRES(stream_mut)
+                BARCH_NO_THREAD_SAFETY_ANALYSIS {
             /*
              * This may wait on the client for rpc_client_max_wait_ms, or for ever at 0.
              * Anything held here is held that long, and whatever waits on it waits on
@@ -1541,12 +1547,12 @@ namespace barch {
             while (stream_core::wait_step(stream_failed, stream_backlog, below) == stream_core::on_wait::wait) {
                 waiting.enter();
                 const uint64_t seen = stream_progress;
-                auto moved = [&]() {
+                auto moved = [&]() BARCH_REQUIRES(stream_mut) {
                     return stream_failed || stream_backlog < below || stream_progress != seen;
                 };
                 if (limit_ms == 0) {
-                    stream_cv.wait(lk, moved);
-                } else if (!stream_cv.wait_for(lk, std::chrono::milliseconds(limit_ms), moved)) {
+                    stream_cv.wait(lk.std_lock(), moved);
+                } else if (!stream_cv.wait_for(lk.std_lock(), std::chrono::milliseconds(limit_ms), moved)) {
                     stream_failed = true;
                     lk.unlock();
                     barch::err({"closing client", std::to_string(id), "- it took none of its reply for",
@@ -1596,7 +1602,7 @@ namespace barch {
          */
         void stream_next() {
             {
-                std::lock_guard lk(stream_mut);
+                barch::lock_guard lk(stream_mut);
                 switch (stream_core::next(stream_failed, stream_written >= stream_writing.buf.size(),
                                           stream_pending.empty())) {
                     case stream_core::on_next::stop:
@@ -1643,7 +1649,7 @@ namespace barch {
                     }
                     stream_core::after_write w;
                     {
-                        std::lock_guard lk(stream_mut);
+                        barch::lock_guard lk(stream_mut);
                         w = stream_core::written(bool(ec), stream_failed, stream_backlog, length);
                         if (w.count_error)
                             ++statistics::repl::net_errors;
@@ -2000,7 +2006,7 @@ namespace barch {
          */
         void abandon_stream() {
             {
-                std::lock_guard lk(stream_mut);
+                barch::lock_guard lk(stream_mut);
                 stream_failed = true;
             }
             stream_cv.notify_all();
@@ -2034,15 +2040,15 @@ namespace barch {
         std::mutex socket_write_mutex{};
         // the streamed reply - see stream_out. stream_mut guards everything but
         // stream_writing and stream_written, which only the socket's thread touches
-        std::mutex stream_mut{};
+        barch::mutex stream_mut{};
         std::condition_variable stream_cv{};
-        vector_stream stream_pending{vector_stream::usage::reply};
+        vector_stream stream_pending BARCH_GUARDED_BY(stream_mut){vector_stream::usage::reply};
         vector_stream stream_writing{vector_stream::usage::reply};
         size_t stream_written{0};
-        uint64_t stream_backlog{0};         // queued or being written, not yet taken
-        uint64_t stream_progress{0};        // bumped on every piece the client takes
-        bool stream_busy{false};            // a write is out, or about to be
-        bool stream_failed{false};          // the client was let go; nothing more streams
+        uint64_t stream_backlog BARCH_GUARDED_BY(stream_mut){0};         // queued or being written, not yet taken
+        uint64_t stream_progress BARCH_GUARDED_BY(stream_mut){0};        // bumped on every piece the client takes
+        bool stream_busy BARCH_GUARDED_BY(stream_mut){false};            // a write is out, or about to be
+        bool stream_failed BARCH_GUARDED_BY(stream_mut){false};          // the client was let go; nothing more streams
         // the queues' sizes, for CLIENT LIST from another thread - see publish_send_queue
         std::atomic<uint64_t> omem_send{0};
         std::atomic<uint32_t> oll_send{0};

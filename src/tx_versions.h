@@ -3,6 +3,7 @@
 // A space's versions for its transactions' snapshots: before-images, an undo log - TODO 701.
 // See docs/TRANSACTIONS.md, "Chosen shape: before-images".
 //
+#include "thread_safety.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -79,26 +80,26 @@ namespace barch {
         // a layer's shards by number, null where nothing's been written
         using layer = heap::vector<shard_ptr>;
         std::weak_ptr<key_space> base;
-        std::mutex mu;
+        barch::mutex mu;
         std::atomic<bool> any_open{false};
         std::atomic<uint64_t> clears{0};
-        uint64_t current{0};
+        uint64_t current BARCH_GUARDED_BY(mu){0};
         // each open snapshot and when it was taken
-        std::map<uint64_t, std::chrono::steady_clock::time_point> open;
-        std::set<uint64_t> claimed;
-        std::set<uint64_t> gone;        // expired, until their sessions end them
-        /** under mu: the layers no open snapshot reads, into `dropped` */
-        void trim(std::map<uint64_t, layer>& dropped);
+        std::map<uint64_t, std::chrono::steady_clock::time_point> open BARCH_GUARDED_BY(mu);
+        std::set<uint64_t> claimed BARCH_GUARDED_BY(mu);
+        std::set<uint64_t> gone BARCH_GUARDED_BY(mu);        // expired, until their sessions end them
+        /** the layers no open snapshot reads, into `dropped` */
+        void trim(std::map<uint64_t, layer>& dropped) BARCH_REQUIRES(mu);
         /** not under mu: the shards of `dropped` emptied into the spares, or let go */
-        void recycle(std::map<uint64_t, layer>& dropped);
+        void recycle(std::map<uint64_t, layer>& dropped) BARCH_EXCLUDES(mu);
         /** an empty layer shard numbered `shard`, a spare or a new one */
         shard_ptr spare_or_new(size_t shard);
         static size_t shard_bytes(const shard_ptr& t);
-        std::map<uint64_t, layer> layers;
+        std::map<uint64_t, layer> layers BARCH_GUARDED_BY(mu);
         // emptied layer shards by number, kept for the next layers - TODO 773
-        std::mutex spare_mu;
-        heap::vector<heap::vector<shard_ptr>> spare;
-        size_t spare_bytes{0};
+        barch::mutex spare_mu;
+        heap::vector<heap::vector<shard_ptr>> spare BARCH_GUARDED_BY(spare_mu);
+        size_t spare_bytes BARCH_GUARDED_BY(spare_mu){0};
         // counts the shards recycled, for asking the kernel about one now and then
         std::atomic<size_t> measured{0};
     };

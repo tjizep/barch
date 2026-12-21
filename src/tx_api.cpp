@@ -2,6 +2,7 @@
 // A transaction's reads through its overlay, and what they're checked by - TODO 695, 701.
 // See docs/TRANSACTIONS.md.
 //
+#include "thread_safety.h"
 #include "tx_session.h"
 #include "shard.h"
 #include "sharded_store.h"
@@ -36,11 +37,11 @@ namespace barch {
     namespace {
         // the open transactions, for INFO transactions - TODO 720. Taken before any
         // status's own lock, never while holding one
-        std::mutex& listed_lock() {
-            static std::mutex m;
+        barch::mutex& listed_lock() {
+            static barch::mutex m;
             return m;
         }
-        std::vector<std::shared_ptr<tx_status>>& listed() {
+        std::vector<std::shared_ptr<tx_status>>& listed() BARCH_REQUIRES(listed_lock()) {
             static std::vector<std::shared_ptr<tx_status>> l;
             return l;
         }
@@ -66,12 +67,12 @@ namespace barch {
     }
 
     void tx_list(const std::shared_ptr<tx_status>& s) {
-        std::lock_guard l(listed_lock());
+        barch::lock_guard l(listed_lock());
         listed().push_back(s);
     }
 
     void tx_unlist(const std::shared_ptr<tx_status>& s) {
-        std::lock_guard l(listed_lock());
+        barch::lock_guard l(listed_lock());
         auto& all = listed();
         all.erase(std::remove(all.begin(), all.end(), s), all.end());
     }
@@ -86,7 +87,7 @@ namespace barch {
         std::vector<row> rows;
         const auto now = std::chrono::steady_clock::now();
         {
-            std::lock_guard l(listed_lock());
+            barch::lock_guard l(listed_lock());
             for (const auto& s : listed()) {
                 barch::lock_guard one(s->m);
                 rows.push_back(row{s->id, s->space, s->who, s->function, s->command, s->waiting, s->waiting_on,

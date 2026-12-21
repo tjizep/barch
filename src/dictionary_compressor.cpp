@@ -319,7 +319,7 @@ bool dictionary_compressor::add_known(const buffer_type& dict) {
     if (dict.empty())
         return false;
     const uint32_t id = id_of(dict);
-    std::lock_guard l(known_mut);
+    barch::lock_guard l(known_mut);
     if (known->count(id))
         return false;
     auto grown = std::make_shared<known_map>(*known);
@@ -329,7 +329,7 @@ bool dictionary_compressor::add_known(const buffer_type& dict) {
 }
 
 std::shared_ptr<const dictionary_compressor::known_map> dictionary_compressor::known_now() const {
-    std::lock_guard l(known_mut);
+    barch::lock_guard l(known_mut);
     return known;
 }
 
@@ -424,8 +424,8 @@ dictionary_compressor& get_main(const std::string& space) {
     // handed out stay valid as the map grows. Nothing is read here: a space loads
     // its dictionary as it opens - see dictionary::load
     auto& store = barch::ks_dictionaries();
+    barch::lock_guard l(store.mut);
     auto& mains = store.mains;
-    std::lock_guard l(store.mut);
     auto i = mains.find(space);
     if (i != mains.end()) return *i->second;
     auto dc = std::make_unique<dictionary_compressor>();
@@ -516,7 +516,7 @@ static void take(const std::string& space, const dictionary_compressor::buffer_t
     // and kept, so values compressed with it read after another replaces it - TODO 534
     if (main.is_dictionary_ready())
         main.add_known(bytes);
-    std::lock_guard sl(barch::ks_dictionaries().mut);
+    barch::lock_guard sl(barch::ks_dictionaries().mut);
     check_locked(main, space);
 }
 
@@ -588,7 +588,7 @@ static dictionary_compressor::buffer_type from_files(const dictionary_space& spa
     bool needed = false;
     {
         auto& main = get_main(name);
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         needed = main.required.count(dictionary_compressor::id_of(d)) != 0;
     }
     if (needed) {
@@ -721,7 +721,7 @@ namespace dictionary {
             if (dc.is_blocked.load(std::memory_order_acquire)) {
                 std::string why;
                 {
-                    std::lock_guard sl(barch::ks_dictionaries().mut);
+                    barch::lock_guard sl(barch::ks_dictionaries().mut);
                     why = dc.blocked;
                 }
                 ++statistics::exceptions_raised;
@@ -786,7 +786,7 @@ namespace dictionary {
                 return false;
             }
             const uint32_t id = dictionary_compressor::id_of(want);
-            std::lock_guard sl(barch::ks_dictionaries().mut);
+            barch::lock_guard sl(barch::ks_dictionaries().mut);
             // one the files need and the space hasn't got, or none of them - TODO 534
             uint32_t missing = 0;
             for (uint32_t need : main.required)
@@ -872,7 +872,7 @@ namespace dictionary {
 
     void files_replaced(const std::string& space) {
         auto& main = get_main(space);
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         main.required.clear();
     }
 
@@ -882,7 +882,7 @@ namespace dictionary {
         auto& main = get_main(space);
         if (!main.add_known(data))
             return;
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         if (main.is_blocked.load(std::memory_order_acquire))
             check_locked(main, space);
     }
@@ -903,10 +903,10 @@ namespace dictionary {
         }
         {
             // the values that needed them went with the clear - TODO 534
-            std::lock_guard k(main.known_mut);
+            barch::lock_guard k(main.known_mut);
             main.known = std::make_shared<const dictionary_compressor::known_map>();
         }
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         main.required.clear();
         main.blocked.clear();
         main.is_blocked.store(false, std::memory_order_release);
@@ -956,7 +956,7 @@ namespace dictionary {
 
     uint32_t stamp(const std::string& space) {
         auto& main = get_main(space);
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         // what the files already needed wins: when the space is blocked, the
         // dictionary it has (if any) is the wrong one, and a save must not
         // forget the right one. The first the space doesn't have - TODO 534
@@ -970,7 +970,7 @@ namespace dictionary {
         if (id == 0)
             return;         // a file from before TODO 518, or a space with no dictionary
         auto& main = get_main(space);
-        std::lock_guard l(barch::ks_dictionaries().mut);
+        barch::lock_guard l(barch::ks_dictionaries().mut);
         // files that need different ones are fine while the space has them all -
         // TODO 534. Checked now if the space has one, else once it's loaded
         main.required.insert(id);

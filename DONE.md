@@ -53040,3 +53040,30 @@ log_path for reports): TestClusterTxRead passed 20 of 20 with no report file.
 Before, one in five failed. Twenty clean runs by chance would be about 1 in 87.
 The short TSan suite (BARCH_TEST_SCALE=0.05 ctest -L short, empty
 BARCH_TEST_ROOT) passed 267 of 267, with no TSan report in its output.
+
+## 1095. TestMgetCompressed failed about 2 runs in 3 under TSan [21-12-2026]
+
+Seen in the TSan short suite run for TODO 1148: 266 of 267 passed. The failing
+check was "COMPRESS stored every key compressed". One or two random keys got 0.
+
+Cause: the test, not the server. With `compression` on and no eviction policy,
+each maintenance tick runs `run_compress_cold_keys` (shard.cpp). A key it
+reaches first is already compressed, so COMPRESS answers 0 ("already as
+asked"). The test writes 40 keys, reads them all with MGET, then compresses
+them one at a time. Under TSan that takes long enough for a tick to land.
+
+Proof, with `maintenance_poll_delay` set to 1 in a scratch copy:
+
+- old test: 27 or 28 of the 40 keys answered 0, in 3 of 3 runs
+- with `maxmemory-policy volatile-ttl`: 0 keys answered 0, in 3 of 3 runs
+
+`volatile-ttl` turns the cold pass off (`compresses_cold_keys`). It evicts
+nothing here: no key has a TTL.
+
+Fix: `test/mgetcompressedtest.py` sets `maxmemory-policy volatile-ttl` after
+`compression`. The real test then passed 6 of 6 under TSan in ctest.
+
+Checked the other tests that expect COMPRESS to answer 1.
+`crossspacestatetest.py` does SET then COMPRESS at once. It did not fail even
+with a 1 ms tick: a fresh write marks the key hot, so the pass needs two ticks,
+and the gap is short. Left as it is.

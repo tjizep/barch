@@ -1,3 +1,4 @@
+#include "../thread_safety.h"
 #include "luau_internal.h"
 #include "memory_measurement.h"
 
@@ -736,7 +737,7 @@ public:
         // the swept entries, released once mu is let go: the last reference to a
         // session closes its Luau state, and its userdata go with it - TODO 877
         std::vector<watch_ptr> swept;
-        std::unique_lock<std::mutex> lk(mu);
+        barch::unique_lock lk(mu);
         start();
         // A disarmed entry otherwise sits here until its deadline, which with
         // a long function_deadline_ms and a busy server is a lot of dead
@@ -773,7 +774,7 @@ public:
 private:
     deadline_watch() = default;
 
-    void start() {
+    void start() BARCH_REQUIRES(mu) {
         if (running)
             return;
         running = true;
@@ -781,16 +782,16 @@ private:
     }
 
     void run() {
-        std::unique_lock<std::mutex> lk(mu);
+        barch::unique_lock lk(mu);
         for (;;) {
             if (queue.empty()) {
-                cv.wait(lk);
+                cv.wait(lk.std_lock());
                 continue;
             }
             auto it = queue.begin();
             int64_t wait = it->first - art::now();
             if (wait > 0) {
-                cv.wait_for(lk, std::chrono::milliseconds(wait));
+                cv.wait_for(lk.std_lock(), std::chrono::milliseconds(wait));
                 continue;
             }
             watch_ptr w = it->second;
@@ -830,13 +831,13 @@ private:
         }
     }
 
-    std::mutex mu;
+    barch::mutex mu;
     std::condition_variable cv;
     /** by absolute deadline, in the art::now() scale */
-    std::multimap<int64_t, watch_ptr> queue;
+    std::multimap<int64_t, watch_ptr> queue BARCH_GUARDED_BY(mu);
     /** how big the queue has to get before the next sweep of disarmed entries */
-    size_t sweep_at{4096};
-    bool running{false};
+    size_t sweep_at BARCH_GUARDED_BY(mu){4096};
+    bool running BARCH_GUARDED_BY(mu){false};
 };
 
 
@@ -924,13 +925,13 @@ std::string current_space(lua_State* L) {
  * completion off the lua_State.
  */
 struct parked_call {
-    std::mutex mu;
-    push_results push{};
-    std::function<void()> resume{};
+    barch::mutex mu;
+    push_results push BARCH_GUARDED_BY(mu){};
+    std::function<void()> resume BARCH_GUARDED_BY(mu){};
     /** the work has finished and `push` is set */
-    bool done{false};
+    bool done BARCH_GUARDED_BY(mu){false};
     /** the pump has seen the yield, so a completion has to wake it */
-    bool waiting{false};
+    bool waiting BARCH_GUARDED_BY(mu){false};
     /** the call parked in overtime, so it comes back on the overtime pool - TODO 836 */
     bool overtime{false};
 };
@@ -1116,7 +1117,7 @@ static void pump_slices(const std::shared_ptr<call_job>& job, int narg) {
             const int64_t parked_since = pk->since;
             push_results push;
             {
-                std::lock_guard<std::mutex> lk(p->mu);
+                barch::lock_guard lk(p->mu);
                 if (!p->done)
                     return; // not our turn: the completion will bring it back
                 push = std::move(p->push);
@@ -1250,7 +1251,7 @@ static void pump_slices(const std::shared_ptr<call_job>& job, int narg) {
             if (auto* pk = std::get_if<call_job::phase_parked>(&job->phase)) {
                 auto p = pk->slot;
                 const int64_t since = pk->since;
-                std::unique_lock<std::mutex> lk(p->mu);
+                barch::unique_lock lk(p->mu);
                 switch (luau_park_core::yield(true, park_yielded, p->done)) {
                 case luau_park_core::on_yield::wait: {
                     auto restore_and_pump = [job, p] {
@@ -1477,7 +1478,7 @@ void complete_call(const parked_call_ptr& parked, push_results push) {
     std::function<void()> resume;
     bool overtime = false;
     {
-        std::lock_guard<std::mutex> lk(parked->mu);
+        barch::lock_guard lk(parked->mu);
         const auto act = luau_park_core::complete(parked->done, parked->waiting);
         if (act == luau_park_core::on_complete::ignore)
             return; // a second completion is a no-op, not a second resume

@@ -25,7 +25,7 @@ namespace barch {
     /** take the current directory as the data directory, unless one is taken already */
     void pin_data_dir();
     /** the data directory, absolute, without a trailing slash */
-    const std::string& data_dir();
+    std::string data_dir();
     /**
      * `path` inside the data directory. An absolute path is returned as it is, so a
      * setting that names a directory of its own keeps meaning it.

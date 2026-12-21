@@ -1380,8 +1380,8 @@ struct rpc_caller : caller {
                     while (ks->tx_partial.load() > 0) {
                         reading.unlock();
                         {
-                            std::unique_lock w(ks->tx_settle_lock);
-                            ks->tx_settled.wait_until(w, until, [&] { return ks->tx_partial.load() <= 0; });
+                            barch::unique_lock w(ks->tx_settle_lock);
+                            ks->tx_settled.wait_until(w.std_lock(), until, [&] { return ks->tx_partial.load() <= 0; });
                         }
                         reading.lock();
                         if (ks->tx_partial.load() > 0 && std::chrono::steady_clock::now() >= until)

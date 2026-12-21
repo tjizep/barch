@@ -641,7 +641,7 @@ namespace {
             ~let_go() { barch::shard_hold::current() = {}; }
         } let_go_of_hold;
         if (status) {
-            std::lock_guard l(status->m);
+            barch::lock_guard l(status->m);
             status->holds_what = hold_all ? "every shard of " + space->get_canonical_name()
                                           : std::to_string(held.size()) + " of the shards of "
                                             + space->get_canonical_name();
@@ -677,7 +677,7 @@ namespace {
          */
         std::shared_ptr<barch::tx_locks> locks;
         {
-            std::lock_guard l(space->versions_mu);
+            barch::lock_guard l(space->versions_mu);
             locks = space->locks;
         }
         if (locks && !locks->any())
@@ -903,8 +903,8 @@ extern "C" {
                 while (space->tx_partial.load() > 0 && std::chrono::steady_clock::now() < until) {
                     whole.unlock();
                     {
-                        std::unique_lock w(space->tx_settle_lock);
-                        space->tx_settled.wait_until(w, until, [&] { return space->tx_partial.load() <= 0; });
+                        barch::unique_lock w(space->tx_settle_lock);
+                        space->tx_settled.wait_until(w.std_lock(), until, [&] { return space->tx_partial.load() <= 0; });
                     }
                     whole.lock();
                 }
@@ -936,11 +936,15 @@ extern "C" {
         // listed in INFO transactions until it ends - TODO 720
         {
             auto st = std::make_shared<barch::tx_status>();
-            st->id = tx->id;
-            st->space = space->get_canonical_name();
-            st->who = tx->who.empty() ? "unknown" : tx->who;
-            st->began = tx->began;
-            st->since = tx->began;
+            {
+                // no other thread has it yet, but every field is under m
+                barch::lock_guard l(st->m);
+                st->id = tx->id;
+                st->space = space->get_canonical_name();
+                st->who = tx->who.empty() ? "unknown" : tx->who;
+                st->began = tx->began;
+                st->since = tx->began;
+            }
             tx->status = st;
             barch::tx_list(st);
         }
@@ -1034,7 +1038,7 @@ extern "C" {
             tx->pessimistic = false;
         }
         if (listed.s) {
-            std::lock_guard l(listed.s->m);
+            barch::lock_guard l(listed.s->m);
             listed.s->committing = true;
             listed.s->since = std::chrono::steady_clock::now();
         }
@@ -1346,7 +1350,7 @@ extern "C" {
             prepared.push_back(p.via);
             if (said.empty() && status) {
                 // its keys in this group are locked now, on every member
-                std::lock_guard l(status->m);
+                barch::lock_guard l(status->m);
                 for (auto& k : p.keys)
                     if (status->held.size() < barch::tx_status::held_shown)
                         status->held.push_back(std::move(k));

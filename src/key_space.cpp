@@ -1362,12 +1362,8 @@ static size_t shards_on_disk(const std::string& decorated_name) {
          * the use count), and an overlay over a range sharded space keeps its table:
          * a key taken out of its shard leaves no route to fix - TODO 771.
          */
-        /** one shard's keys out, as below; `keys` is room to collect them in */
-        bool emptied_shard(const shard_ptr& t, heap::vector<std::string>& keys) {
-            auto* sh = dynamic_cast<barch::shard*>(t.get());
-            if (!sh)
-                return false;
-            storage_release release(t);
+        /** one shard's keys out, its write lock held; `keys` is room to collect them in */
+        bool emptied_locked(barch::shard* sh, heap::vector<std::string>& keys) {
             keys.clear();
             art::each_leaf(sh, [&](const art::leaf& l) -> bool {
                 const auto k = l.get_key();
@@ -1379,6 +1375,15 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             for (const auto& k : keys)
                 sh->remove(art::value_type{k.data(), k.size()}, [](art::node_ptr) {});
             return art::minimum(sh).null();
+        }
+
+        /** one shard's keys out, as above */
+        bool emptied_shard(const shard_ptr& t, heap::vector<std::string>& keys) {
+            auto* sh = dynamic_cast<barch::shard*>(t.get());
+            if (!sh)
+                return false;
+            storage_release release(t);
+            return emptied_locked(sh, keys);
         }
 
         /*
@@ -1980,7 +1985,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         {
             std::shared_ptr<tx_versions> v;
             {
-                std::lock_guard lock(versions_mu);
+                barch::lock_guard lock(versions_mu);
                 v = versions;
             }
             if (v)
@@ -2224,7 +2229,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     std::shared_ptr<tx_versions> key_space::versions_for_tx(const key_space_ptr& self) {
-        std::lock_guard lock(versions_mu);
+        barch::lock_guard lock(versions_mu);
         if (!versions)
             versions = std::make_shared<tx_versions>(self);
         // every BEGINTX: a shard put in since (a load, a reload) gets it too
@@ -2238,7 +2243,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
     }
 
     std::shared_ptr<tx_locks> key_space::locks_for_tx() {
-        std::lock_guard lock(versions_mu);
+        barch::lock_guard lock(versions_mu);
         if (!locks) {
             locks = std::make_shared<tx_locks>();
             has_locks.store(true, std::memory_order_release);
@@ -2336,9 +2341,6 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                 --statistics::tx_layer_shards;
                 if (most == 0 || t.use_count() != 1)
                     continue;
-                // use_count() is memory_order_relaxed; synchronize with the
-                // previous holder's shared_ptr release before reading *sh - TODO 1086.
-                std::atomic_thread_fence(std::memory_order_acquire);
                 auto* sh = dynamic_cast<barch::shard*>(t.get());
                 if (!sh)
                     continue;
@@ -2348,13 +2350,22 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                     if (n < spare.size() && spare[n].size() >= 2)
                         continue;
                 }
+                /*
+                 * The shard's write lock before its counters are read - TODO 1150. Out
+                 * of layers, nothing can take the shard again, and use_count() == 1
+                 * says every holder let go. A writer wrote it under this lock, so taking
+                 * it orders those writes before the reads here, in a way TSan sees. The
+                 * acquire fence used before (TODO 1086) was right, but TSan doesn't model
+                 * fences and kept reporting it.
+                 */
+                storage_release hold(t);
                 const size_t bytes = resident_estimate(*sh, ++measured % 16 == 0);
                 {
                     std::lock_guard lock(spare_mu);
                     if (bytes > most || spare_bytes + bytes > most || (n < spare.size() && spare[n].size() >= 2))
                         continue;
                 }
-                if (!emptied_shard(t, keys))
+                if (!emptied_locked(sh, keys))
                     continue;
                 sh->set_tomb_count(0);
                 std::lock_guard lock(spare_mu);

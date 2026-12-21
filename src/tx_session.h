@@ -9,6 +9,7 @@
 #include "value_type.h"
 #include "statistics.h"
 #include "tx_locks.h"
+#include "thread_safety.h"
 
 #include <chrono>
 #include <functional>
@@ -108,17 +109,20 @@ namespace barch {
      */
     struct tx_status {
         static constexpr size_t held_shown = 16;
-        mutable std::mutex m;
-        std::string id, space, who;
-        std::chrono::steady_clock::time_point began{}, since{};    // since: in this state
-        std::string function, command;      // what it's running now; both empty when idle
-        bool committing{false};
-        std::string waiting, waiting_on;    // what it waits for, and the id holding it
-        bool waiting_gate{false};           // for its space's commit gate (no Raft)
-        std::vector<std::string> held;      // the first held_shown keys it holds
-        uint64_t holds{0};                  // how many keys it holds in all
-        std::string holds_what;             // what else, like every shard of its space
-        std::string last_wait;              // the last lock wait that ended, and how long - TODO 947
+        mutable barch::mutex m;
+        std::string id BARCH_GUARDED_BY(m), space BARCH_GUARDED_BY(m), who BARCH_GUARDED_BY(m);
+        // since: in this state
+        std::chrono::steady_clock::time_point began BARCH_GUARDED_BY(m){}, since BARCH_GUARDED_BY(m){};
+        // what it's running now; both empty when idle
+        std::string function BARCH_GUARDED_BY(m), command BARCH_GUARDED_BY(m);
+        bool committing BARCH_GUARDED_BY(m){false};
+        // what it waits for, and the id holding it
+        std::string waiting BARCH_GUARDED_BY(m), waiting_on BARCH_GUARDED_BY(m);
+        bool waiting_gate BARCH_GUARDED_BY(m){false};           // for its space's commit gate (no Raft)
+        std::vector<std::string> held BARCH_GUARDED_BY(m);      // the first held_shown keys it holds
+        uint64_t holds BARCH_GUARDED_BY(m){0};                  // how many keys it holds in all
+        std::string holds_what BARCH_GUARDED_BY(m);             // what else, like every shard of its space
+        std::string last_wait BARCH_GUARDED_BY(m);              // the last lock wait that ended, and how long - TODO 947
     };
 
     /** listed in INFO transactions, and taken off again - TODO 720 */

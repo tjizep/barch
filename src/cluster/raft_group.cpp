@@ -237,7 +237,7 @@ namespace barch::cluster {
     }
 
     nuraft::ptr<nuraft::raft_server> raft_group::srv() const {
-        std::lock_guard l(ptrs);
+        barch::lock_guard l(ptrs);
         return server;
     }
 
@@ -250,7 +250,7 @@ namespace barch::cluster {
         nuraft::ptr<nuraft::raft_server> s;
 
         explicit call(const raft_group& group) : g(group) {
-            std::lock_guard l(g.calls_m);
+            barch::lock_guard l(g.calls_m);
             if (g.refusing.load())
                 return;
             s = g.srv();
@@ -262,7 +262,7 @@ namespace barch::cluster {
             if (!s)
                 return;
             s.reset();
-            std::lock_guard l(g.calls_m);
+            barch::lock_guard l(g.calls_m);
             if (--g.calls == 0)
                 g.calls_done.notify_all();
         }
@@ -272,7 +272,7 @@ namespace barch::cluster {
     };
 
     std::shared_ptr<group_store> raft_group::st() const {
-        std::lock_guard l(ptrs);
+        barch::lock_guard l(ptrs);
         return store;
     }
 
@@ -307,7 +307,7 @@ namespace barch::cluster {
             return false;
         }
         {
-            std::lock_guard l(ptrs);
+            barch::lock_guard l(ptrs);
             this->store = store;
         }
         const bool fresh = !store->load_config();
@@ -351,7 +351,7 @@ namespace barch::cluster {
         store->sync_in_background([n = notice] {
             std::shared_ptr<nuraft::raft_server> s;
             {
-                std::lock_guard l(n->m);
+                barch::lock_guard l(n->m);
                 s = n->server.lock();
             }
             if (s) s->notify_log_append_completion(true);
@@ -378,7 +378,7 @@ namespace barch::cluster {
         init.skip_initial_election_timeout_ = fresh && opt.join;
         closing->store(false);
         {
-            std::lock_guard l(calls_m);
+            barch::lock_guard l(calls_m);
             refusing.store(false);
         }
         /*
@@ -445,11 +445,11 @@ namespace barch::cluster {
              * in the one call, so the start belongs to the request that's sent.
              */
             if (t == nuraft::cb_func::RequestAppendEntries && p) {
-                std::lock_guard l(marks->m);
+                barch::lock_guard l(marks->m);
                 marks->peers[p->peerId].asking = std::chrono::steady_clock::now();
             } else if (t == nuraft::cb_func::SentAppendEntriesReq && p && p->ctx) {
                 const auto* req = static_cast<const nuraft::req_msg*>(p->ctx);
-                std::lock_guard l(marks->m);
+                barch::lock_guard l(marks->m);
                 auto& m = marks->peers[p->peerId];
                 if (req->get_type() != nuraft::msg_type::append_entries_request)
                     m.waiting = false;
@@ -460,7 +460,7 @@ namespace barch::cluster {
                 }
             } else if (t == nuraft::cb_func::ReceivedAppendEntriesResp && p && p->ctx) {
                 const auto* resp = static_cast<const nuraft::resp_msg*>(p->ctx);
-                std::lock_guard l(marks->m);
+                barch::lock_guard l(marks->m);
                 auto& m = marks->peers[p->peerId];
                 if (m.waiting && resp->get_accepted() && resp->get_term() == m.term) {
                     m.acked = m.sent;
@@ -483,12 +483,12 @@ namespace barch::cluster {
             return false;
         }
         {
-            std::lock_guard l(ptrs);
+            barch::lock_guard l(ptrs);
             this->server = server;
         }
         if (server) {
             {
-                std::lock_guard l(notice->m);
+                barch::lock_guard l(notice->m);
                 notice->server = server;
             }
             // anything the store synced before the server could be told
@@ -524,7 +524,7 @@ namespace barch::cluster {
          * after a cancel. Past that bound the group stops anyway, as it did before.
          */
         {
-            std::lock_guard l(calls_m);
+            barch::lock_guard l(calls_m);
             refusing.store(true);
         }
         // for TestClusterSlowHeartbeat - TODO 830
@@ -532,15 +532,18 @@ namespace barch::cluster {
             barch::log({"raft group", (uint64_t) opt.group, "most appends waiting at once",
                         most_waiting.load()});
         if (auto in = srv()) {
-            std::unique_lock l(calls_m);
-            const auto timeout = std::chrono::milliseconds(opt.client_timeout_ms);
-            if (!calls_done.wait_for(l, timeout, [&] { return calls == 0; })) {
+            barch::unique_lock l(calls_m);
+            // the waits spelled out: the analysis can't see into a predicate
+            const auto timeout = std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.client_timeout_ms);
+            while (calls > 0 && calls_done.wait_until(l.std_lock(), timeout) == std::cv_status::no_timeout) {}
+            if (calls > 0) {
                 const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                 while (calls > 0 && std::chrono::steady_clock::now() < until) {
                     l.unlock();
                     in->stop_server();
                     l.lock();
-                    calls_done.wait_for(l, std::chrono::milliseconds(10), [&] { return calls == 0; });
+                    if (calls > 0)
+                        calls_done.wait_for(l.std_lock(), std::chrono::milliseconds(10));
                 }
                 if (calls > 0)
                     barch::err({"raft group", (uint64_t) opt.group, "stopping with", (int64_t) calls,
@@ -549,7 +552,7 @@ namespace barch::cluster {
         }
         nuraft::ptr<nuraft::raft_server> s;
         {
-            std::lock_guard l(ptrs);
+            barch::lock_guard l(ptrs);
             s = std::move(server);
             server.reset();
         }
@@ -557,12 +560,12 @@ namespace barch::cluster {
             return;
         closing->store(true);
         {
-            std::lock_guard l(notice->m);
+            barch::lock_guard l(notice->m);
             notice->server.reset();
         }
         launcher.shutdown(5);
         smgr.reset();
-        std::lock_guard l(ptrs);
+        barch::lock_guard l(ptrs);
         store.reset();
     }
 
@@ -679,7 +682,7 @@ namespace barch::cluster {
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         for (;;) {
             {
-                std::lock_guard l(change);
+                barch::lock_guard l(change);
                 call c(*this);
                 const auto& s = c.s;
                 if (!s || !s->is_leader()) {
@@ -709,7 +712,7 @@ namespace barch::cluster {
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         for (;;) {
             {
-                std::lock_guard l(change);
+                barch::lock_guard l(change);
                 call c(*this);
                 const auto& s = c.s;
                 if (!s || !s->is_leader()) {
@@ -790,7 +793,7 @@ namespace barch::cluster {
             return false;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t term = s->get_term();
-        std::lock_guard l(lease_lock);
+        barch::lock_guard l(lease_lock);
         if (term == lease_term && now - lease_checked < std::chrono::milliseconds(50))
             return now < lease_until;
         std::vector<nuraft::ptr<nuraft::srv_config>> all;
@@ -804,7 +807,7 @@ namespace barch::cluster {
         const size_t need = majority > self ? majority - self : 0;
         std::vector<std::chrono::steady_clock::time_point> acked;
         {
-            std::lock_guard m(marks->m);
+            barch::lock_guard m(marks->m);
             for (const auto& [id, p] : marks->peers)
                 if (id != s->get_id() && voters.count(id) && p.acked_term == term)
                     acked.push_back(p.acked);
@@ -844,18 +847,25 @@ namespace barch::cluster {
         const size_t self = voters.count(s->get_id()) ? 1 : 0;
         const size_t need = majority > self ? majority - self : 0;
         const int32_t me = s->get_id();
-        auto vouched = [&] {
-            size_t n = 0;
-            for (const auto& [id, p] : marks->peers)
-                if (id != me && voters.count(id) && p.acked_term == term && p.acked >= asked) ++n;
-            return n >= need;
-        };
         for (;;) {
             {
-                std::unique_lock m(marks->m);
+                barch::unique_lock m(marks->m);
                 // a slice at a time, to see whether it still leads in between
                 const auto slice = std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
-                if (marks->acks.wait_until(m, slice, vouched)) {
+                // the wait spelled out: the analysis can't see into a predicate
+                // and one last look once the time's up, as a predicate gets
+                bool vouched = false;
+                bool late = false;
+                for (;;) {
+                    size_t n = 0;
+                    for (const auto& [id, p] : marks->peers)
+                        if (id != me && voters.count(id) && p.acked_term == term && p.acked >= asked) ++n;
+                    vouched = n >= need;
+                    if (vouched || late)
+                        break;
+                    late = marks->acks.wait_until(m.std_lock(), slice) == std::cv_status::timeout;
+                }
+                if (vouched) {
                     ++confirmed;
                     return true;
                 }
@@ -889,7 +899,7 @@ namespace barch::cluster {
     }
 
     bool raft_group::promote(int32_t id, int wait_ms, std::string& err) {
-        std::lock_guard l(change);
+        barch::lock_guard l(change);
         auto s = srv();
         if (!s || !s->is_leader()) {
             err = "not the leader";
@@ -933,6 +943,19 @@ namespace barch::cluster {
 
     void raft_group::save_range(uint64_t from, uint64_t to) {
         if (auto s = st()) s->save_range(from, to);
+    }
+
+    void raft_group::save_handoff(uint64_t from, uint64_t to, const std::string& line) {
+        if (auto s = st()) s->save_handoff(from, to, line);
+    }
+
+    void raft_group::clear_handoff() {
+        if (auto s = st()) s->clear_handoff();
+    }
+
+    std::string raft_group::pending_handoff() const {
+        auto s = st();
+        return s ? s->pending_handoff() : std::string{};
     }
 
     bool raft_group::range(uint64_t& from, uint64_t& to) const {

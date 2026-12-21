@@ -7,6 +7,7 @@
 
 #include "group_store.h"
 #include "nuraft.hxx"
+#include "thread_safety.h"
 
 #include <atomic>
 #include <chrono>
@@ -159,6 +160,10 @@ namespace barch::cluster {
         [[nodiscard]] uint64_t start_index() const;
         /** the shards this group owns, kept in its file - TODO 616 */
         void save_range(uint64_t from, uint64_t to);
+        /** see group_store::save_handoff - TODO 1149 */
+        void save_handoff(uint64_t from, uint64_t to, const std::string& line);
+        void clear_handoff();
+        [[nodiscard]] std::string pending_handoff() const;
         bool range(uint64_t& from, uint64_t& to) const;
         /** its space and that space's shard count, kept in its file - TODO 791 */
         void save_space(const std::string& name, uint64_t shards);
@@ -259,19 +264,19 @@ namespace barch::cluster {
 
         options opt;
         nuraft::ptr<nuraft::state_machine> machine;
-        mutable std::mutex ptrs;
-        std::shared_ptr<group_store> store;            // under ptrs
+        mutable barch::mutex ptrs;
+        std::shared_ptr<group_store> store BARCH_GUARDED_BY(ptrs);
         nuraft::ptr<state_mgr> smgr;                    // start and stop only
         nuraft::raft_launcher launcher;                 // start and stop only
-        nuraft::ptr<nuraft::raft_server> server;        // under ptrs
+        nuraft::ptr<nuraft::raft_server> server BARCH_GUARDED_BY(ptrs);
         std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> events;
         int32_t self_id{-1};
         std::string self_endpoint{};
-        mutable std::mutex change;      // one membership change at a time
-        mutable std::mutex lease_lock;
-        mutable std::chrono::steady_clock::time_point lease_checked{};
-        mutable std::chrono::steady_clock::time_point lease_until{};
-        mutable uint64_t lease_term{0};
+        mutable barch::mutex change;    // one membership change at a time
+        mutable barch::mutex lease_lock;
+        mutable std::chrono::steady_clock::time_point lease_checked BARCH_GUARDED_BY(lease_lock){};
+        mutable std::chrono::steady_clock::time_point lease_until BARCH_GUARDED_BY(lease_lock){};
+        mutable uint64_t lease_term BARCH_GUARDED_BY(lease_lock){0};
         mutable std::atomic<uint64_t> confirmed{0};
         mutable std::atomic<uint64_t> unconfirmed{0};
         // when this node, as leader, last sent each peer a request that peer
@@ -287,9 +292,9 @@ namespace barch::cluster {
                 uint64_t acked_term{0};
                 std::chrono::steady_clock::time_point acked{};  // that request's send time
             };
-            std::mutex m;
+            barch::mutex m;
             std::condition_variable acks;   // told when a peer's acked moves - TODO 785
-            std::map<int32_t, peer> peers;
+            std::map<int32_t, peer> peers BARCH_GUARDED_BY(m);
         };
         std::shared_ptr<lease_marks> marks = std::make_shared<lease_marks>();
         // shared with the callbacks NuRaft's threads run, which can outlive stop()
@@ -302,17 +307,17 @@ namespace barch::cluster {
         // stop() refuses new ones and waits for these before it shuts the server
         // down, which NuRaft doesn't do for them - TODO 787
         struct call;
-        mutable std::mutex calls_m;
+        mutable barch::mutex calls_m;
         mutable std::condition_variable calls_done;
-        mutable int calls{0};                       // under calls_m
+        mutable int calls BARCH_GUARDED_BY(calls_m){0};
         std::atomic<bool> refusing{false};          // set under calls_m
         std::atomic<uint64_t> appends_waiting{0};
         std::atomic<uint64_t> most_waiting{0};
         // who the store tells when more of the log is durable - TODO 625. Shared
         // with the store's sync thread, and emptied before the server stops
         struct durable_notice {
-            std::mutex m;
-            std::weak_ptr<nuraft::raft_server> server;
+            barch::mutex m;
+            std::weak_ptr<nuraft::raft_server> server BARCH_GUARDED_BY(m);
         };
         std::shared_ptr<durable_notice> notice = std::make_shared<durable_notice>();
     };

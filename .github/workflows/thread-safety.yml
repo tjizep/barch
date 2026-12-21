@@ -1,0 +1,50 @@
+name: Thread safety (Clang analysis)
+
+# Clang's thread-safety analysis over the files that use src/thread_safety.h -
+# TODO 1148. A field marked BARCH_GUARDED_BY(m) read or written without m held
+# fails the job. It only configures and parses: nothing is built, so it takes a
+# minute or two.
+#
+# Configure with the cluster on, so src/cluster/ is in the barchd target the
+# script takes its flags from, and with Makefiles, whose flags.make it reads.
+
+on:
+  push:
+    paths-ignore:
+      - "**/coverage.svg"
+      - "**/README.md"
+      - "**/DOCKER.md"
+  pull_request:
+    paths-ignore:
+      - "**/coverage.svg"
+      - "**/README.md"
+      - "**/DOCKER.md"
+  workflow_dispatch:
+
+concurrency:
+  group: thread-safety-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  thread-safety:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure with the cluster
+        run: |
+          set -xe
+          cmake -B build-tsa -G "Unix Makefiles" \
+             -DADD_WASM=ON \
+             -DBARCH_CLUSTER=ON \
+             -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Thread-safety analysis
+        run: |
+          set -xe
+          clang++ --version
+          ci/thread_safety.sh build-tsa

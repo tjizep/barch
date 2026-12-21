@@ -4234,7 +4234,7 @@ if (BARCH_CLUSTER AND TEST_OD)
     set_tests_properties(TestClusterSplitLive PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
-    # a follower's hand-off held open while its record lists the new group - TODO 1145
+    # a split's hand-off held, then crashed, at the test point handoff_applied - TODO 1145, 1147
     add_test(NAME TestClusterSplitHeld
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustersplitheldtest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

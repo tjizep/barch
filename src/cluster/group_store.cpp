@@ -91,13 +91,14 @@ namespace barch::cluster {
     }
 
     group_store::group_store(std::string path) : file(std::move(path)) {
+        barch::lock_guard l(m);     // nothing else has it yet; the analysis wants it held
         open_file();
     }
 
     group_store::~group_store() {
         if (syncer.joinable()) {
             {
-                std::lock_guard l(m);
+                barch::lock_guard l(m);
                 stopping = true;
             }
             sync_cv.notify_all();
@@ -237,6 +238,13 @@ namespace barch::cluster {
                 range_to = get_u64(p + 8);
                 has_range = true;
                 return;
+            case rec_handoff:
+                if (n < 16) return;
+                range_from = get_u64(p);
+                range_to = get_u64(p + 8);
+                has_range = true;
+                handoff_line.assign((const char*) p + 16, n - 16);
+                return;
             case rec_snapshot:
                 snapshot_bytes = to_buffer(p, n);
                 return;
@@ -312,7 +320,7 @@ namespace barch::cluster {
     // ---- background syncing - TODO 625 ---------------------------------------------
 
     void group_store::sync_in_background(std::function<void()> notify) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (background)
             return;
         on_durable = std::move(notify);
@@ -321,7 +329,7 @@ namespace barch::cluster {
     }
 
     nuraft::ulong group_store::last_durable_index() {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return background ? durable.load() : start + entries.size() - 1;
     }
 
@@ -333,9 +341,10 @@ namespace barch::cluster {
      * claims nothing (the rewrite synced the new file itself).
      */
     void group_store::sync_loop() {
-        std::unique_lock l(m);
+        barch::unique_lock l(m);
         for (;;) {
-            sync_cv.wait(l, [this] { return stopping || sync_wanted; });
+            while (!stopping && !sync_wanted)
+                sync_cv.wait(l.std_lock());
             if (stopping)
                 return;
             sync_wanted = false;
@@ -344,7 +353,8 @@ namespace barch::cluster {
                 std::error_code ec;
                 if (!std::filesystem::exists(hold_file, ec))
                     break;
-                sync_cv.wait_for(l, std::chrono::milliseconds(5), [this] { return stopping; });
+                if (!stopping)
+                    sync_cv.wait_for(l.std_lock(), std::chrono::milliseconds(5));
             }
             if (stopping)
                 return;
@@ -386,24 +396,24 @@ namespace barch::cluster {
     }
 
     nuraft::ulong group_store::next_slot() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return start + entries.size();
     }
 
     nuraft::ulong group_store::start_index() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return start;
     }
 
     nuraft::ptr<nuraft::log_entry> group_store::last_entry() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (entries.empty())
             return dummy();
         return clone(*entries.back());
     }
 
     nuraft::ulong group_store::append(nuraft::ptr<nuraft::log_entry>& entry) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         const nuraft::ulong index = start + entries.size();
         auto e = clone(*entry);
         ++appended_count;
@@ -414,7 +424,7 @@ namespace barch::cluster {
     }
 
     void group_store::write_at(nuraft::ulong index, nuraft::ptr<nuraft::log_entry>& entry) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         // entries from `index` on are being replaced, so whatever was durable there
         // isn't these
         ++generation;
@@ -437,7 +447,7 @@ namespace barch::cluster {
     }
 
     void group_store::end_of_append_batch(nuraft::ulong, nuraft::ulong) {
-        std::unique_lock l(m);
+        barch::unique_lock l(m);
         if (background) {
             sync_wanted = true;
             l.unlock();
@@ -450,7 +460,7 @@ namespace barch::cluster {
 
     nuraft::ptr<std::vector<nuraft::ptr<nuraft::log_entry>>>
     group_store::log_entries(nuraft::ulong from, nuraft::ulong to) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         auto out = nuraft::cs_new<std::vector<nuraft::ptr<nuraft::log_entry>>>();
         if (to <= from)
             return out;
@@ -463,13 +473,13 @@ namespace barch::cluster {
     }
 
     nuraft::ptr<nuraft::log_entry> group_store::entry_at(nuraft::ulong index) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         auto e = at(index);
         return e ? clone(*e) : dummy();
     }
 
     nuraft::ulong group_store::term_at(nuraft::ulong index) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         auto e = at(index);
         return e ? e->get_term() : 0;
     }
@@ -478,7 +488,7 @@ namespace barch::cluster {
         std::vector<nuraft::ptr<nuraft::buffer>> parts;
         size_t total = 0;
         {
-            std::lock_guard l(m);
+            barch::lock_guard l(m);
             for (nuraft::ulong i = index; i < index + (nuraft::ulong) cnt; ++i) {
                 auto e = at(i);
                 if (!e) break;
@@ -501,7 +511,7 @@ namespace barch::cluster {
     void group_store::apply_pack(nuraft::ulong index, nuraft::buffer& packed) {
         packed.pos(0);
         const nuraft::int32 count = packed.get_int();
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         ++generation;
         // what NuRaft's own store does: these entries from `index` on, and the log
         // starts wherever they start if it held nothing before them
@@ -568,7 +578,7 @@ namespace barch::cluster {
     }
 
     bool group_store::compact(nuraft::ulong last_log_index) {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (last_log_index < start)
             return true;
         std::string payload;
@@ -587,7 +597,7 @@ namespace barch::cluster {
     }
 
     bool group_store::flush() {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (unsynced)
             sync_or_die("flushing");
         return true;
@@ -595,7 +605,7 @@ namespace barch::cluster {
 
     void group_store::save_state(const nuraft::srv_state& s) {
         auto b = s.serialize();
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         write_record(rec_state, buffer_bytes(*b));
         state_bytes = nuraft::buffer::clone(*b);
         // a vote that isn't durable can be cast twice after a restart
@@ -603,7 +613,7 @@ namespace barch::cluster {
     }
 
     nuraft::ptr<nuraft::srv_state> group_store::read_state() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (!state_bytes)
             return nullptr;
         auto b = nuraft::buffer::clone(*state_bytes);
@@ -612,14 +622,14 @@ namespace barch::cluster {
 
     void group_store::save_config(const nuraft::cluster_config& c) {
         auto b = c.serialize();
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         write_record(rec_config, buffer_bytes(*b));
         config_bytes = nuraft::buffer::clone(*b);
         sync_or_die("saving the configuration");
     }
 
     nuraft::ptr<nuraft::cluster_config> group_store::load_config() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (!config_bytes)
             return nullptr;
         auto b = nuraft::buffer::clone(*config_bytes);
@@ -630,7 +640,7 @@ namespace barch::cluster {
         std::string payload;
         put_u32(payload, (uint32_t) server_id);
         payload.append(endpoint);
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         write_record(rec_self, payload);
         self_id = server_id;
         self_endpoint = endpoint;
@@ -639,7 +649,7 @@ namespace barch::cluster {
 
     void group_store::save_snapshot(nuraft::snapshot& snap, const std::string* xstate) {
         auto b = snap.serialize();
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (xstate) {
             write_record(rec_xstate, *xstate);
             xstate_bytes = *xstate;
@@ -653,7 +663,7 @@ namespace barch::cluster {
         std::string payload;
         put_u64(payload, from);
         put_u64(payload, to);
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         write_record(rec_range, payload);
         range_from = from;
         range_to = to;
@@ -662,18 +672,51 @@ namespace barch::cluster {
     }
 
     bool group_store::range(uint64_t& from, uint64_t& to) const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (!has_range) return false;
         from = range_from;
         to = range_to;
         return true;
     }
 
+    void group_store::save_handoff(uint64_t from, uint64_t to, const std::string& line) {
+        std::string payload;
+        put_u64(payload, from);
+        put_u64(payload, to);
+        payload.append(line);
+        barch::lock_guard l(m);
+        write_record(rec_handoff, payload);
+        range_from = from;
+        range_to = to;
+        has_range = true;
+        handoff_line = line;
+        sync_or_die("saving a hand-off");
+    }
+
+    void group_store::clear_handoff() {
+        barch::lock_guard l(m);
+        if (handoff_line.empty())
+            return;
+        std::string payload;
+        put_u64(payload, range_from);
+        put_u64(payload, range_to);
+        write_record(rec_handoff, payload);
+        // the run again as a range record, which a build without hand-off records reads
+        write_record(rec_range, payload);
+        handoff_line.clear();
+        sync_or_die("finishing a hand-off");
+    }
+
+    std::string group_store::pending_handoff() const {
+        barch::lock_guard l(m);
+        return handoff_line;
+    }
+
     void group_store::save_space(const std::string& name, uint64_t shards) {
         std::string payload;
         put_u64(payload, shards);
         payload.append(name);
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (name == space_name && shards == space_shards)
             return;
         write_record(rec_space, payload);
@@ -683,7 +726,7 @@ namespace barch::cluster {
     }
 
     bool group_store::space(std::string& name, uint64_t& shards) const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (space_shards == 0) return false;
         name = space_name;
         shards = space_shards;
@@ -691,12 +734,12 @@ namespace barch::cluster {
     }
 
     std::string group_store::xstate() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return xstate_bytes;
     }
 
     nuraft::ptr<nuraft::snapshot> group_store::last_snapshot() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (!snapshot_bytes)
             return nullptr;
         auto b = nuraft::buffer::clone(*snapshot_bytes);
@@ -704,7 +747,7 @@ namespace barch::cluster {
     }
 
     bool group_store::self(int32_t& server_id, std::string& endpoint) const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         if (self_id < 0)
             return false;
         server_id = self_id;
@@ -713,12 +756,12 @@ namespace barch::cluster {
     }
 
     uint64_t group_store::file_bytes() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return bytes;
     }
 
     uint64_t group_store::rewrites() const {
-        std::lock_guard l(m);
+        barch::lock_guard l(m);
         return rewritten;
     }
 
@@ -762,6 +805,10 @@ namespace barch::cluster {
             put_u64(r, range_from);
             put_u64(r, range_to);
             write_record(rec_range, r);
+            if (!handoff_line.empty()) {
+                r.append(handoff_line);
+                write_record(rec_handoff, r);
+            }
         }
         if (space_shards > 0) {
             std::string sp;

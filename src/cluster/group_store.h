@@ -6,6 +6,7 @@
 
 #include "nuraft.hxx"
 #include "statistics.h"
+#include "thread_safety.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -48,6 +49,10 @@ namespace barch::cluster {
      *   - space:    u64 shard count, then the name of the group's space - what a
      *               node coming back opens the space with, before its cluster group
      *               has caught up and can say (TODO 791)
+     *   - handoff:  u64 from, u64 to, then a split's hand-off line - the group's
+     *               new run and the hand-off the cluster's thread hasn't finished
+     *               yet, in one record so a crash can't keep one without the
+     *               other. An empty line clears it (TODO 1149)
      *
      * Opening the file replays every record. A record that's short or fails its
      * crc ends the file there: it's the tail of a write the process died in, and
@@ -124,7 +129,10 @@ namespace barch::cluster {
          * before it starts, so nothing appended is durable, or answered, until a
          * test lets it go. Set before sync_in_background.
          */
-        void hold_syncs(std::string f) { hold_file = std::move(f); }
+        void hold_syncs(std::string f) {
+            barch::lock_guard l(m);
+            hold_file = std::move(f);
+        }
         /** how many compactions kept more than they were asked to - for tests and INFO */
         [[nodiscard]] uint64_t log_holds() const { return holds.load(); }
         bool flush() override;
@@ -157,6 +165,17 @@ namespace barch::cluster {
         void save_range(uint64_t from, uint64_t to);
         /** false when no range was ever saved */
         bool range(uint64_t& from, uint64_t& to) const;
+        /**
+         * The group's new run and the hand-off that made it, in one record, synced
+         * before it returns - TODO 1149. It stays until clear_handoff, so a node
+         * that stops before the new group starts finishes the hand-off when it's
+         * back.
+         */
+        void save_handoff(uint64_t from, uint64_t to, const std::string& line);
+        /** the hand-off is finished: forget it, and keep the run */
+        void clear_handoff();
+        /** the hand-off saved and not cleared; empty when none */
+        [[nodiscard]] std::string pending_handoff() const;
         /** the group's space and its shard count; synced before it returns - TODO 791 */
         void save_space(const std::string& name, uint64_t shards);
         /** false when no space was ever saved */
@@ -183,7 +202,10 @@ namespace barch::cluster {
         /** how many times the file has been rewritten since it was opened - for tests */
         [[nodiscard]] uint64_t rewrites() const;
         /** whether opening it cut a torn tail off - for tests */
-        [[nodiscard]] bool tail_was_cut() const { return cut_tail; }
+        [[nodiscard]] bool tail_was_cut() const {
+            barch::lock_guard l(m);
+            return cut_tail;
+        }
 
     private:
         enum : uint8_t {
@@ -196,36 +218,39 @@ namespace barch::cluster {
             rec_snapshot = 7,
             rec_range = 8,
             rec_xstate = 9,
-            rec_space = 10
+            rec_space = 10,
+            rec_handoff = 11
         };
 
-        void open_file();
-        void replay(const std::string& bytes, uint64_t& good_end);
-        void apply_record(uint8_t type, const uint8_t* p, size_t n);
-        void write_record(uint8_t type, const std::string& payload);
-        void write_entry(nuraft::ulong index, const nuraft::log_entry& e);
-        void sync_or_die(const char* why);
-        void maybe_rewrite();
-        void rewrite();
-        nuraft::ptr<nuraft::log_entry> at(nuraft::ulong index) const;
+        // all of these under m
+        void open_file() BARCH_REQUIRES(m);
+        void replay(const std::string& bytes, uint64_t& good_end) BARCH_REQUIRES(m);
+        void apply_record(uint8_t type, const uint8_t* p, size_t n) BARCH_REQUIRES(m);
+        void write_record(uint8_t type, const std::string& payload) BARCH_REQUIRES(m);
+        void write_entry(nuraft::ulong index, const nuraft::log_entry& e) BARCH_REQUIRES(m);
+        void sync_or_die(const char* why) BARCH_REQUIRES(m);
+        void maybe_rewrite() BARCH_REQUIRES(m);
+        void rewrite() BARCH_REQUIRES(m);
+        nuraft::ptr<nuraft::log_entry> at(nuraft::ulong index) const BARCH_REQUIRES(m);
 
-        std::string file;
-        int fd{-1};
-        mutable std::mutex m;
-        nuraft::ulong start{1};
-        std::deque<nuraft::ptr<nuraft::log_entry>> entries{};
-        nuraft::ptr<nuraft::buffer> state_bytes{};
-        nuraft::ptr<nuraft::buffer> config_bytes{};
-        nuraft::ptr<nuraft::buffer> snapshot_bytes{};
-        std::string xstate_bytes{};
-        bool has_range{false};
-        uint64_t range_from{0};
-        uint64_t range_to{0};
-        std::string space_name{};
-        uint64_t space_shards{0};
-        int32_t self_id{-1};
-        std::string self_endpoint{};
-        uint64_t bytes{0};          // the file's length
+        const std::string file;
+        mutable barch::mutex m;
+        int fd BARCH_GUARDED_BY(m){-1};
+        nuraft::ulong start BARCH_GUARDED_BY(m){1};
+        std::deque<nuraft::ptr<nuraft::log_entry>> entries BARCH_GUARDED_BY(m){};
+        nuraft::ptr<nuraft::buffer> state_bytes BARCH_GUARDED_BY(m){};
+        nuraft::ptr<nuraft::buffer> config_bytes BARCH_GUARDED_BY(m){};
+        nuraft::ptr<nuraft::buffer> snapshot_bytes BARCH_GUARDED_BY(m){};
+        std::string xstate_bytes BARCH_GUARDED_BY(m){};
+        bool has_range BARCH_GUARDED_BY(m){false};
+        uint64_t range_from BARCH_GUARDED_BY(m){0};
+        uint64_t range_to BARCH_GUARDED_BY(m){0};
+        std::string handoff_line BARCH_GUARDED_BY(m){};     // a hand-off not yet finished - TODO 1149
+        std::string space_name BARCH_GUARDED_BY(m){};
+        uint64_t space_shards BARCH_GUARDED_BY(m){0};
+        int32_t self_id BARCH_GUARDED_BY(m){-1};
+        std::string self_endpoint BARCH_GUARDED_BY(m){};
+        uint64_t bytes BARCH_GUARDED_BY(m){0};          // the file's length
         /**
          * live_bytes, mirrored into statistics::raft_log_bytes - TODO 1021. The
          * entries are held in memory until a compaction drops them, outside the
@@ -247,10 +272,10 @@ namespace barch::cluster {
             }
             operator uint64_t() const { return v; }
         };
-        counted_bytes live_bytes{};     // roughly what a rewrite would write
-        uint64_t rewritten{0};
-        bool cut_tail{false};
-        bool unsynced{false};
+        counted_bytes live_bytes BARCH_GUARDED_BY(m){};     // roughly what a rewrite would write
+        uint64_t rewritten BARCH_GUARDED_BY(m){0};
+        bool cut_tail BARCH_GUARDED_BY(m){false};
+        bool unsynced BARCH_GUARDED_BY(m){false};
         std::atomic<uint64_t> appended_count{0};
         std::atomic<uint64_t> entry_sync_count{0};
         std::atomic<uint64_t> other_sync_count{0};
@@ -258,23 +283,23 @@ namespace barch::cluster {
         std::atomic<uint64_t> hold_cap{0};
         std::atomic<uint64_t> holds{0};
         std::atomic<long> slow_ms{0};
-        std::string hold_file;
+        std::string hold_file BARCH_GUARDED_BY(m);
         std::atomic<uint64_t> snapshot_hold_from{0};
         std::atomic<int64_t> snapshot_hold_ms{0};     // steady clock, when last sent
 
         // ---- background syncing - TODO 625 ----
         void sync_loop();
-        void note_synced();                     // under m: all of it is durable
+        void note_synced() BARCH_REQUIRES(m);   // all of it is durable
         // the last index known to be in the file and synced
         std::atomic<nuraft::ulong> durable{0};
         // moved by anything that replaces entries or the file, so a sync that
         // began before it doesn't claim what it never covered
-        uint64_t generation{0};
-        bool background{false};
-        bool sync_wanted{false};
-        bool stopping{false};
+        uint64_t generation BARCH_GUARDED_BY(m){0};
+        bool background BARCH_GUARDED_BY(m){false};
+        bool sync_wanted BARCH_GUARDED_BY(m){false};
+        bool stopping BARCH_GUARDED_BY(m){false};
         std::condition_variable sync_cv;
-        std::function<void()> on_durable{};
+        std::function<void()> on_durable{};     // set before the syncer starts
         std::thread syncer{};
     };
 }

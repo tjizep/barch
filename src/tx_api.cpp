@@ -88,7 +88,7 @@ namespace barch {
         {
             std::lock_guard l(listed_lock());
             for (const auto& s : listed()) {
-                std::lock_guard one(s->m);
+                barch::lock_guard one(s->m);
                 rows.push_back(row{s->id, s->space, s->who, s->function, s->command, s->waiting, s->waiting_on,
                                    s->holds_what, s->held, s->holds, ms_since(s->began, now),
                                    ms_since(s->since, now), s->committing, s->waiting_gate});
@@ -127,7 +127,7 @@ namespace barch {
         : s(std::move(st)) {
         if (!s)
             return;
-        std::lock_guard l(s->m);
+        barch::lock_guard l(s->m);
         function = s->function;
         command = s->command;
         if (!fn.empty())
@@ -139,7 +139,7 @@ namespace barch {
     tx_running_scope::~tx_running_scope() {
         if (!s)
             return;
-        std::lock_guard l(s->m);
+        barch::lock_guard l(s->m);
         s->function = function;
         s->command = command;
         s->since = std::chrono::steady_clock::now();
@@ -148,7 +148,7 @@ namespace barch {
     tx_waiting_scope::tx_waiting_scope(tx_status* st, std::string what, std::string on, bool gate) : s(st) {
         if (!s)
             return;
-        std::lock_guard l(s->m);
+        barch::lock_guard l(s->m);
         s->waiting = std::move(what);
         s->waiting_on = std::move(on);
         s->waiting_gate = gate;
@@ -158,7 +158,7 @@ namespace barch {
     tx_waiting_scope::~tx_waiting_scope() {
         if (!s)
             return;
-        std::lock_guard l(s->m);
+        barch::lock_guard l(s->m);
         s->waiting.clear();
         s->waiting_on.clear();
         s->waiting_gate = false;
@@ -397,7 +397,7 @@ namespace barch {
              * command or a wait is the server holding it.
              */
             if (t.status) {
-                std::lock_guard l(t.status->m);
+                barch::lock_guard l(t.status->m);
                 const auto now = std::chrono::steady_clock::now();
                 const auto space = t.space ? t.space->get_canonical_name() : std::string();
                 barch::log({"transaction", t.id, "in", space.empty() ? std::string("default") : space,
@@ -520,7 +520,7 @@ namespace barch {
             t.failed = "TXDEADLOCK " + arg + " is locked by " + ring + ", which waits on this one. Its locks are let go of";
             t.release_locks();
             if (t.status) {
-                std::lock_guard l(t.status->m);
+                barch::lock_guard l(t.status->m);
                 t.status->holds = 0;
                 t.status->held.clear();
             }
@@ -570,7 +570,7 @@ namespace barch {
                 return {};
             t.locked.insert(key);
             if (t.status && listed) {
-                std::lock_guard l(t.status->m);
+                barch::lock_guard l(t.status->m);
                 ++t.status->holds;
                 if (t.status->held.size() < tx_status::held_shown)
                     t.status->held.push_back(arg);
@@ -639,7 +639,7 @@ namespace barch {
                     return why;
             }
             if (t.status) {
-                std::lock_guard l(t.status->m);
+                barch::lock_guard l(t.status->m);
                 if (t.status->held.size() < tx_status::held_shown)
                     t.status->held.push_back(said);
             }
@@ -694,7 +694,7 @@ namespace barch {
                     return why;
             }
             if (t.status) {
-                std::lock_guard l(t.status->m);
+                barch::lock_guard l(t.status->m);
                 if (t.status->held.size() < tx_status::held_shown
                     && std::find(t.status->held.begin(), t.status->held.end(), said) == t.status->held.end())
                     t.status->held.push_back(said);
@@ -744,7 +744,7 @@ namespace barch {
             return {};
         std::shared_ptr<tx_locks> locks;
         {
-            std::lock_guard l(ks->versions_mu);
+            barch::lock_guard l(ks->versions_mu);
             locks = ks->locks;
         }
         if (!locks || !locks->any())
@@ -829,7 +829,7 @@ namespace barch {
             return;
         std::shared_ptr<tx_locks> locks;
         {
-            std::lock_guard l(ks->versions_mu);
+            barch::lock_guard l(ks->versions_mu);
             locks = ks->locks;
         }
         if (locks && !locks->held_by_other(owner, key).empty())
@@ -840,7 +840,7 @@ namespace barch {
     void tx_lock_waiting(tx_status* s, const std::string& command, const tx_lock_busy* busy) {
         if (!s)
             return;
-        std::lock_guard l(s->m);
+        barch::lock_guard l(s->m);
         const auto now = std::chrono::steady_clock::now();
         if (!busy && !s->waiting.empty())
             s->last_wait = s->command + " waited for " + s->waiting + " held by " + s->waiting_on + " for " +

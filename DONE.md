@@ -52940,3 +52940,103 @@ Verified:
 - TSan: a scratch tree like CI's build-tsan, configured offline from the
   ubsan tree's sources. TestClusterSplitHeld passed 4 of 4 and the same set
   passed 12 of 12, with no TSan reports.
+
+## 1092. docs/ADDITIONAL-TESTS.md: ways to find more bugs [20-12-2026]
+The page lists the bug-finding tests that run now and the kinds to add, in
+order of value.
+
+Checking the list against the repo changed it. Three of the eight ideas were
+already in place:
+- fault injection and history checks: the soak job runs nemesis.py (kill,
+  pause, isolate, delay, loss, split, asymmetric) and checks with Elle;
+- differential testing against Valkey: test/valkey_diff_fuzz.py and
+  test/valkeytrans/differential.py;
+- mutation testing: planned in docs/MUTATION-TESTING.md (TODO 1137).
+Single-node crash consistency is covered by test/torn_write_fuzz.py, so the
+crash-point idea narrowed to the cluster. The fuzz job already builds with
+clang, so a thread-safety job can run on the same runners. This machine has
+the LLVM 18 libraries but no clang.
+
+What's left to add: named hold points (TODO 1147), clang thread-safety
+analysis (TODO 1148), crash points in the cluster, fuzz targets for Raft
+messages, group and snapshot files, control entries and function input, and
+a full mutation run.
+
+## 1093. A follower killed after applying a split's hand-off rejoined the new group as an outsider [20-12-2026]
+Found by the crash case of TestClusterSplitHeld, the first use of the
+handoff_applied test point (TODO 1147). A second split killed one follower at
+that point, then restarted it.
+
+Cause: the hand-off queue was only in memory, and the shrunk run was saved to
+the old group's file first. On restart the old group replayed the hand-off
+entry. apply_control saw its saved run already short ("applied before: a
+replay") and returned, so nothing queued the hand-off again. open_spaces then
+saw no hand-off coming and no group owning the shards. It copied the space over
+the network (21 records) and started the new group "waiting to be added". In
+the test the group's leader already listed the node, so it caught up and the
+copies matched. It's the state node 1 was stuck in on CI (DONE 1091). The
+check failed 4 of 4.
+
+Fix:
+- group_store has a `handoff` record (type 11): the new run and the hand-off
+  line in one record, so a crash keeps both or neither. apply_control saves it
+  in place of the range, under handoffs_lock as before.
+- process_handoffs clears it once the new group has started, or finds it
+  already running. The clear also writes a plain range record, so a build
+  without hand-off records still sees the short run. Older builds skip the
+  new record, as they skip any type they don't know.
+- A file rewrite keeps a pending hand-off. So a snapshot of the old group
+  taken after the hand-off, which TODO 1149 left open, doesn't lose it.
+- A group that starts from its log with a hand-off still pending queues it
+  again (resume_handoff), unless the new group's file exists here already.
+- open_spaces also waits for a split's new group while a stopped old group of
+  the space holds the hand-off to it. That covers the start, when the old
+  group may come later in the list. The file check runs before the locks,
+  which is safe because groups start only on the cluster thread.
+
+The restarted node now logs "group 2 finishes its hand-off of shards 24 to
+31 of orders to group 3" and starts group 3 as a new group from its own
+shards.
+
+Not tested: a follower that was behind and gets the old group's snapshot from
+the leader never applies the entry, so it has no pending hand-off. What it
+does then is unknown.
+
+Verified:
+- ASan+UBSan: TestClusterSplitHeld passed 4 of 4. The split, transaction,
+  restart and rebuild set (TestClusterSplit*, TxSplit, Tx, Transactions,
+  RestartShards, Rebuild, CatchUp, TestRaftGroup) passed, 16 of 16.
+- TSan (scratch tree like CI's): TestClusterSplitHeld passed 2 of 2, and the
+  same set passed 16 of 16.
+
+## 1094. TSan saw tx_versions::recycle race a Raft commit [21-12-2026]
+TODO 1150. TestClusterTxRead under TSan ended with node 1 exiting 66 in about
+one run of five. recycle -> resident_estimate read a dropped layer shard's
+arena counters with no lock. A commit thread had written them in
+version_prior -> insert_tomb under that shard's write lock.
+
+Not a real race. A layer shard is reached only through `layers`, under `mu`:
+layer_shard and layers_from copy the pointer out from there. trim moves a
+dropped layer out of `layers` under `mu`. After that nobody can take the
+shard again. Raw pointer users (shared_from_this in shard methods) all run
+under a shared_ptr they hold. So use_count() == 1 does mean every writer let
+go. The acquire fence DONE 1032 put after use_count() was correct. TSan does
+not model standalone fences, so it kept reporting.
+
+Fix, in src/key_space.cpp: recycle takes the shard's write lock
+(storage_release) before resident_estimate, and holds it while it empties the
+shard. The writer wrote under that lock, so the unlock and lock give a
+happens-before TSan sees. The fence is gone. emptied_shard was split:
+emptied_locked does the work with the lock held, and emptied_shard locks and
+calls it for the overlay pool. The lock is taken once, as before; it is just
+taken earlier. Lock order is shard lock, then spare_mu. Nothing takes them the
+other way round: spare_or_new and layer_shard lock no shard under spare_mu.
+
+No new test. The task called for one only if the race was real. The evidence
+is the TSan run rate.
+
+Verified (TSan scratch tree, by hand, setarch -R, empty BARCH_TEST_ROOT,
+log_path for reports): TestClusterTxRead passed 20 of 20 with no report file.
+Before, one in five failed. Twenty clean runs by chance would be about 1 in 87.
+The short TSan suite (BARCH_TEST_SCALE=0.05 ctest -L short, empty
+BARCH_TEST_ROOT) passed 267 of 267, with no TSan report in its output.

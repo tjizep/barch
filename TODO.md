@@ -4506,3 +4506,55 @@
 1144. [Done] TestReplyKeep under TSan was measuring zstd [19-12-2026] Nr 1089 4472569
 
 1145. [Done] A member of a split group joined the new group as an outsider [20-12-2026] Nr 1091 638f796
+
+1146. [Done] docs/ADDITIONAL-TESTS.md: ways to find more bugs [20-12-2026] Nr 1092 638f796
+
+1147. Named test hold points, so a test can force a race at any of them (20-12-2026)
+    Asked: "then we can start with 1 and 2", item 1. Generalize
+    BARCH_TEST_HANDOFF_HOLD (TODO 1145) into named points that a test switches on.
+    Open: which points, what each waits for, and whether a sweep runs the cluster
+    tests once per point. Settled by: the design agreed, the hold points in, and
+    each one shown to force a real interleaving in a test.
+    So far (20-12-2026): src/test_point.h, BARCH_TEST_POINTS and
+    BARCH_TEST_POINT_DIR, hold and crash armed by files, docs/TEST-POINTS.md,
+    ticks in CLUSTER INFO. handoff_applied replaces BARCH_TEST_HANDOFF_HOLD. Its
+    hold case fails 2 of 2 on the old order and passes 4 of 4 on the fix; its
+    crash case found TODO 1149. Left: more points, the old one-off hooks moved
+    onto points, and a sweep.
+
+1148. Clang thread-safety annotations on the cluster's locks (20-12-2026)
+    Asked: "then we can start with 1 and 2", item 2. Mark fields GUARDED_BY their
+    mutex so clang's -Wthread-safety flags an access without the lock.
+    Open: no clang here (only LLVM 18 libraries), and builds run offline. GitHub's
+    ubuntu-24.04 runners have clang. std::mutex carries no annotations under
+    libstdc++, so it needs annotated wrapper types. Settled by: the analysis runs
+    (locally or in a CI job) over src/cluster/ with no warnings left unexplained.
+    So far (20-12-2026): clang 18 installed here. src/thread_safety.h (macros,
+    barch::mutex, shared_mutex, lock_guard, unique_lock, shared_lock),
+    ci/thread_safety.sh, .github/workflows/thread-safety.yml. cluster.cpp: 13
+    mutexes and 75 guards moved over, 15 fields marked GUARDED_BY. Two
+    warnings: `stopping` written in start() without tick_lock before the
+    threads exist (now under it), and `last_heartbeat`, which only the beater
+    thread uses (annotation dropped, comment says so). A probe file showed the
+    check catches an unguarded read, a write under a shared lock, an access
+    after unlock() and a call without a REQUIRES lock, and stays quiet on the
+    right uses. GCC builds; 19 cluster tests pass under ASan and TSan. The CI
+    job is untried until a push. Left: raft_group.cpp, group_store,
+    cluster_api.cpp, and the other mutexes in src/.
+    Then (21-12-2026): group_store (one mutex, 24 fields, 10 helpers marked
+    REQUIRES), raft_group (ptrs, lease, lease marks, call count, durable
+    notice), tx_status (every field under m) and key_space's versions_mu and
+    tx_settle_lock. cluster_api.cpp has no mutexes of its own; it uses those.
+    One finding: BEGINTX filled in a new tx_status without its lock, before
+    any other thread could see it. Not a race; it takes the lock now. Waits
+    with a predicate that reads a guarded field became loops, since the
+    analysis can't see into a lambda. The script follows includes through
+    headers (71 files now) and runs them in parallel, about 30s; a removed
+    lock fails it with exit 123. GCC builds; 82 tests (tx, group store, Raft
+    group, cluster split/tx/lease) pass under ASan, and 81 of 82 under TSan.
+    The one was TestClusterTxRead, which is TODO 1150, not this. Left: the
+    other mutexes in src/.
+
+1149. [Done] A follower killed after a split's hand-off rejoined as an outsider [20-12-2026] Nr 1093 23e1efa
+
+1150. [Done] TSan saw tx_versions::recycle race a Raft commit [21-12-2026] Nr 1094 23e1efa

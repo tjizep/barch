@@ -27,6 +27,7 @@
 
 #include "aof_log.h"
 #include "commit_gate.h"
+#include "thread_safety.h"
 
 namespace barch {
     namespace foreign { struct sql_backend; }
@@ -438,7 +439,7 @@ namespace barch {
          * it - TODO 450, so a space that never has one pays nothing. Never goes back.
          */
         std::atomic<bool> tx_used{false};
-        mutable std::mutex tx_settle_lock;
+        mutable barch::mutex tx_settle_lock;
         // made by make_scratch or make_overlay, so give_back may keep it - TODO 711
         bool reusable_scratch{false};
         bool reusable_overlay{false};
@@ -448,14 +449,14 @@ namespace barch {
          * is this space's own pointer, kept weakly.
          */
         std::shared_ptr<tx_versions> versions_for_tx(const key_space_ptr& self);
-        std::mutex versions_mu;
-        std::shared_ptr<tx_versions> versions;
+        barch::mutex versions_mu;
+        std::shared_ptr<tx_versions> versions BARCH_GUARDED_BY(versions_mu);
         /**
          * Its key locks, made at its first pessimistic BEGINTX and put on every shard
          * then, and at every one after (a shard put in since gets it too) - TODO 719
          */
         std::shared_ptr<tx_locks> locks_for_tx();
-        std::shared_ptr<tx_locks> locks;
+        std::shared_ptr<tx_locks> locks BARCH_GUARDED_BY(versions_mu);
         // set with `locks`: a write in a space that never had one doesn't look for them
         std::atomic<bool> has_locks{false};
         // emptied overlays of this space, for its next transactions - TODO 711, and

@@ -53180,3 +53180,24 @@ raftgrouptest has the first three NuRaft ones and wasmfunctiontest the WASM one.
 Each failed without its fix. Short and cluster suites under ASan: 277 of 277.
 Cluster suite under TSan: 81 of 81. Last fuzz runs, 2 to 8 minutes each, were
 clean, from 2 million runs (Raft messages, Luau) to 58 million (WASM).
+
+## 1099. The NuRaft pin has TODO 1153's fixes [22-12-2026]
+
+TODO 1154. Six commits on the fork's `barch` branch, cdaf46f to e12c869, one per fix.
+CMakeLists.txt pins e12c869. CI on 5973a9a: the fuzz job and the three cluster jobs
+pass. The commit before it, 28126e5, had the new tests and the old pin. There the
+fuzz job stopped on an unsigned answer that was taken, and TestRaftGroup failed.
+
+## 1100. TestQueueRetry read the queue's counts too early [22-12-2026]
+
+TODO 1155. The Windows job failed it on dd6b985 and 5973a9a. The server was right.
+`QUEUE STATUS` takes `waiting` from a snapshot the queue's thread publishes, some time
+after a push. The test pushed, asked once, and wanted the full count.
+
+The test waits for the count now, then checks that nothing failed or was dead
+lettered. Its two checks after a run of pushes both had this.
+
+Reproduced on Linux under ASan with eight copies at once: 4 failures in about 48 runs,
+each with waiting=200 where the test wants 201. With the queue's thread held back half
+a second, the old test failed 3 of 3 and the new one passed 3 of 3. New test under the
+same load: 96 of 96. The Windows log itself wasn't read, only which test failed.

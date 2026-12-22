@@ -4534,8 +4534,6 @@
 
 1153. [Done] Fuzz targets for Raft and function input, and the eight bugs they found [22-12-2026] Nr 1098 ef71221
 
-1154. Move the NuRaft pin to a commit with TODO 1153's fixes (22-12-2026)
-    Pushed to the fork's `barch` branch as six commits, cdaf46f to e12c869, and
-    CMakeLists.txt pins e12c869. A build from the pinned archive passes TestRaftGroup
-    and TestClusterCrash under ASan. Still open: CI hasn't run it. Settled by: the
-    cluster and fuzz jobs green on the commit that has the new pin.
+1154. [Done] The NuRaft pin has TODO 1153's fixes, and CI passes on it [22-12-2026] Nr 1099 5973a9a
+
+1155. [Done] TestQueueRetry read the queue's counts too early [22-12-2026] Nr 1100 5973a9a

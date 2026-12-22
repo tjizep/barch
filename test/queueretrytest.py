@@ -104,6 +104,8 @@ try:
     # pushes wake the queue; none of them may count against the message
     for i in range(20):
         r.execute_command("QUEUE", "PUSH", "u", "u%d" % (i + 2))
+    # the queue's thread publishes the counts, some time after a push - TODO 1155
+    assert wait_until(lambda: status(r, "u")["waiting"] == "21"), status(r, "u")
     s = status(r, "u")
     assert s["failed"] == "0" and s["dead"] == "0" and s["waiting"] == "21", s
     print("granting the right delivers them", flush=True)
@@ -120,6 +122,7 @@ try:
     # each push wakes the queue, which used to try the head again
     for i in range(200):
         r.execute_command("QUEUE", "PUSH", "f", "g%d" % i)
+    assert wait_until(lambda: status(r, "f")["waiting"] == "201"), status(r, "f")
     s = status(r, "f")
     # the delay doubles from 10 ms; 20 attempts would take hours
     assert s["dead"] == "0" and int(s["failed"]) < 20 and s["waiting"] == "201", s

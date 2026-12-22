@@ -986,24 +986,6 @@ namespace barch {
         return h;
     }
 
-    std::string tx_range_key(art::value_type lo, art::value_type hi) {
-        std::string out;
-        put_u32(out, (uint32_t) lo.size);
-        out.append(lo.chars(), lo.size);
-        out.append(hi.chars(), hi.size);
-        return out;
-    }
-
-    bool tx_range_from(const std::string& packed, std::string& lo, std::string& hi) {
-        size_t at = 0;
-        uint32_t n = 0;
-        if (!get_u32(packed, at, n) || packed.size() - at < n)
-            return false;
-        lo.assign(packed, at, n);
-        hi.assign(packed, at + n, std::string::npos);
-        return true;
-    }
-
     uint64_t tx_range_hash(const heap::vector<shard_ptr>& levels, art::value_type lo, art::value_type hi) {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](const void* p, size_t n) {
@@ -1066,35 +1048,5 @@ namespace barch {
         for (auto s = t; s; s = s->sources())
             levels.push_back(s);
         return tx_range_hash(levels, lo, hi);
-    }
-
-    std::string tx_read_word(uint32_t shard, const std::string& space, const std::string& key, uint64_t hash) {
-        std::string out;
-        put_u32(out, shard);
-        put_u32(out, (uint32_t) space.size());
-        out += space;
-        put_u32(out, (uint32_t) key.size());
-        out += key;
-        put_u32(out, (uint32_t) (hash & 0xffffffffu));
-        put_u32(out, (uint32_t) (hash >> 32));
-        return out;
-    }
-
-    bool tx_read_from(const std::string& word, uint32_t& shard, std::string& space, std::string& key,
-                      uint64_t& hash) {
-        size_t at = 0;
-        uint32_t n = 0, lo = 0, hi = 0;
-        if (!get_u32(word, at, shard) || !get_u32(word, at, n) || word.size() - at < n)
-            return false;
-        space.assign(word, at, n);
-        at += n;
-        if (!get_u32(word, at, n) || word.size() - at < n)
-            return false;
-        key.assign(word, at, n);
-        at += n;
-        if (!get_u32(word, at, lo) || !get_u32(word, at, hi) || at != word.size())
-            return false;
-        hash = ((uint64_t) hi << 32) | lo;
-        return true;
     }
 }

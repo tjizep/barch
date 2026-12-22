@@ -1,0 +1,1 @@
+{"service": {"kind": "queue", "name": "q", "space": "s", "call": "f", "user": "u", "batch": 10, "max_attempts": 3}}

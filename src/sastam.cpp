@@ -185,6 +185,13 @@ void *heap::counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size
     return r + counted_header;
 }
 
+size_t heap::counted_size(const void *ptr) {
+    if (!ptr) return 0;
+    size_t was = 0;
+    memcpy(&was, static_cast<const uint8_t *>(ptr) - counted_header, sizeof was);
+    return was;
+}
+
 void heap::counted_free(std::atomic<uint64_t>& count, void *ptr) {
     if (!ptr)
         return;

@@ -107,27 +107,54 @@ Left as they are:
 - Locals (`vklock`, `first_mut`): an attribute can't go on a local.
 - `circular_queue.h`, which nothing includes.
 
-### 3. Crash points in the cluster
+### 3. Crash points in the cluster (TODO 1152)
 
 `test/torn_write_fuzz.py` covers one node's files. The soak job kills cluster
-nodes at random times. A crash point kills barchd at a named place instead: in
-a Raft log append, a snapshot install, or between a split's hand-off and the
-new group's start. The test restarts the node and checks that no acknowledged
-write is lost and its copy matches the others.
+nodes at random times. `test/clustercrashtest.py` kills barchd at a named place
+instead: in a log append, a compaction, a log rewrite, a snapshot taken or
+installed, a split or a JOIN. Then it restarts the node and checks that every
+acknowledged write reads back and the three copies match.
 
-A crash point can reuse the hold points from item 1: stop there, then kill.
+It uses the test points from item 1. `docs/TEST-POINTS.md` lists them. Give it
+point names to run only those cases.
 
-A filesystem that drops unsynced writes tests power loss the same way. LazyFS
-is one.
+Its first runs found five bugs. DONE 1097 has them. Two lost acknowledged
+writes with no crash needed.
 
-### 4. More fuzz targets
+Next:
 
-These inputs come from the network or disk and have no fuzz target yet:
+- A filesystem that drops unsynced writes, for power loss. A test point's crash
+  leaves the page cache, so a missing sync doesn't show. LazyFS is one.
+- Crash points in a rebuild and in a transaction across groups.
 
-- Raft messages from peers
-- snapshot and group files read at start
-- the cluster's control entries, such as `handoff`
-- Luau and WASM function input
+### 4. More fuzz targets (TODO 1153)
+
+The fuzz job runs six more targets. Each takes bytes that come from the network, a
+disk or a user:
+
+| Target | What it reads |
+|---|---|
+| `fuzz_raft_message` | bytes on a Raft group's port, and what a peer answers. A real group listens |
+| `fuzz_group_file` | a group's file, raw or with every checksum right |
+| `fuzz_raft_entry` | a batch, a command, a hand-off line, a snapshot's batches, a transaction's reads |
+| `fuzz_function_meta` | a Luau header, a WASM module's sections, a declared transport |
+| `fuzz_luau_source` | Luau source, compiled, loaded and run with a cap on memory and time |
+| `fuzz_wasm_module` | a WASM module, loaded and called with a cap on memory and instructions |
+
+A crash isn't the only failure. `fuzz_raft_message` stops if an unsigned message
+changes the group or an unsigned answer is taken. `fuzz_group_file` stops if a file
+reads differently the second time.
+
+They found eight bugs. DONE 1098 has them. Four were in NuRaft. Three of those
+needed no secret, only a way to reach a Raft port or to answer in a member's place.
+
+Next:
+
+- Signed messages. Only a member can send one, so NuRaft trusts what it says. A
+  target that signs its input would show what a broken member can do to the others.
+- barch's own WASM imports. `fuzz_wasm_module` skips a module that imports any.
+- Memory a stranger can hold. A Raft port reads up to 1GB before it checks a
+  signature.
 
 ### 5. A full mutation run
 

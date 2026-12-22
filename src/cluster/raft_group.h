@@ -153,6 +153,14 @@ namespace barch::cluster {
         [[nodiscard]] uint64_t member_index(int32_t id) const;
         /** the data files' snapshot, and saving one - see group_store */
         void save_snapshot(nuraft::snapshot& s, const std::string* xstate = nullptr);
+        /** the snapshot NuRaft installs next - see group_store::install_next */
+        void install_next(nuraft::snapshot& s, const std::string& xstate);
+        /**
+         * Asked before a member takes a snapshot's last object: false turns it down,
+         * and the leader sends the snapshot again from its first - TODO 1152. Set
+         * before start().
+         */
+        void on_last_object(std::function<bool()> f) { last_object = std::move(f); }
         [[nodiscard]] nuraft::ptr<nuraft::snapshot> last_snapshot() const;
         /** the batches across groups the last snapshot kept - TODO 666 */
         [[nodiscard]] std::string xstate() const;
@@ -270,6 +278,7 @@ namespace barch::cluster {
         nuraft::raft_launcher launcher;                 // start and stop only
         nuraft::ptr<nuraft::raft_server> server BARCH_GUARDED_BY(ptrs);
         std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> events;
+        std::function<bool()> last_object{};
         int32_t self_id{-1};
         std::string self_endpoint{};
         mutable barch::mutex change;    // one membership change at a time

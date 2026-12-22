@@ -1,0 +1,1 @@
+{"deadline_ms": 50, "slice_insns": 1000, "write": false, "overtime": true, "replicate": "log", "transport": {"kind": "resp", "methods": {"PING": {"export": "ping", "arity": 1, "categories": ["read"]}}}}

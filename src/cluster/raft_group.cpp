@@ -11,6 +11,7 @@
 
 #include "lzr_log.h"
 #include "test_jitter.h"
+#include "test_point.h"
 
 #include <algorithm>
 #include <chrono>
@@ -310,6 +311,8 @@ namespace barch::cluster {
             barch::lock_guard l(ptrs);
             this->store = store;
         }
+        // the group's file is there, and says nothing yet if it's new - TODO 1152
+        barch::test::point("group_file_opened", opt.group);
         const bool fresh = !store->load_config();
         if (!store->self(self_id, self_endpoint)) {
             self_id = opt.server_id;
@@ -319,6 +322,15 @@ namespace barch::cluster {
         smgr = nuraft::cs_new<state_mgr>(store, self_id, self_endpoint,
                                          fresh ? opt.initial_members : std::vector<std::pair<int32_t, std::string>>{},
                                          isolated);
+
+        /*
+         * Who's in a new group goes in its file before it starts - TODO 1152. NuRaft
+         * saves it only once an entry with it commits, and a node killed before that
+         * came back to a file with no members in it, and started a group of one. One
+         * waiting to be added has no members to write yet.
+         */
+        if (fresh && !opt.join)
+            store->save_config(*smgr->load_config());
 
         nuraft::raft_params params;
         params.heart_beat_interval_ = opt.heartbeat_ms;
@@ -429,6 +441,14 @@ namespace barch::cluster {
              * it. The leader just sees no answer from a node that's going anyway.
              */
             if (t == nuraft::cb_func::ProcessReq && closing->load())
+                return nuraft::cb_func::ReturnCode::ReturnNull;
+            /*
+             * A leader goes on from the object it had got to, so a member that
+             * restarted since can be sent the last one with nothing copied - TODO
+             * 1152. NuRaft compacts the log and applies whatever this accepts.
+             */
+            if (t == nuraft::cb_func::SaveSnapshot && p && p->ctx && last_object
+                && static_cast<nuraft::snapshot_sync_req*>(p->ctx)->is_done() && !last_object())
                 return nuraft::cb_func::ReturnCode::ReturnNull;
             /*
              * The lease's marks - TODO 782. NuRaft keeps one request in flight to
@@ -934,6 +954,10 @@ namespace barch::cluster {
     std::string raft_group::xstate() const {
         auto s = st();
         return s ? s->xstate() : std::string();
+    }
+
+    void raft_group::install_next(nuraft::snapshot& snap, const std::string& xstate) {
+        if (auto s = st()) s->install_next(snap, xstate);
     }
 
     nuraft::ptr<nuraft::snapshot> raft_group::last_snapshot() const {

@@ -53067,3 +53067,116 @@ Checked the other tests that expect COMPRESS to answer 1.
 `crossspacestatetest.py` does SET then COMPRESS at once. It did not fail even
 with a 1 ms tick: a fresh write marks the key hot, so the pass needs two ticks,
 and the gap is short. Left as it is.
+
+## 1096. Clang thread-safety annotations on every mutex in src/ [21-12-2026]
+
+Asked: "then we can start with 1 and 2", item 2. Mark fields GUARDED_BY their
+mutex so clang's -Wthread-safety flags an access without the lock.
+Open: no clang here (only LLVM 18 libraries), and builds run offline. GitHub's
+ubuntu-24.04 runners have clang. std::mutex carries no annotations under
+libstdc++, so it needs annotated wrapper types. Settled by: the analysis runs
+(locally or in a CI job) over src/cluster/ with no warnings left unexplained.
+So far (20-12-2026): clang 18 installed here. src/thread_safety.h (macros,
+barch::mutex, shared_mutex, lock_guard, unique_lock, shared_lock),
+ci/thread_safety.sh, .github/workflows/thread-safety.yml. cluster.cpp: 13
+mutexes and 75 guards moved over, 15 fields marked GUARDED_BY. Two
+warnings: `stopping` written in start() without tick_lock before the
+threads exist (now under it), and `last_heartbeat`, which only the beater
+thread uses (annotation dropped, comment says so). A probe file showed the
+check catches an unguarded read, a write under a shared lock, an access
+after unlock() and a call without a REQUIRES lock, and stays quiet on the
+right uses. GCC builds; 19 cluster tests pass under ASan and TSan. The CI
+job is untried until a push. Left: raft_group.cpp, group_store,
+cluster_api.cpp, and the other mutexes in src/.
+Then (21-12-2026): group_store (one mutex, 24 fields, 10 helpers marked
+REQUIRES), raft_group (ptrs, lease, lease marks, call count, durable
+notice), tx_status (every field under m) and key_space's versions_mu and
+tx_settle_lock. cluster_api.cpp has no mutexes of its own; it uses those.
+One finding: BEGINTX filled in a new tx_status without its lock, before
+any other thread could see it. Not a race; it takes the lock now. Waits
+with a predicate that reads a guarded field became loops, since the
+analysis can't see into a lambda. The script follows includes through
+headers (71 files now) and runs them in parallel, about 30s; a removed
+lock fails it with exit 123. GCC builds; 82 tests (tx, group store, Raft
+group, cluster split/tx/lease) pass under ASan, and 81 of 82 under TSan.
+The one was TestClusterTxRead, which is TODO 1150, not this. Left: the
+other mutexes in src/.
+Then (21-12-2026): the rest of src/. Every mutex that guards named state
+is annotated: tx locks, versions, commit gate and shard claims, the change
+log, message queue and queue service, shard flights and the Raft write
+gate, dictionaries, replication, function sync, HTTP, the RPC server's
+sessions and publisher, the foreign drivers and pools, the Luau
+scheduler, wasm and the Python API. State in a function-local static is
+reached through its accessor, which is marked REQUIRES. Three real finds:
+foreign.cpp read a flight's state and error after letting its lock go
+(now read under it); the swig getters read params without the lock while
+use() could write them; data_dir() and aof's cut_at_open() handed back a
+reference to guarded state (both copy now). Two functions get a scoped
+lock by reference and let it go inside (aof sync_locked, stream_wait);
+clang 18 can't follow that, so their bodies opt out and keep REQUIRES.
+SWIG reads swig_api.h, so the macro is defined empty for it. Left as they
+are, with reasons in docs/ADDITIONAL-TESTS.md: recursive mutexes,
+exclusion-only locks, locks over atomics, the lock types themselves and
+locals. The script checks 81 files clean in about 35s. GCC builds under
+ASan and TSan. The short suite: 267 of 267 under ASan; 266 of 267 under
+TSan, and the one was TestMgetCompressed, a test race fixed as TODO 1151.
+The Thread safety job passed on the push of all 81 files
+(run 50873461987).
+
+## 1097. Crash points in the cluster [22-12-2026]
+
+TODO 1152, item 3 of docs/ADDITIONAL-TESTS.md. test/clustercrashtest.py kills a
+node at a named test point, restarts it, and checks that every acknowledged write
+reads back and the three copies match. It covers log appends, compactions and
+rewrites, snapshots taken and installed, splits and a JOIN. docs/TEST-POINTS.md
+lists the points. The entry guessed two bugs. There were five:
+
+- A node killed while it installed a snapshot aborted on every restart. NuRaft
+  compacts the log before the snapshot's index is saved. One record now holds both.
+- The same kill on a split space lost acknowledged writes: 98 of 400 keys. That copy
+  went to memory only. It's saved now before the member says it has it.
+- A node killed partway through JOIN came back as a cluster of its own, and JOIN then
+  refused to run. A group's file counts as its log only once it names the members.
+- A node back with no quorum took writes for spaces it couldn't open yet: 64 of 64.
+  Nothing replicated them. It refuses them now until it hears from the cluster.
+- A group that couldn't start, its port taken, let its shards go, and the node took
+  writes for them: 35 of 219 acknowledged writes lost. It keeps them and refuses.
+
+The last two needed no crash. A test point's crash leaves the page cache, so a
+missing sync still doesn't show.
+
+## 1098. Fuzz targets for Raft and function input [22-12-2026]
+
+TODO 1153, item 4 of docs/ADDITIONAL-TESTS.md, which has the table of the six new
+targets. The fuzz job runs them. To link them without a server, the readers in
+cluster.cpp moved to src/cluster/entry_words.cpp, the transaction ones to
+src/tx_words.cpp, and WAMR's allocator to src/foreign/wasm_memory.cpp.
+
+Eight bugs. Four were in NuRaft, fixed in a local copy of barch's fork. The pin in
+CMakeLists.txt has to move to a fork commit with them, or TestRaftGroup and the
+fuzz job fail:
+
+- An answer that said it was signed but had no body skipped the signature check.
+  Without the secret, something at a member's address could vote for a node.
+- An answer whose lengths didn't add up threw where nothing caught it. The request
+  was never answered, and after 11 in a minute NuRaft aborted the process.
+- A connection reset before it was picked up closed the group's port until a
+  restart. The error skipped the call that listens again.
+- A string with no end was read past the end of its buffer. Only a signed message or
+  the node's own file gets there.
+
+And four in barch:
+
+- A WASM module of a hundred bytes that claimed 200 million types or locals had WAMR
+  zero gigabytes. A load has a memory budget now: 16MB and 64 times its size.
+- A hand-off line dropped voters it couldn't read, and a group number too big for 32
+  bits became another group's. Both are refused now.
+- A record in a group's file at index 0 made the last index wrap.
+- A group's file whose configuration, vote or snapshot couldn't be read threw later,
+  outside the code that handles it. The file is refused as it's opened. This one came
+  from reading, not from a target.
+
+raftgrouptest has the first three NuRaft ones and wasmfunctiontest the WASM one.
+Each failed without its fix. Short and cluster suites under ASan: 277 of 277.
+Cluster suite under TSan: 81 of 81. Last fuzz runs, 2 to 8 minutes each, were
+clean, from 2 million runs (Raft messages, Luau) to 58 million (WASM).

@@ -1,0 +1,1 @@
+{"transport": {"kind": "cron", "space": "s", "call": "f", "cron": "*/5 * * * *", "user": "u", "args": ["a"], "catchup": true}}

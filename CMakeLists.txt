@@ -4241,6 +4241,13 @@ if (BARCH_CLUSTER AND TEST_OD)
     set_tests_properties(TestClusterSplitHeld PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+    # a node killed at each named place in its Raft code, and what it comes back with - TODO 1152
+    add_test(NAME TestClusterCrash
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustercrashtest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterCrash PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
     # the live split's write fence, and SPLIT again after an unknown answer - TODO 617
     add_test(NAME TestClusterSplitFence
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustersplitfencetest.py
@@ -4830,14 +4837,87 @@ if (FUZZ)
             src/lzr_log.cpp)
     target_link_libraries(fuzz_art_oracle PRIVATE fmt::fmt Threads::Threads ${OPENSSL_LIBRARIES})
 
-    add_custom_target(fuzz_targets DEPENDS
-            fuzz_resp_request
-            fuzz_resp_reply
-            fuzz_aof_record
-            fuzz_glob
-            fuzz_queue_file
-            fuzz_tx_locks
-            fuzz_art_oracle)
+    set(_barch_fuzz_targets fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob
+            fuzz_queue_file fuzz_tx_locks fuzz_art_oracle)
+
+    # a library the targets below drive, built so libFuzzer sees its branches too
+    function(_barch_fuzz_cover)
+        if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            foreach (_lib IN LISTS ARGN)
+                target_compile_options(${_lib} PRIVATE
+                        $<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=fuzzer-no-link>)
+            endforeach ()
+        endif ()
+    endfunction()
+
+    # The cluster's inputs - TODO 1153. Bytes on a group's port, a group's file, and
+    # what a control entry, a batch or a transaction holds
+    if (BARCH_CLUSTER)
+        _barch_fuzz_cover(barch_nuraft)
+        set(_raft_store src/cluster/group_store.cpp src/aof_record.cpp src/logger.cpp src/lzr_log.cpp)
+
+        _barch_add_fuzz_target(fuzz_raft_message
+                test/fuzz/fuzz_raft_message.cpp
+                src/cluster/raft_group.cpp
+                src/cluster/raft_auth.cpp
+                ${_raft_store})
+        target_link_libraries(fuzz_raft_message PRIVATE barch_nuraft fmt::fmt)
+        # NuRaft reads a message's type into an enum before it checks it, and its
+        # headers do that here too
+        if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(barch_nuraft PRIVATE -fno-sanitize=enum)
+            target_compile_options(fuzz_raft_message PRIVATE -fno-sanitize=enum)
+        endif ()
+
+        _barch_add_fuzz_target(fuzz_group_file
+                test/fuzz/fuzz_group_file.cpp
+                ${_raft_store})
+        target_link_libraries(fuzz_group_file PRIVATE barch_nuraft fmt::fmt)
+
+        _barch_add_fuzz_target(fuzz_raft_entry
+                test/fuzz/fuzz_raft_entry.cpp
+                src/cluster/entry_words.cpp
+                src/tx_words.cpp
+                src/sastam.cpp
+                src/logger.cpp
+                src/lzr_log.cpp)
+        target_link_libraries(fuzz_raft_entry PRIVATE fmt::fmt)
+
+        list(APPEND _barch_fuzz_targets fuzz_raft_message fuzz_group_file fuzz_raft_entry)
+    endif ()
+
+    # A stored function as SETF gets it - TODO 1153: its header or barch section, its
+    # Luau source, and a WASM module
+    if (BARCH_HAS_LUAU)
+        _barch_add_fuzz_target(fuzz_function_meta
+                test/fuzz/fuzz_function_meta.cpp
+                src/foreign/function_meta.cpp
+                src/sastam.cpp
+                src/logger.cpp
+                src/lzr_log.cpp)
+        target_link_libraries(fuzz_function_meta PRIVATE simdjson_amalg fmt::fmt)
+
+        _barch_fuzz_cover(Luau.VM Luau.Compiler Luau.Ast)
+        _barch_add_fuzz_target(fuzz_luau_source test/fuzz/fuzz_luau_source.cpp)
+        target_link_libraries(fuzz_luau_source PRIVATE Luau.Compiler Luau.VM)
+
+        list(APPEND _barch_fuzz_targets fuzz_function_meta fuzz_luau_source)
+    endif ()
+    if (BARCH_HAS_WASM)
+        _barch_fuzz_cover(barch_wamr)
+        _barch_add_fuzz_target(fuzz_wasm_module
+                test/fuzz/fuzz_wasm_module.cpp
+                src/foreign/function_meta.cpp
+                src/foreign/wasm_memory.cpp
+                src/statistics.cpp
+                src/sastam.cpp
+                src/logger.cpp
+                src/lzr_log.cpp)
+        target_link_libraries(fuzz_wasm_module PRIVATE barch_wamr simdjson_amalg fmt::fmt)
+        list(APPEND _barch_fuzz_targets fuzz_wasm_module)
+    endif ()
+
+    add_custom_target(fuzz_targets DEPENDS ${_barch_fuzz_targets})
 endif ()
 
 # A test that can't run here exits 77, and ctest shows it as skipped. It

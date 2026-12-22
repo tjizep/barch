@@ -9,6 +9,7 @@
 #include "aof_record.h"
 #include "lzr_log.h"
 #include "replace_file.h"
+#include "test_point.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -28,6 +29,10 @@ namespace barch::cluster {
         constexpr size_t record_overhead = 4 + 1 + 4;
         // index, term, value type and timestamp ahead of an entry's data
         constexpr size_t entry_head = 8 + 8 + 1 + 8;
+        /** NuRaft numbers entries from 1. A file saying another can't be served, and wraps the next one */
+        bool real_index(nuraft::ulong i) {
+            return i > 0 && i < (1ull << 62);
+        }
         // a file this size or under is never worth rewriting
         constexpr uint64_t rewrite_floor = 4ull << 20;
 
@@ -83,6 +88,13 @@ namespace barch::cluster {
             if (d >= 0) ::close(d);
         }
 
+        /** the group in `group_<n>.raft`, for the test points; -1 for another name */
+        long group_in(const std::string& path) {
+            const auto stem = std::filesystem::path(path).stem().string();
+            if (stem.rfind("group_", 0) != 0) return -1;
+            return std::strtol(stem.c_str() + 6, nullptr, 10);
+        }
+
         [[noreturn]] void die(const char* what) {
             barch::err({"stopping:", what});
             BARCH_UNREACHABLE("raft log store stopped the process", {{"what", what}});
@@ -90,7 +102,7 @@ namespace barch::cluster {
         }
     }
 
-    group_store::group_store(std::string path) : file(std::move(path)) {
+    group_store::group_store(std::string path) : file(std::move(path)), group(group_in(file)) {
         barch::lock_guard l(m);     // nothing else has it yet; the analysis wants it held
         open_file();
     }
@@ -128,6 +140,7 @@ namespace barch::cluster {
         if (content.size() >= sizeof(magic) && std::memcmp(content.data(), magic, sizeof(magic)) == 0) {
             good_end = sizeof(magic);
             replay(content, good_end);
+            check_kept();
         } else if (!content.empty()) {
             ::close(fd);
             fd = -1;
@@ -159,6 +172,29 @@ namespace barch::cluster {
         durable = start + entries.size() - 1;
     }
 
+    /*
+     * The configuration, the vote and the snapshot are NuRaft's own bytes, read
+     * later, some on threads where nothing catches what it throws. A file whose
+     * can't be read is refused here, where a caller expects it - TODO 1153.
+     */
+    void group_store::check_kept() {
+        const char* what = "configuration";
+        try {
+            if (config_bytes)
+                nuraft::cluster_config::deserialize(*nuraft::buffer::clone(*config_bytes));
+            what = "term and vote";
+            if (state_bytes)
+                nuraft::srv_state::deserialize(*nuraft::buffer::clone(*state_bytes));
+            what = "snapshot";
+            if (snapshot_bytes)
+                nuraft::snapshot::deserialize(*nuraft::buffer::clone(*snapshot_bytes));
+        } catch (const std::exception& e) {
+            ::close(fd);
+            fd = -1;
+            throw std::runtime_error("the raft log " + file + " has a " + what + " that can't be read: " + e.what());
+        }
+    }
+
     void group_store::replay(const std::string& content, uint64_t& good_end) {
         const auto* base = (const uint8_t*) content.data();
         uint64_t at = good_end;
@@ -180,6 +216,7 @@ namespace barch::cluster {
             case rec_entry: {
                 if (n < entry_head) return;
                 const nuraft::ulong index = get_u64(p);
+                if (!real_index(index)) return;
                 const nuraft::ulong term = get_u64(p + 8);
                 const auto vt = (nuraft::log_val_type) p[16];
                 const uint64_t ts = get_u64(p + 17);
@@ -206,6 +243,7 @@ namespace barch::cluster {
             case rec_truncate: {
                 if (n < 8) return;
                 const nuraft::ulong from = get_u64(p);
+                if (!real_index(from)) return;
                 while (!entries.empty() && start + entries.size() > from) {
                     live_bytes -= entry_bytes(*entries.back());
                     entries.pop_back();
@@ -215,15 +253,8 @@ namespace barch::cluster {
                 return;
             }
             case rec_compact: {
-                if (n < 8) return;
-                const nuraft::ulong upto = get_u64(p);
-                while (!entries.empty() && start <= upto) {
-                    live_bytes -= entry_bytes(*entries.front());
-                    entries.pop_front();
-                    ++start;
-                }
-                if (start <= upto)
-                    start = upto + 1;
+                if (n < 8 || !real_index(get_u64(p))) return;
+                drop_through(get_u64(p));
                 return;
             }
             case rec_state:
@@ -248,6 +279,29 @@ namespace barch::cluster {
             case rec_snapshot:
                 snapshot_bytes = to_buffer(p, n);
                 return;
+            case rec_install: {
+                // the index; then the batches, the snapshot and the configuration, each
+                // after its length. No configuration means the one here was newer
+                if (n < 8) return;
+                const nuraft::ulong upto = get_u64(p);
+                if (!real_index(upto)) return;
+                size_t at = 8;
+                std::string part[3];
+                for (auto& s : part) {
+                    if (at + 4 > n) return;
+                    const uint32_t len = get_u32(p + at);
+                    at += 4;
+                    if (len > n - at) return;
+                    s.assign((const char*) p + at, len);
+                    at += len;
+                }
+                xstate_bytes = part[0];
+                snapshot_bytes = to_buffer((const uint8_t*) part[1].data(), part[1].size());
+                if (!part[2].empty())
+                    config_bytes = to_buffer((const uint8_t*) part[2].data(), part[2].size());
+                drop_through(upto);
+                return;
+            }
             case rec_xstate:
                 xstate_bytes.assign((const char*) p, n);
                 return;
@@ -266,6 +320,16 @@ namespace barch::cluster {
         }
     }
 
+    void group_store::drop_through(nuraft::ulong upto) {
+        while (!entries.empty() && start <= upto) {
+            live_bytes -= entry_bytes(*entries.front());
+            entries.pop_front();
+            ++start;
+        }
+        if (start <= upto)
+            start = upto + 1;
+    }
+
     void group_store::write_record(uint8_t type, const std::string& payload) {
         std::string body;
         body.reserve(1 + payload.size());
@@ -276,6 +340,12 @@ namespace barch::cluster {
         put_u32(rec, (uint32_t) body.size());
         rec.append(body);
         put_u32(rec, aof::crc32c((const uint8_t*) body.data(), body.size()));
+        const char* torn = type == rec_entry ? "log_entry_torn" : type == rec_install ? "log_install_torn" : nullptr;
+        if (torn && barch::test::will_crash(torn, group)) {
+            // half a record, as a crash inside the write leaves it - TODO 1152
+            [[maybe_unused]] const auto w = ::write(fd, rec.data(), rec.size() / 2);
+            barch::test::point(torn, group);
+        }
         size_t done = 0;
         while (done < rec.size()) {
             const ssize_t w = ::write(fd, rec.data() + done, rec.size() - done);
@@ -380,6 +450,7 @@ namespace barch::cluster {
                 barch::err({"could not sync the raft log", file, "in the background -", std::strerror(saved)});
                 die("raft log sync failed");
             }
+            barch::test::point("log_synced", group);
             l.lock();
             if (generation == gen && durable.load() < target)
                 durable = target;
@@ -420,6 +491,7 @@ namespace barch::cluster {
         write_entry(index, *e);
         live_bytes += entry_bytes(*e);
         entries.push_back(std::move(e));
+        barch::test::point("log_appended", group);
         return index;
     }
 
@@ -577,21 +649,48 @@ namespace barch::cluster {
         when_done(rc, none);
     }
 
+    void group_store::install_next(nuraft::snapshot& snap, const std::string& xstate) {
+        auto b = snap.serialize();
+        barch::lock_guard l(m);
+        std::string conf;
+        // NuRaft takes the snapshot's configuration only when it's the newer one
+        if (const auto theirs = snap.get_last_config()) {
+            const bool newer = !config_bytes
+                || nuraft::cluster_config::deserialize(*nuraft::buffer::clone(*config_bytes))->get_log_idx()
+                       < theirs->get_log_idx();
+            if (newer)
+                conf = buffer_bytes(*theirs->serialize());
+        }
+        installing_at = snap.get_last_log_idx();
+        installing_bytes.clear();
+        put_u64(installing_bytes, installing_at);
+        const std::string snapshot = buffer_bytes(*b);
+        for (const std::string* part : {&xstate, &snapshot, (const std::string*) &conf}) {
+            put_u32(installing_bytes, (uint32_t) part->size());
+            installing_bytes.append(*part);
+        }
+    }
+
     bool group_store::compact(nuraft::ulong last_log_index) {
         barch::lock_guard l(m);
-        if (last_log_index < start)
-            return true;
-        std::string payload;
-        put_u64(payload, last_log_index);
-        write_record(rec_compact, payload);
-        while (!entries.empty() && start <= last_log_index) {
-            live_bytes -= entry_bytes(*entries.front());
-            entries.pop_front();
-            ++start;
+        if (installing_at > 0 && installing_at == last_log_index) {
+            // what the file says after this is what reading it back would say
+            const std::string payload = std::move(installing_bytes);
+            installing_at = 0;
+            installing_bytes.clear();
+            ++generation;               // a sync that began before this claims nothing
+            write_record(rec_install, payload);
+            apply_record(rec_install, (const uint8_t*) payload.data(), payload.size());
+        } else {
+            if (last_log_index < start)
+                return true;
+            std::string payload;
+            put_u64(payload, last_log_index);
+            write_record(rec_compact, payload);
+            drop_through(last_log_index);
         }
-        if (start <= last_log_index)
-            start = last_log_index + 1;
         sync_or_die("compacting");
+        barch::test::point("log_compacted", group);
         maybe_rewrite();
         return true;
     }
@@ -825,6 +924,7 @@ namespace barch::cluster {
         for (size_t i = 0; i < entries.size(); ++i)
             write_entry(start + i, *entries[i]);
         sync_or_die("rewriting");
+        barch::test::point("log_rewrite_synced", group);
         if (barch::replace_file(tmp.c_str(), file.c_str()) != 0) {
             barch::warn({"could not rename the rewritten raft log over", file, "-", std::strerror(errno)});
             ::close(fd);
@@ -833,6 +933,7 @@ namespace barch::cluster {
             bytes = old_bytes;
             return;
         }
+        barch::test::point("log_rewrite_renamed", group);
         sync_dir(file);
         ::close(old);
         ++rewritten;

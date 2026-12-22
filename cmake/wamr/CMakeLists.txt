@@ -74,6 +74,8 @@ endif ()
 # WAMR's fast-interpreter loader intentionally writes unaligned pointers into
 # its bytecode stream (STORE_PTR on x86_64). Keep barch's own alignment checks
 # on and exempt only WAMR's C sources. TODO 1073
+# A module with an empty memory has it add 0 to a null pointer, which does no harm.
+# ASan still checks what it reads and writes. TODO 1153
 if (SANITIZE STREQUAL "undefined" OR SANITIZE STREQUAL "address,undefined")
-    target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-sanitize=alignment>)
+    target_compile_options(barch_wamr PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-sanitize=alignment,pointer-overflow>)
 endif ()

@@ -48,6 +48,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DFUZZ=ON \
+            -DBARCH_CLUSTER=ON \
+            -DADD_WASM=ON \
             -DSANITIZE=address,undefined
           cmake --build build-fuzz --target fuzz_targets --parallel "$(nproc)"
 
@@ -67,7 +69,9 @@ jobs:
             FUZZ_SECONDS=15
           fi
           mkdir -p fuzz-artifacts
-          for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file fuzz_tx_locks fuzz_art_oracle; do
+          for target in fuzz_resp_request fuzz_resp_reply fuzz_aof_record fuzz_glob fuzz_queue_file fuzz_tx_locks fuzz_art_oracle \
+              fuzz_raft_message fuzz_group_file fuzz_raft_entry \
+              fuzz_function_meta fuzz_luau_source fuzz_wasm_module; do
             corpus="test/fuzz/corpus/${target#fuzz_}"
             mkdir -p "$corpus"
             echo "=== Fuzzing $target for ${FUZZ_SECONDS}s ==="

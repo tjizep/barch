@@ -12,6 +12,7 @@
 
 #include "../thread_safety.h"
 #include "wasm_driver.h"
+#include "wasm_memory.h"
 #include "pool.h"
 #include "key_space.h"
 #include "configuration.h"
@@ -1437,16 +1438,6 @@ NativeSymbol natives[] = {
  * WAMR is built without its usage and user data options, so these are the plain
  * malloc, realloc and free shapes.
  */
-void* wasm_alloc(unsigned int size) {
-    return heap::counted_alloc(statistics::wasm_bytes, size);
-}
-void* wasm_realloc(void* ptr, unsigned int size) {
-    return heap::counted_realloc(statistics::wasm_bytes, ptr, size);
-}
-void wasm_free(void* ptr) {
-    heap::counted_free(statistics::wasm_bytes, ptr);
-}
-
 /** the runtime, once per process, with the natives registered before any load */
 bool runtime_ready() {
     static const bool ready = [] {
@@ -1484,6 +1475,7 @@ bool load_checked(loaded_module& mod, std::string& err) {
         return false;
     }
     char why[128] = {0};
+    wasm_budget budget(wasm_load_budget(mod.bytes.size()));
     mod.module = wasm_runtime_load(mod.bytes.data(), (uint32_t) mod.bytes.size(), why, sizeof why);
     if (!mod.module) {
         err = std::string("the WASM module doesn't load: ") + why;
@@ -1607,6 +1599,8 @@ instance_ptr instantiate(const loaded_ptr& mod, std::string& err) {
     wasm_runtime_instantiation_args_set_default_stack_size(args, exec_stack_bytes);
     wasm_runtime_instantiation_args_set_host_managed_heap_size(args, 0);
     char why[128] = {0};
+    // its memory, which has a cap of its own, and its tables and globals - TODO 1153
+    wasm_budget budget((size_t) pages * 65536 + wasm_load_budget(mod->bytes.size()));
     wi->inst = wasm_runtime_instantiate_ex2(mod->module, args, why, sizeof why);
     wasm_runtime_instantiation_args_destroy(args);
     if (!wi->inst) {

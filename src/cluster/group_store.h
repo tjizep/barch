@@ -53,6 +53,10 @@ namespace barch::cluster {
      *               new run and the hand-off the cluster's thread hasn't finished
      *               yet, in one record so a crash can't keep one without the
      *               other. An empty line clears it (TODO 1149)
+     *   - install:  u64 index, then the xstate, the snapshot and the config, each
+     *               after its u32 length - a snapshot copied from the leader, with
+     *               the log compacted up to it (TODO 1152). An empty config means
+     *               this member's was the newer one
      *
      * Opening the file replays every record. A record that's short or fails its
      * crc ends the file there: it's the tail of a write the process died in, and
@@ -133,6 +137,15 @@ namespace barch::cluster {
             barch::lock_guard l(m);
             hold_file = std::move(f);
         }
+        /**
+         * The snapshot NuRaft is about to install, and what it knew of the batches
+         * across groups - TODO 1152. NuRaft compacts the log up to it next, and
+         * compact() then writes the snapshot, its configuration and the compaction
+         * as one record. They used to be written one after the other, and a node
+         * killed in between came back with neither the entries nor the snapshot
+         * that stands for them.
+         */
+        void install_next(nuraft::snapshot& snap, const std::string& xstate);
         /** how many compactions kept more than they were asked to - for tests and INFO */
         [[nodiscard]] uint64_t log_holds() const { return holds.load(); }
         bool flush() override;
@@ -219,14 +232,18 @@ namespace barch::cluster {
             rec_range = 8,
             rec_xstate = 9,
             rec_space = 10,
-            rec_handoff = 11
+            rec_handoff = 11,
+            rec_install = 12        // a snapshot installed, and the log compacted up to it - TODO 1152
         };
 
         // all of these under m
         void open_file() BARCH_REQUIRES(m);
+        void check_kept() BARCH_REQUIRES(m);
         void replay(const std::string& bytes, uint64_t& good_end) BARCH_REQUIRES(m);
         void apply_record(uint8_t type, const uint8_t* p, size_t n) BARCH_REQUIRES(m);
         void write_record(uint8_t type, const std::string& payload) BARCH_REQUIRES(m);
+        /** the entries up to `upto` go, and the log starts after it */
+        void drop_through(nuraft::ulong upto) BARCH_REQUIRES(m);
         void write_entry(nuraft::ulong index, const nuraft::log_entry& e) BARCH_REQUIRES(m);
         void sync_or_die(const char* why) BARCH_REQUIRES(m);
         void maybe_rewrite() BARCH_REQUIRES(m);
@@ -234,6 +251,10 @@ namespace barch::cluster {
         nuraft::ptr<nuraft::log_entry> at(nuraft::ulong index) const BARCH_REQUIRES(m);
 
         const std::string file;
+        // a snapshot being installed, until compact() writes it - TODO 1152
+        nuraft::ulong installing_at BARCH_GUARDED_BY(m){0};
+        std::string installing_bytes BARCH_GUARDED_BY(m){};
+        const long group;       // from the file's name, for the test points
         mutable barch::mutex m;
         int fd BARCH_GUARDED_BY(m){-1};
         nuraft::ulong start BARCH_GUARDED_BY(m){1};

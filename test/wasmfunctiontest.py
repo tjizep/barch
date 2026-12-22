@@ -168,6 +168,16 @@ try:
     assert e and "barch section" in e, e
     e = refused("SETF", "wbad", b"\x00asm\x01\x00\x00\x00\x01\xff")
     assert e and "past its end" in e, e
+    # 200 million types, or locals, in a module of a few bytes: WAMR made room for them,
+    # gigabytes of it, before it looked for the first - TODO 1153
+    types = b"\x00asm\x01\x00\x00\x00" + section(1, uleb(200000000))
+    e = refused("SETF", "wbad", types)
+    assert e and "allocate memory failed" in e, e
+    crowd = constant(b"x")
+    crowd.export_call = True
+    crowd.locals = 200000000
+    e = refused("SETF", "wbad", crowd.build())
+    assert e and "allocate memory failed" in e, e
     e = refused("SETF", "wbad", constant(b"x").build(), "AOT")
     assert e and "AOT" in e, e
     e = refused("wbad")

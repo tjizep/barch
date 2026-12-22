@@ -4522,61 +4522,21 @@
     crash case found TODO 1149. Left: more points, the old one-off hooks moved
     onto points, and a sweep.
 
-1148. Clang thread-safety annotations on the cluster's locks (20-12-2026)
-    Asked: "then we can start with 1 and 2", item 2. Mark fields GUARDED_BY their
-    mutex so clang's -Wthread-safety flags an access without the lock.
-    Open: no clang here (only LLVM 18 libraries), and builds run offline. GitHub's
-    ubuntu-24.04 runners have clang. std::mutex carries no annotations under
-    libstdc++, so it needs annotated wrapper types. Settled by: the analysis runs
-    (locally or in a CI job) over src/cluster/ with no warnings left unexplained.
-    So far (20-12-2026): clang 18 installed here. src/thread_safety.h (macros,
-    barch::mutex, shared_mutex, lock_guard, unique_lock, shared_lock),
-    ci/thread_safety.sh, .github/workflows/thread-safety.yml. cluster.cpp: 13
-    mutexes and 75 guards moved over, 15 fields marked GUARDED_BY. Two
-    warnings: `stopping` written in start() without tick_lock before the
-    threads exist (now under it), and `last_heartbeat`, which only the beater
-    thread uses (annotation dropped, comment says so). A probe file showed the
-    check catches an unguarded read, a write under a shared lock, an access
-    after unlock() and a call without a REQUIRES lock, and stays quiet on the
-    right uses. GCC builds; 19 cluster tests pass under ASan and TSan. The CI
-    job is untried until a push. Left: raft_group.cpp, group_store,
-    cluster_api.cpp, and the other mutexes in src/.
-    Then (21-12-2026): group_store (one mutex, 24 fields, 10 helpers marked
-    REQUIRES), raft_group (ptrs, lease, lease marks, call count, durable
-    notice), tx_status (every field under m) and key_space's versions_mu and
-    tx_settle_lock. cluster_api.cpp has no mutexes of its own; it uses those.
-    One finding: BEGINTX filled in a new tx_status without its lock, before
-    any other thread could see it. Not a race; it takes the lock now. Waits
-    with a predicate that reads a guarded field became loops, since the
-    analysis can't see into a lambda. The script follows includes through
-    headers (71 files now) and runs them in parallel, about 30s; a removed
-    lock fails it with exit 123. GCC builds; 82 tests (tx, group store, Raft
-    group, cluster split/tx/lease) pass under ASan, and 81 of 82 under TSan.
-    The one was TestClusterTxRead, which is TODO 1150, not this. Left: the
-    other mutexes in src/.
-    Then (21-12-2026): the rest of src/. Every mutex that guards named state
-    is annotated: tx locks, versions, commit gate and shard claims, the change
-    log, message queue and queue service, shard flights and the Raft write
-    gate, dictionaries, replication, function sync, HTTP, the RPC server's
-    sessions and publisher, the foreign drivers and pools, the Luau
-    scheduler, wasm and the Python API. State in a function-local static is
-    reached through its accessor, which is marked REQUIRES. Three real finds:
-    foreign.cpp read a flight's state and error after letting its lock go
-    (now read under it); the swig getters read params without the lock while
-    use() could write them; data_dir() and aof's cut_at_open() handed back a
-    reference to guarded state (both copy now). Two functions get a scoped
-    lock by reference and let it go inside (aof sync_locked, stream_wait);
-    clang 18 can't follow that, so their bodies opt out and keep REQUIRES.
-    SWIG reads swig_api.h, so the macro is defined empty for it. Left as they
-    are, with reasons in docs/ADDITIONAL-TESTS.md: recursive mutexes,
-    exclusion-only locks, locks over atomics, the lock types themselves and
-    locals. The script checks 81 files clean in about 35s. GCC builds under
-    ASan and TSan. The short suite: 267 of 267 under ASan; 266 of 267 under
-    TSan, and the one was TestMgetCompressed, a test race fixed as TODO 1151.
-    Left: CI run of the new files.
+1148. [Done] Clang thread-safety annotations on every mutex in src/ that guards named state [21-12-2026] Nr 1096 ef71221
 
 1149. [Done] A follower killed after a split's hand-off rejoined as an outsider [20-12-2026] Nr 1093 23e1efa
 
 1150. [Done] TSan saw tx_versions::recycle race a Raft commit [21-12-2026] Nr 1094 23e1efa
 
 1151. [Done] TestMgetCompressed failed under TSan: the cold-key pass beat COMPRESS [21-12-2026] Nr 1095 9735ebd
+
+1152. [Done] Crash points in the cluster, and the five bugs they found [22-12-2026] Nr 1097 ef71221
+
+1153. [Done] Fuzz targets for Raft and function input, and the eight bugs they found [22-12-2026] Nr 1098 ef71221
+
+1154. Move the NuRaft pin to a commit with TODO 1153's fixes (22-12-2026)
+    The four NuRaft fixes are only in a local copy, saved as
+    /var/tmp/nuraft-1153.patch. Until the fork's `barch` branch has them and
+    CMakeLists.txt pins that commit, a fresh build has the bugs, and TestRaftGroup
+    and the fuzz job fail. Settled by: the commit pushed, the hash and SHA256
+    changed, and both green in CI.

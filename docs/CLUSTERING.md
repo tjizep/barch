@@ -348,9 +348,22 @@ no leader to hear from, because the rest of the cluster is down or hasn't starte
 yet, it gives up after 5s; with a leader it's slow to catch up with, after a minute.
 Either way it then starts with what it has and logs that it did.
 
+A member that gave up waiting may not have its spaces' records yet, so it can't open
+their groups. It still knows the spaces from its group files. Each one refuses
+clients with `TRYAGAIN` until the member hears from the cluster and its groups run
+(TODO 1152). Such a member used to take writes for those spaces and answer them, and
+nothing replicated them. A group that can't start, because its port is taken for
+example, refuses clients for its shards the same way.
+
 The cluster tests run with `raft_shards 32` (`BARCH_TEST_RAFT_SHARDS` sets another).
 Copying a space to a member holds every one of its shards' latches at once, and
 TSan's deadlock detector stops a process at more than 64 held by one thread.
+
+A group's file counts as its log only once it says who is in the group (TODO 1152).
+A new group writes that before it starts. A node killed earlier than that starts over
+when it comes back: it finishes the hand-off, or copies the space and joins again. If
+it was killed in `CLUSTER JOIN`, it comes back in no cluster and logs that `JOIN` has
+to be run again. It used to come back as a cluster of its own.
 
 ### The configuration space in a cluster
 
@@ -1509,6 +1522,17 @@ hide it, and it doesn't stop an old message being sent again. Raft takes the sam
 entries twice without harm, and a vote for a term that has passed is ignored
 anyway. TLS covers both.
 
+Three ways past this were closed by fuzzing the port (TODO 1153). The fixes are in
+barch's NuRaft fork:
+
+- An answer that said it was signed but had no body skipped the check. Something
+  listening at a member's address could vote for a node, or tell a leader an entry
+  was stored.
+- An answer whose lengths didn't add up was never reported as failed. After eleven
+  in a minute NuRaft stopped the process.
+- A connection reset before the node had picked it up closed the group's port until
+  a restart. TLS didn't help, since that's before the handshake.
+
 **TLS.** With `raft_tls on`, every Raft port speaks TLS, using
 `tls_pem_certificate_chain_file` and `tls_private_key_file`. A node checks a peer's
 certificate against `raft_tls_ca_file`, or against its own chain when that's
@@ -1569,6 +1593,12 @@ which takes them under the leader's CoW freeze, so the copy also holds at least 
 The second names it again, and the member keeps asking for it until the copy has
 worked. The third carries nothing and ends the snapshot. The member then records
 *i* as its own snapshot and carries on from the log.
+
+A member can be killed anywhere in that (TODO 1152). The copy is saved to its shard
+files before the member says it worked. Then one record in the group's file holds
+both the new snapshot and the compaction of the log up to it, so a restart finds
+both or neither. A member that restarts and is sent the third object for a copy it
+no longer has turns it down, and the leader starts again from the first.
 
 The copy runs on a thread of the group's own (TODO 628). NuRaft holds its lock while
 it hands a member a snapshot object, so a copy made there kept the member from
@@ -2182,6 +2212,10 @@ The tests so far, in the `short` set of a `-DBARCH_CLUSTER=ON` build:
   told was written may be missing, every acknowledged write has to be on the
   leader, and the copies have to match. Before the fix, every run lost writes:
   6,649 of 7,498 in one, with the group's commit index at 858.
+- `TestClusterCrash`: a node killed at each test point in the Raft code
+  (`docs/TEST-POINTS.md`), one that comes back with no other node up, and a split
+  whose new group's port is taken. After each, every acknowledged write reads back
+  and the copies match (TODO 1152).
 - `TestClusterMany`: three spaces led by three different nodes, a node killed with
   writers on all of them, no acknowledged write lost, and every copy matching once
   it's back. Then a fourth node with another layout tag joins under writes, copies

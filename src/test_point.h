@@ -15,6 +15,9 @@
  *                 When the test deletes it, barchd writes <name>.passed and
  *                 goes on.
  *
+ * A point that runs once per Raft group passes its group. Such an armed file can
+ * hold a group number, and then only that group stops there. Empty means any.
+ *
  * With neither file, the point does nothing. A test arms a point by creating
  * the file and disarms it by deleting it, while barchd runs. It knows barchd
  * has stopped there when <name>.at appears. Nothing waits on a clock.
@@ -56,19 +59,35 @@ namespace barch::test {
         return s;
     }
 
-    [[gnu::noinline]] inline void point_slow(const char* name) {
+    /** the file is there, and names this group or none */
+    inline bool point_armed(const std::filesystem::path& file, long group) {
+        std::ifstream in(file);
+        if (!in)
+            return false;
+        long only = -1;
+        return !(in >> only) || group < 0 || only == group;
+    }
+
+    /** true when this point would crash barchd, for one that leaves a half-done write first */
+    inline bool will_crash(const char* name, long group = -1) {
+        const auto& c = point_config();
+        return c.on && c.names.find("," + std::string(name) + ",") != std::string::npos
+               && point_armed(c.dir / (std::string(name) + ".crash"), group);
+    }
+
+    [[gnu::noinline]] inline void point_slow(const char* name, long group) {
         const auto& c = point_config();
         if (c.names.find("," + std::string(name) + ",") == std::string::npos)
             return;
         std::error_code ec;
         const auto file = [&](const char* ext) { return c.dir / (std::string(name) + ext); };
-        if (std::filesystem::exists(file(".crash"), ec)) {
+        if (point_armed(file(".crash"), group)) {
             std::ofstream(file(".at")) << "crash\n";
             std::fprintf(stderr, "test point %s: exiting with code 91\n", name);
             std::fflush(stderr);
             std::_Exit(91);
         }
-        if (!std::filesystem::exists(file(".hold"), ec))
+        if (!point_armed(file(".hold"), group))
             return;
         std::ofstream(file(".at")) << "hold\n";
         std::fprintf(stderr, "test point %s: held\n", name);
@@ -81,9 +100,9 @@ namespace barch::test {
     }
 
     /** a named place a test can hold or crash barchd at - see the top of this file */
-    inline void point(const char* name) {
+    inline void point(const char* name, long group = -1) {
         if (!point_config().on) [[likely]]
             return;
-        point_slow(name);
+        point_slow(name, group);
     }
 }

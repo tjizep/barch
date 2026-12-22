@@ -119,6 +119,8 @@ namespace heap {
     void *counted_realloc(std::atomic<uint64_t>& count, void *ptr, size_t size);
     /** frees what counted_alloc() or counted_realloc() gave */
     void counted_free(std::atomic<uint64_t>& count, void *ptr);
+    /** what counted_alloc or counted_realloc was asked for; 0 for null */
+    size_t counted_size(const void *ptr);
 
     /**
      * What a memory bound has to protect - TODO 348.

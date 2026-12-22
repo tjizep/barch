@@ -1,0 +1,8 @@
+--!strict
+local t: {number} = {}
+for i = 1, 10 do t[i] = i * 2 end
+function call(...) return #t, `x{t[1]}` end
+local ok, e = pcall(call)
+local s = string.pack("<I4", 7) .. string.rep("ab", 3)
+print = nil
+return s:gsub("a(.)", "%1"), buffer.create(8)

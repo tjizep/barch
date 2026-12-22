@@ -36,6 +36,10 @@ A held point is a latch, not a pause:
 5. Delete `<name>.hold`, and wait for `<name>.passed` if the test needs to know
    it went on.
 
+A point in the Raft code runs for every group on the node. To stop only one,
+write the group's number in the file. An empty file stops any group. Write the
+file under another name and rename it, so barchd never reads half of it.
+
 After a crash, delete `<name>.crash` before you start the node again, or it
 exits at the same place.
 
@@ -54,6 +58,21 @@ started and ended after the read.
 | Point | Where | Used by |
 |---|---|---|
 | `handoff_applied` | on a follower of a group being split, after its hand-off is applied and queued, before the new group starts | `test/clustersplitheldtest.py` |
+| `group_file_opened` | a group is starting: its file is there, and nobody is written in it yet if it's new | `test/clustercrashtest.py`, as are all below |
+| `log_entry_torn` | half of a log entry's record is written. Crash only | |
+| `log_appended` | an entry is in the log's file, not synced | |
+| `log_synced` | a background sync of the log is done, and NuRaft isn't told yet | |
+| `log_compacted` | a compaction is in the file and synced | |
+| `log_rewrite_synced` | the rewritten log is synced as `<file>.tmp` | |
+| `log_rewrite_renamed` | it has replaced the log, and the directory isn't synced | |
+| `snapshot_spaces_saved` | a member's own snapshot: its spaces are saved, its index isn't | |
+| `snapshot_copied` | a snapshot is copied from the leader and saved, and the leader isn't told | |
+| `snapshot_last_object` | the leader's last object for it is here, and nothing is installed | |
+| `log_install_torn` | half of the record that installs it is written. Crash only | |
+| `snapshot_applying` | that record is synced, and the state machine doesn't know yet | |
+| `snapshot_installed` | the snapshot is applied, and NuRaft isn't told | |
+| `split_group_started` | a split's new group runs, and its shards aren't saved | |
+| `split_group_ranged` | its shards are saved, and the hand-off is still in the old group's file | |
 
 ## Adding a point
 

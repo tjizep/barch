@@ -2,6 +2,8 @@
 #include "cluster/raft_group.h"
 #include "cluster/raft_auth.h"
 
+#include "crc32.hxx"
+
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
@@ -20,6 +22,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using barch::cluster::raft_group;
 using namespace nuraft;
@@ -234,6 +241,74 @@ static bool append_all(std::vector<node>& nodes, uint64_t from, uint64_t to, std
     return true;
 }
 
+/*
+ * Something else listening at a member's address, without the secret - TODO 1153. It
+ * answers every request with a header that checks out. In turn: a size that isn't
+ * one, a signature longer than the body, and a yes to whatever was asked that says
+ * it's signed and has no body to hold the signature.
+ */
+class bad_answers {
+public:
+    explicit bad_answers(int port) {
+        fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        const int on = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t) port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        up = fd >= 0 && ::bind(fd, (sockaddr*) &a, sizeof a) == 0 && ::listen(fd, 16) == 0;
+        if (up) worker = std::thread([this] { serve(); });
+    }
+    ~bad_answers() {
+        ::shutdown(fd, SHUT_RDWR);
+        if (worker.joinable()) worker.join();
+        ::close(fd);
+    }
+    bool up{false};
+    std::atomic<int> sent{0};
+
+private:
+    static std::string answer(const std::string& asked, int kind) {
+        const auto field = [&](size_t at, size_t n) {
+            uint64_t v = 0;
+            while (n-- > 0) v = v << 8 | (uint8_t) asked[at + n];
+            return v;
+        };
+        // marker, type, src, dst, term, next index, accepted, size, then crc and flags
+        auto b = buffer::alloc(1 + 1 + 4 * 2 + 8 * 2 + 1 + 4 + 8);
+        buffer_serializer h(b);
+        h.put_u8(1);
+        // an answer's type is the one after its request's
+        h.put_u8((uint8_t) (asked[1] + 1));
+        h.put_i32((int32_t) field(6, 4));
+        h.put_i32((int32_t) field(2, 4));
+        h.put_u64(field(10, 8));
+        h.put_u64(1);
+        h.put_u8(1);
+        h.put_i32(kind == 0 ? -1 : kind == 1 ? 8 : 0);
+        const uint32_t crc = crc32_8(b->data_begin(), h.pos(), 0);
+        h.put_u64((uint64_t) 1 << 32 | crc);        // it says it's signed
+        std::string out((const char*) b->data_begin(), b->size());
+        if (kind == 1) out += std::string("\xff\xff\xff\x7f", 4) + "none";
+        return out;
+    }
+    void serve() {
+        for (int c; (c = ::accept(fd, nullptr, nullptr)) >= 0; ::close(c)) {
+            std::string head(54, '\0');              // a request's header; none here is shorter
+            if (::recv(c, head.data(), head.size(), MSG_WAITALL) != (ssize_t) head.size()) continue;
+            const auto bytes = answer(head, sent % 3);
+            if (::send(c, bytes.data(), bytes.size(), MSG_NOSIGNAL) != (ssize_t) bytes.size()) continue;
+            ++sent;
+            // until it hangs up, or closing first would cost it the answer
+            char rest[256];
+            while (::recv(c, rest, sizeof rest, 0) > 0) {}
+        }
+    }
+    int fd{-1};
+    std::thread worker;
+};
+
 int main() {
     namespace fs = std::filesystem;
     const char* p = std::getenv("BARCH_TEST_PORT");
@@ -321,6 +396,58 @@ int main() {
             check(send_forged(target->g->my_endpoint(), forge(term), "raftgrouptest secret"),
                   "while one signed with the secret is answered");
         }
+    }
+    std::printf("connections reset before they're picked up\n");
+    {
+        // as a port scan or a health check leaves them; the port has to go on listening - TODO 1153
+        node* lead = leader_of(nodes);
+        node* target = nullptr;
+        for (auto& n : nodes)
+            if (n.g && &n != lead) { target = &n; break; }
+        check(lead && target, "a leader and a follower to aim at");
+        if (lead && target) {
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            const auto at = target->g->my_endpoint();
+            a.sin_port = htons((uint16_t) std::atoi(at.c_str() + at.rfind(':') + 1));
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            int made = 0;
+            for (int i = 0; i < 500; ++i) {
+                const int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                const linger now{1, 0};
+                ::setsockopt(s, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+                if (::connect(s, (sockaddr*) &a, sizeof a) == 0) ++made;
+                ::close(s);
+            }
+            check(made == 500, "500 are made and reset (" + std::to_string(made) + ")");
+            const uint64_t term = target->g->term();
+            check(send_forged(at, cs_new<req_msg>(term, msg_type::request_vote_request, lead->g->my_id(),
+                                                  target->g->my_id(), term, 1000000, 0), "raftgrouptest secret"),
+                  "and a member's next request is answered");
+        }
+    }
+    std::printf("something else answers at a member's address\n");
+    {
+        // NuRaft stops the process after ten errors nothing caught in a minute
+        bad_answers fake(base + 9);
+        check(fake.up, "it listens there");
+        node lone;
+        lone.opt = nodes[0].opt;
+        lone.opt.dir = (dir / "lone").string();
+        lone.opt.base_port = base + 7;
+        lone.opt.server_id = 1;
+        lone.opt.join = false;
+        lone.opt.initial_members = {{1, "127.0.0.1:" + std::to_string(base + 8)},
+                                    {2, "127.0.0.1:" + std::to_string(base + 9)}};
+        lone.opt.heartbeat_ms = 20;
+        lone.opt.election_min_ms = 50;
+        lone.opt.election_max_ms = 100;
+        check(lone.start(), "a member starts, and asks it for its vote");
+        const bool all = wait_for(60000, [&] { return fake.sent >= 24; });
+        check(all, "it's given 24 answers nobody signed (" + std::to_string(fake.sent) + "), and carries on");
+        check(!lone.g->is_leader() && lone.g->term() == 0,
+              "and took none for a vote (term " + std::to_string(lone.g->term()) + ")");
+        lone.stop();
     }
     {
         node stranger;

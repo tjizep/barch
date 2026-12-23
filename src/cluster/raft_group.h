@@ -42,6 +42,21 @@ namespace barch::cluster {
      */
     class raft_group {
     public:
+        /*
+         * What a connection may have this node hold before it has shown the cluster's
+         * signature - TODO 1156. A request up to the first is read as it comes. A
+         * bigger one takes its size from the second, which every group in the process
+         * shares, and is refused when that's used up. A member of this build signs a
+         * ping first, so only one from an older build needs the second.
+         */
+        static constexpr int32_t stranger_request_bytes = 4096;
+        static constexpr int64_t stranger_total_bytes = 64ll << 20;
+        /*
+         * And what an answer may carry. It's read before its signature is checked. A
+         * member's own is under a hundred bytes: nothing barch does answers with data.
+         */
+        static constexpr int32_t answer_bytes = 1 << 20;
+
         struct options {
             uint32_t group{0};
             std::string dir{};

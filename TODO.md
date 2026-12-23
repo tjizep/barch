@@ -4537,3 +4537,14 @@
 1154. [Done] The NuRaft pin has TODO 1153's fixes, and CI passes on it [22-12-2026] Nr 1099 5973a9a
 
 1155. [Done] TestQueueRetry read the queue's counts too early [22-12-2026] Nr 1100 5973a9a
+
+1156. A Raft port holds up to 1GB for a stranger (22-12-2026)
+    Asked: close it. A node reads a whole request before it checks the signature, and
+    a header can claim 1GB. Each connection can hold that much. A member's first
+    message can be large too, so a flat cap would stop a leader catching a member up.
+    The wire format has to stay, for rolling upgrades. Settled by: a test where
+    strangers claim 1GB each and are hung up on, a member's large first message still
+    lands, and one from an older build does too.
+    Built and tested, not closed: the NuRaft half is only a local patch,
+    /var/tmp/nuraft-1156.patch. barch doesn't compile against the current pin without
+    it. Left: two commits on the fork's `barch` branch, and the pin moved to them.

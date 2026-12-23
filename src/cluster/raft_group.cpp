@@ -221,6 +221,17 @@ namespace barch::cluster {
             } catch (const std::exception&) {}
             return refuse("a response");
         };
+        /*
+         * Bytes count before the signature does: a request is read whole before it can
+         * be checked, and says how long it is itself - TODO 1156. The limits are in
+         * raft_group.h. The counter is the process's, whatever its number of groups.
+         */
+        static const auto held = std::make_shared<std::atomic<int64_t>>(0);
+        o.unproven_req_limit_ = raft_group::stranger_request_bytes;
+        o.unproven_req_budget_ = raft_group::stranger_total_bytes;
+        o.unproven_req_held_ = held;
+        o.unproven_req_refused_ = [refuse](int32_t) { refuse("a big request"); };
+        o.max_resp_data_size_ = raft_group::answer_bytes;
         // an empty signature is a wrong one
         o.invoke_req_cb_on_empty_meta_ = true;
         o.invoke_resp_cb_on_empty_meta_ = true;

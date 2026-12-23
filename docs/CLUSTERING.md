@@ -1533,6 +1533,23 @@ barch's NuRaft fork:
 - A connection reset before the node had picked it up closed the group's port until
   a restart. TLS didn't help, since that's before the handshake.
 
+**What a stranger can make a node hold.** A request is read whole before its
+signature can be checked, and its header says how long it is. So a connection has to
+prove itself first (TODO 1156):
+
+- Until a connection has delivered one signed request, it may send 4KB at a time.
+- A member with more to send on a new connection signs a ping first. The ping changes
+  nothing on the other side.
+- A member on a build from before this sends no ping. Its big first request comes out
+  of 64MB that all such connections to the process share. One that doesn't fit is
+  refused, and counts in `refused N`.
+- An answer may carry 1MB. A member's own is under a hundred bytes.
+
+The messages are the same as before, so old and new builds work together. An old
+leader with more than 64MB in one message can't catch a new member up until the
+leader is upgraded too. Strangers can keep that 64MB full, and then only old builds
+notice. Nothing here limits how many connections a stranger opens: use a firewall.
+
 **TLS.** With `raft_tls on`, every Raft port speaks TLS, using
 `tls_pem_certificate_chain_file` and `tls_private_key_file`. A node checks a peer's
 certificate against `raft_tls_ca_file`, or against its own chain when that's

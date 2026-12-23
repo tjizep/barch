@@ -153,8 +153,7 @@ Next:
 - Signed messages. Only a member can send one, so NuRaft trusts what it says. A
   target that signs its input would show what a broken member can do to the others.
 - barch's own WASM imports. `fuzz_wasm_module` skips a module that imports any.
-- Memory a stranger can hold. A Raft port reads up to 1GB before it checks a
-  signature.
+- Many connections at once. A Raft port takes as many as the process has files for.
 
 ### 5. A full mutation run
 

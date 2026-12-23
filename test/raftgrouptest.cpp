@@ -11,6 +11,7 @@
 #include <openssl/x509_vfy.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -36,8 +37,11 @@ using namespace nuraft;
  * sends one request as member `as`, signed with `secret` or not at all, and says
  * whether an answer came back.
  */
-static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std::string& secret) {
+static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std::string& secret,
+                        bool pings_first = true) {
     asio_service::options o;
+    // a member of this build signs a ping before a big request; an older one doesn't
+    if (pings_first) o.unproven_req_limit_ = raft_group::stranger_request_bytes;
     // one worker, so the drain below runs after whatever the client left queued
     o.thread_pool_size_ = 1;
     if (!secret.empty()) {
@@ -83,6 +87,41 @@ static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std
     for (int i = 0; i < 300 && svc->get_active_workers(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return answered == 1;
+}
+
+/*
+ * A connection that sends a request's header claiming `size` bytes to come, unsigned,
+ * and none of them - TODO 1156
+ */
+static int claim(const std::string& endpoint, int32_t size) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t) std::atoi(endpoint.c_str() + endpoint.rfind(':') + 1));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (::connect(s, (sockaddr*) &a, sizeof a) != 0) return s;
+    // marker, type, src, dst, term, last log term and index, commit, size, crc and flags
+    auto b = buffer::alloc(1 + 1 + 4 * 2 + 8 * 4 + 4 + 8);
+    buffer_serializer h(b);
+    h.put_u8(0);
+    h.put_u8((uint8_t) msg_type::append_entries_request);
+    h.put_i32(1);
+    h.put_i32(2);
+    for (int i = 0; i < 4; ++i) h.put_u64(0);
+    h.put_i32(size);
+    const uint32_t crc = crc32_8(b->data_begin(), h.pos(), 0);
+    h.put_u64((uint64_t) 1 << 32 | crc);        // it says it's signed
+    ::send(s, b->data_begin(), b->size(), MSG_NOSIGNAL);
+    return s;
+}
+
+/** the other side closed it; false after a wait only a failure reaches */
+static bool hung_up_on(int s) {
+    const timeval limit{20, 0};
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    char c;
+    const auto n = ::recv(s, &c, 1, 0);
+    return n == 0 || (n < 0 && errno == ECONNRESET);
 }
 
 /*
@@ -286,7 +325,7 @@ private:
         h.put_u64(field(10, 8));
         h.put_u64(1);
         h.put_u8(1);
-        h.put_i32(kind == 0 ? -1 : kind == 1 ? 8 : 0);
+        h.put_i32(kind == 0 ? -1 : kind == 1 ? 8 : kind == 3 ? 0x20000000 : 0);
         const uint32_t crc = crc32_8(b->data_begin(), h.pos(), 0);
         h.put_u64((uint64_t) 1 << 32 | crc);        // it says it's signed
         std::string out((const char*) b->data_begin(), b->size());
@@ -297,7 +336,7 @@ private:
         for (int c; (c = ::accept(fd, nullptr, nullptr)) >= 0; ::close(c)) {
             std::string head(54, '\0');              // a request's header; none here is shorter
             if (::recv(c, head.data(), head.size(), MSG_WAITALL) != (ssize_t) head.size()) continue;
-            const auto bytes = answer(head, sent % 3);
+            const auto bytes = answer(head, sent % 4);
             if (::send(c, bytes.data(), bytes.size(), MSG_NOSIGNAL) != (ssize_t) bytes.size()) continue;
             ++sent;
             // until it hangs up, or closing first would cost it the answer
@@ -424,6 +463,47 @@ int main() {
             check(send_forged(at, cs_new<req_msg>(term, msg_type::request_vote_request, lead->g->my_id(),
                                                   target->g->my_id(), term, 1000000, 0), "raftgrouptest secret"),
                   "and a member's next request is answered");
+        }
+    }
+    std::printf("strangers claim big requests, and send none of them\n");
+    {
+        node* lead = leader_of(nodes);
+        node* target = nullptr;
+        for (auto& n : nodes)
+            if (n.g && &n != lead) { target = &n; break; }
+        check(lead && target, "a leader and a follower to aim at");
+        if (lead && target) {
+            const auto at = target->g->my_endpoint();
+            const uint64_t refused = target->g->refused_messages();
+            const int greedy = claim(at, 0x40000000);
+            check(hung_up_on(greedy), "one that claims 1GB is hung up on");
+            ::close(greedy);
+            // four times what they may have between them
+            const int32_t each = 4 << 20;
+            const int fit = (int) (raft_group::stranger_total_bytes / each);
+            std::vector<int> held;
+            for (int i = 0; i < 4 * fit; ++i) held.push_back(claim(at, each));
+            const bool most = wait_for(20000, [&] {
+                return target->g->refused_messages() >= refused + 1 + 3 * fit;
+            });
+            check(most && target->g->refused_messages() == refused + 1 + 3 * fit,
+                  "of " + std::to_string(4 * fit) + " claiming 4MB, " + std::to_string(fit) + " are let wait ("
+                  + std::to_string(target->g->refused_messages() - refused - 1) + " refused)");
+
+            // a member's first message is a big one. An old term, so it changes nothing
+            const auto big = [&] {
+                auto r = cs_new<req_msg>(0, msg_type::append_entries_request, lead->g->my_id(),
+                                         target->g->my_id(), 0, 1000000, 0);
+                r->log_entries().push_back(cs_new<log_entry>(0, buffer::alloc(1 << 20)));
+                return r;
+            };
+            check(send_forged(at, big(), "raftgrouptest secret", true), "a member's first message of 1MB is answered");
+            check(!send_forged(at, big(), "raftgrouptest secret", false),
+                  "one from an older build isn't, while they hold it all");
+            for (int s : held) ::close(s);
+            check(wait_for(20000, [&] { return send_forged(at, big(), "raftgrouptest secret", false); }),
+                  "and is once they've gone");
+            check(!send_forged(at, big(), "not the secret", true), "a wrong signature gets a big one nowhere");
         }
     }
     std::printf("something else answers at a member's address\n");

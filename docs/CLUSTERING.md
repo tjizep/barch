@@ -431,6 +431,13 @@ heartbeat. A group still makes one change at a time, but the groups don't wait o
 each other now, and an add to a down node no longer holds anything up. A tick that
 takes longer than a second logs "cluster: a tick took N ms".
 
+A removed node may lead a group. The leader takes out the members that have left,
+but not itself, and it may not know it was removed. The group's other voters see it
+in the `cluster` space. After 2s they ask it for the group, again every 2s, and the
+new leader takes the old one out (TODO 1158). Until then the space answers
+`NOTLEADER no leader is known yet` on them, for a few seconds. The removed node can
+be on an older build.
+
 `CLUSTER JOIN` and `CLUSTER REMOVE` do wait, up to 20s, and since TODO 797 that
 covers waiting for the change before them too. NuRaft rejects a change while the
 last one hasn't committed, and the leader's tick promotes each joined node once

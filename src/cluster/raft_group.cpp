@@ -777,6 +777,11 @@ namespace barch::cluster {
         return true;
     }
 
+    bool raft_group::request_leadership() {
+        call c(*this);
+        return c.s && !c.s->is_leader() && c.s->request_leadership();
+    }
+
     bool raft_group::answering(int32_t id) const {
         auto s = srv();
         if (!s || !s->is_leader())

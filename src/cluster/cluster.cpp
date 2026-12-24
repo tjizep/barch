@@ -810,6 +810,10 @@ namespace barch::cluster {
             std::atomic<uint64_t> snapshots_made{0};
             std::atomic<uint64_t> snapshots_installed{0};
             uint64_t last_handover{0};                      // the cluster's thread only
+            // when the leader was first seen to have left the cluster, 0 while it
+            // hasn't, and when this node last asked it to go - TODO 1158
+            uint64_t leader_left_at{0};                     // the cluster's thread only
+            uint64_t asked_to_lead{0};                      // the cluster's thread only
             // each learner's mark: the leader's last index, and when it was read
             std::map<int32_t, std::pair<uint64_t, uint64_t>> learner_marks; // the cluster's thread only
             // the membership change reconcile started and hasn't seen end - TODO 794
@@ -1473,6 +1477,7 @@ namespace barch::cluster {
             void claim_spaces();
             void open_spaces();
             void reconcile(const std::shared_ptr<group_rt>& g);
+            void replace_removed_leader(const std::shared_ptr<group_rt>& g);
             /** a node's last failed add to a group, the cluster's thread only - TODO 793 */
             struct add_failure {
                 uint64_t at{0};     // now_ms() here
@@ -4057,6 +4062,51 @@ namespace barch::cluster {
         }
 
         /*
+         * A group's leader takes out the members that have left the cluster, but it
+         * can't take itself out - TODO 1158. A node removed while it led a group went
+         * on leading it: its copy of the cluster space stops at the removal, so it
+         * doesn't know. The others had dropped its address, and answered "no leader
+         * is known yet" for good. So a member that sees it asks the leader for the
+         * group. NuRaft's leader then hands it over, and the new leader takes the old
+         * one out.
+         *
+         * It waits 2s first. This node's own copy of the cluster space may be the one
+         * that's behind, with a leader in it that has just joined. Every voter that
+         * sees it asks, every 2s, so one that's down holds nothing up.
+         */
+        void runtime_impl::replace_removed_leader(const std::shared_ptr<group_rt>& g) {
+            auto r = g->rg();
+            const int32_t leader = r && g->number != 0 ? r->leader_id() : -1;
+            bool left = false;
+            if (leader > 0 && leader != r->my_id()) {
+                bool leader_in = false, me_in = false;
+                {
+                    barch::lock_guard l(nodes_lock);
+                    for (const auto& n : nodes) {
+                        leader_in |= n.num == leader;
+                        me_in |= n.num == r->my_id();
+                    }
+                }
+                bool voter = false;
+                for (const auto& m : r->members())
+                    voter |= m.id == r->my_id() && !m.learner;
+                left = me_in && voter && !leader_in;
+            }
+            if (!left) {
+                g->leader_left_at = 0;
+                return;
+            }
+            const uint64_t now = now_ms();
+            if (g->leader_left_at == 0) g->leader_left_at = now;
+            if (now - std::min(now, g->leader_left_at) < 2000) return;
+            if (now - std::min(now, g->asked_to_lead) < 2000) return;
+            g->asked_to_lead = now;
+            if (r->request_leadership())
+                barch::log({"cluster: asked node", (int64_t) leader, "for group", (uint64_t) g->number,
+                            "- it leads it, and has left the cluster"});
+        }
+
+        /*
          * A data group's leader keeps its members the same as the cluster's. A
          * node in the cluster that isn't in the group is added; one in the group
          * that has left the cluster is removed.
@@ -4068,6 +4118,7 @@ namespace barch::cluster {
             if (!r || !g->ready()) {
                 // a change this node started is the next leader's to finish or redo
                 pending = {};
+                replace_removed_leader(g);
                 return;
             }
             const uint64_t now = now_ms();

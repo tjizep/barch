@@ -216,6 +216,12 @@ namespace barch::cluster {
         void hold_for_snapshot(uint64_t index) {
             if (auto s = st()) s->hold_for_snapshot(index);
         }
+        /**
+         * as a follower: asks the leader to hand this node the group - TODO 1158.
+         * False if there's no leader to ask. NuRaft has always answered it, so it
+         * works on a leader of an older build
+         */
+        bool request_leadership();
         /** compactions that kept more than NuRaft asked for, since this start */
         [[nodiscard]] uint64_t log_holds() const {
             auto s = st();

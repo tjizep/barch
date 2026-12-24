@@ -53201,3 +53201,74 @@ Reproduced on Linux under ASan with eight copies at once: 4 failures in about 48
 each with waiting=200 where the test wants 201. With the queue's thread held back half
 a second, the old test failed 3 of 3 and the new one passed 3 of 3. New test under the
 same load: 96 of 96. The Windows log itself wasn't read, only which test failed.
+
+## 1101. A Raft port held up to 1GB for a stranger [23-12-2026]
+TODO 1156. A node read a whole request before it checked the signature. A header can
+claim 1GB, and each connection could hold that much. An answer had the same hole: a
+client took up to 1GB from whatever sat at a member's address.
+
+A connection is proven once a signed request was accepted on it. Until then:
+- A request may carry 4096 bytes.
+- A bigger one takes its size from 64MB that the whole process shares. If it doesn't
+  fit, the connection is closed.
+- A member with a big first request sends a signed ping first. v3.0.0 answers pings
+  already, and a ping changes nothing.
+
+An answer may carry 1MB. The wire format is the same. Older builds send no ping and use
+the 64MB. A refusal logs at info level, so strangers can't fill the log with warnings.
+
+The NuRaft half is two commits on the fork's `barch` branch. The pin is cbe207a.
+
+What was run:
+- The new part of raftgrouptest failed with the limits off, and passes with them. With
+  the answer cap back at 1GB, the test failed too.
+- A three node cluster went from the old build to the new one node at a time, then one
+  follower went back. Each missed 18MB. No acknowledged write was lost.
+- fuzz_raft_message: 2.48M runs, clean.
+- ASan: 277 of 277 short and cluster tests. TSan: 81 of 81 cluster tests.
+- Built from the pinned archive under ASan: TestRaftGroup, TestClusterCrash,
+  TestClusterTls, TestClusterWrites and TestGroupStore pass.
+
+What is left:
+- Strangers can keep the 64MB full. Then an older build can't send a big first message.
+- An older leader with more than 64MB in one message can't catch up a new member until
+  the leader is upgraded.
+- The number of connections has no limit. docs/ADDITIONAL-TESTS.md lists it.
+
+## 1102. KEYS over DEPENDS looked in the top space without its lock [23-12-2026]
+TODO 1157. TestDependsTomb failed in the ASan job of run 51358983169: KEYS listed a key
+that was deleted. For each key of the source, shard::glob asks the levels above if they
+have it. It took no latch. Defrag lifts a tomb out and puts it back under the write
+latch, and KEYS looked in between.
+
+It was worse in an ordered space. The lookup read tree nodes while they were freed, and
+barchd aborted with "unknown or invalid node type" or "invalid key".
+
+Now the lookup takes the level's read latch. A level the caller holds already, as in a
+transaction, is left alone, or KEYS could stall behind a waiting writer (TODO 825).
+
+Test: keysdefragtest.py (TestKeysDefrag, short). It runs until defrag has moved 1000
+pages, not for a time. It failed 3 of 3 on the old code, one of them a crash, and passed
+5 of 5 with the fix. It passes under ASan and TSan. TestTxWalkWriter still passes.
+
+## 1103. A removed node went on leading its groups [23-12-2026]
+TODO 1158. The soak's faults weren't the cause. n4 led the group of `lists` when it was
+removed from the cluster. A group's leader takes out the members that have left, but it
+skipped itself. Its copy of the cluster space stops at the removal, so it didn't know.
+The other members had dropped its address and answered "no leader is known yet" for good.
+
+Any removal of a node that leads a group did this. No cluster test used CLUSTER REMOVE.
+
+Now a voter that sees its leader has left the cluster asks it for the group, after 2s and
+again every 2s. This is NuRaft's request_leadership, which v3.0.0 answers. The new leader
+takes the old one out. The pin didn't move.
+
+Test: clusterremoveleadertest.py (TestClusterRemoveLeader, short and cluster). Node 3 is
+removed while it leads, once as it runs and once while it's paused. On the old build the
+space never got a leader. With the fix every check passes, with all 200 acknowledged
+writes there. It also passes with node 3 on the older build.
+
+The soak itself wasn't run again.
+
+Both fixes together: 279 of 279 short and cluster tests under ASan with compression on,
+and 82 of 82 cluster tests under TSan.

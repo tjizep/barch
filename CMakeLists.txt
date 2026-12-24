@@ -3431,6 +3431,13 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestDependsTomb PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
+        # can't hide a tomb from it - TODO 1157
+        add_test(NAME TestKeysDefrag
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/keysdefragtest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestKeysDefrag PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # a load notes an expiring key, so COUNT walks past overdue ones after a restart - TODO 1140
         add_test(NAME TestExpiryReload
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/expiryreloadtest.py
@@ -4514,6 +4521,13 @@ if (BARCH_CLUSTER AND TEST_OD)
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusteraddpastdowntest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(TestClusterAddPastDown PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+    # a node that leads a space's group can be removed from the cluster - TODO 1158
+    add_test(NAME TestClusterRemoveLeader
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterremoveleadertest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterRemoveLeader PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
     # the cluster's tick keeps going while the cluster group's syncs are slow - TODO 795

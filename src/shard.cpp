@@ -3546,6 +3546,23 @@ void barch::shard::glob(const keys_spec &spec, value_type pattern, bool value, c
      * it together. Once one of them is told to stop, the others stop too.
      */
     std::atomic<bool> going{true};
+    /*
+     * A look in a level above needs its latch - TODO 1157. Defrag lifts a tomb out and
+     * puts it back under the write latch, so a look without it could miss the tomb and
+     * list a deleted key, or read a node being freed. A level the caller holds already,
+     * as in a transaction, is left alone: a worker's read lock would queue behind a
+     * waiting writer, which waits for the caller - TODO 825. The caller stays in here
+     * until the workers are done, so its hold covers them.
+     */
+    heap::vector<char> held;
+    for (const auto& level : levels)
+        held.push_back(level->get_latch().held_shared_by_this_thread() ? 1 : 0);
+    auto has = [&](size_t j, value_type key) -> bool {
+        if (held[j])
+            return levels[j]->is_present(key);
+        std::shared_lock guard(levels[j]->get_latch());
+        return levels[j]->is_present(key);
+    };
     for (size_t i = 0; i < levels.size() && going.load(std::memory_order_relaxed); ++i) {
         auto* level = dynamic_cast<barch::shard*>(levels[i].get());
         if (!level)
@@ -3556,7 +3573,7 @@ void barch::shard::glob(const keys_spec &spec, value_type pattern, bool value, c
             if (l.is_tomb())
                 return true;
             for (size_t j = 0; j < i; ++j)
-                if (levels[j]->is_present(l.get_key()))
+                if (has(j, l.get_key()))
                     return true;
             if (cb(l))
                 return true;

@@ -4624,3 +4624,6 @@
 1195. [Done] Partial `fit()` moves and `shard::tree_insert()` hybrid OOM left keys unreachable in `TestRangeShardAudit` [26-12-2026] Nr 1139 30a45d8
 
 1196. [Done] `art::iterative_insert()` leaked unlinked leaves on OOM in `alloc_node_ptr()` or `add_child()` [26-12-2026] Nr 1140 30a45d8
+
+1197. [Done] `group_rt::load_xstate()` widened a split group's shard run from an older local snapshot on restart [26-12-2026] Nr 1141 142979a
+

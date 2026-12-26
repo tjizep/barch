@@ -53867,3 +53867,25 @@ Test: `heap_fail` `n=1..50` sweeps under `BARCH_USE_AFTER_FREE_CHECK={on,off}` a
 60-trial multi-shard `fit()` OOM test reported 0 lost keys and 0 ghost/duplicate keys in
 `KEYS *`; `heapfailtest.py`, `leafstatetest.py`, `rangeshardaudittest.py`, and
 `ci/thread_safety.sh` all passed under ASan+UBSan.
+
+## 1141. `group_rt::load_xstate()` widened a split group's shard run from an older local snapshot on restart [26-12-2026]
+TODO 1197. `TestClusterSplitLive` failed on `cluster-tsan` (the sole failure across all
+11 CI workflows on `142979ab`): after restarting node 3, `CLUSTER INFO` reported
+`orders/1` owning shards `16-31` alongside `orders/2` owning `24-31`.
+
+Node 3's log showed group 2 (`orders/1`) had already applied its hand-off to group 3 at
+index 251 and persisted `16-24` in `rec_range`, after taking a snapshot at index 200
+whose `xstate` still held `range: 16-32`. On restart, `open_spaces()` loaded `16-24` from
+`stored_range()`, and `machine::last_commit_index()` then called `load_xstate(r->xstate())`,
+which unconditionally overwrote `to` back to `32` until NuRaft finished replaying entry
+251 asynchronously.
+
+In `src/cluster/cluster.cpp`, guarded `group_rt::load_xstate()` (and matched
+`range_changed` in `machine::apply_snapshot()`) so a snapshot `range:` entry is only
+applied when `to == SIZE_MAX` or `rf == from && rt_to < to`. A group's run only shrinks on
+split, so an older local snapshot can no longer widen a range already shrunk by a later
+hand-off, while installing a newer post-split snapshot (TODO 1160) still narrows it.
+
+Test: 5 consecutive runs of `test/clustersplitlivetest.py`, `test/clusteraudittest.py`
+(including TODO 1160), and `ci/thread_safety.sh cmake-build-ubsan` all passed under
+ASan+UBSan.

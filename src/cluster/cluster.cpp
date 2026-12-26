@@ -1978,7 +1978,8 @@ namespace barch::cluster {
             size_t snap_from = 0, snap_to = 0;
             const bool has_snap_range = parse_xrange(xs, snap_from, snap_to);
             const bool range_changed = has_snap_range
-                && (snap_from != g.from.load() || snap_to != g.to.load());
+                && (g.to.load() == SIZE_MAX
+                    || (snap_from == g.from.load() && snap_to < g.to.load()));
             g.load_xstate(xs);
             if (range_changed) {
                 if (auto* r = g.live.load())
@@ -2374,10 +2375,15 @@ namespace barch::cluster {
                 if (b.id == range_xid) {
                     size_t rf = 0, rt_to = 0;
                     if (parse_xrange(bytes, rf, rt_to)) {
-                        from = rf;
-                        to = rt_to;
-                        if (fence_from.load() > rt_to)
-                            fence_from = rt_to;
+                        // A group's run only shrinks on split. An older local
+                        // snapshot must not widen a range already shrunk by a
+                        // later handoff in the log - TODO 1197.
+                        if (to.load() == SIZE_MAX || (rf == from.load() && rt_to < to.load())) {
+                            from = rf;
+                            to = rt_to;
+                            if (fence_from.load() > rt_to)
+                                fence_from = rt_to;
+                        }
                     }
                     continue;
                 }

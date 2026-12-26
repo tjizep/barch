@@ -58,6 +58,17 @@ def main():
             at.say("space %s didn't get a group of %d voters with a leader" % (space, len(at.VOTERS)))
             sys.exit(1)
 
+    # seed accounts for the cross-group transaction and split drivers - TODO 1169
+    tx = at.Cluster(at.TX)
+    for i in range(at.TX_ACCOUNTS):
+        key = "acct:%02d" % i
+        status, cur = tx.call("GET", key, write=False)
+        if status == at.OK and cur is None:
+            status, reply = tx.call("SET", key, str(at.TX_INITIAL))
+            if status != at.OK:
+                at.say("SET %s: %s %s" % (key, status, reply))
+                sys.exit(1)
+
     at.setup_complete({"voters": at.VOTERS, "spaces": list(at.SPACES)})
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     while True:

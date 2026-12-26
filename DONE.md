@@ -53272,3 +53272,142 @@ The soak itself wasn't run again.
 
 Both fixes together: 279 of 279 short and cluster tests under ASan with compression on,
 and 82 of 82 cluster tests under TSan.
+
+## 1104. `rebuild()` cleared `needs_rebuild` on a failed copy and skipped `SAVE` [26-12-2026]
+TODO 1159. `runtime_impl::rebuild()` in `src/cluster/cluster.cpp` stopped the group, ran
+`copy_from()`, logged any failure, and still called `g->start()`. `g->start()` clears
+`needs_rebuild = false`, leaving a node that failed a logical copy with cleared shards, or
+one whose copy failed early with an uncommitted write still in memory. Even after a good
+logical copy, `rebuild()` skipped `SAVE`, leaving a crash window back to pre-rebuild files.
+
+Testing with the new `rebuild_copy` test point caught two more paths in the same flow:
+`open_spaces()` restarted any group where `!running()`, even with `needs_rebuild` set,
+clearing `needs_rebuild` on the very next tick before `rebuild()` could retry. And `tick()`
+returned early when group 0 was not running, which would leave a rebuilding cluster group
+stuck stopped.
+
+Now `rebuild()` finds a peer leader via heartbeats or `CLUSTER ROUTES` when retrying a
+stopped group, stays stopped with `needs_rebuild = true` if `copy_from()` or `SAVE` fails,
+saves all group spaces before restarting, and restores `needs_rebuild = true` if `g->start()`
+fails. `open_spaces()` skips groups with `needs_rebuild`, `tick()` still drives `rebuild(g0)`
+when group 0 is stopped and rebuilding, and `not_leader()` checks `needs_rebuild` before
+`!raft`.
+
+Test: `test/clusteraudittest.py` (`TestClusterAudit`, `short;cluster`) holds a rebuilding
+leader at `rebuild_copy`, stops the new leader so `copy_from()` fails, verifies `CLUSTER
+DIGEST` refuses the node, then restarts the leader and verifies recovery and digest
+convergence. Passes under ASan+UBSan alongside `clusterrebuildtest.py` and
+`clusterrebuilddigesttest.py`.
+
+## 1105. Snapshot installed across a split never updated `[from, to)` [26-12-2026]
+TODO 1160. Neither snapshot objects nor `xstate` carried a split group's `[from, to)` shard
+range. A paused or lagging follower that installed a snapshot taken after a hand-off skipped
+`apply_control()`, copied with its old pre-split range, and kept its old `to`. `open_spaces()`
+then saw the old group still covering the new group's shards and never joined the split-born
+group.
+
+Now `group_rt::encode_xstate()` writes a `"range:"` entry (`<from>-<to>`) whenever `split()`
+is true, captured at snapshot creation time. `machine::copy_step()` parses that range from
+`received_xstate` before calling `copy_from()`, so only the snapshot's shards are copied.
+`group_rt::load_xstate()` and `machine::apply_snapshot()` apply the range, tighten
+`fence_from`, persist it via `save_range()`, and update the group's binding range.
+
+Test: `test/clusteraudittest.py` pauses a follower, splits the space, writes 200 keys until
+the original group compacts past the hand-off, then resumes the follower. It verifies the
+follower updates its shard range from the snapshot, joins `orders/1` as a voter, reads back
+all 200 keys, and converges. Passes under ASan+UBSan alongside `clustercrashtest.py`.
+
+## 1106. Forwarded cross-group batches bypassed `fence_from` [26-12-2026]
+TODO 1161. `runtime_impl::x_forward()` and the `CLUSTER XFORWARD` handler in
+`src/cluster/cluster.cpp` both called `commit_xbatch(words, {}, err)` with an empty shard
+list, skipping the split fence in `commit_entry()`.
+
+Now `xbatch_shards_for()` decodes `words[2..]` and collects every `set`/`erase` record for
+the target group's space whose shard is in `[from, to)` or not owned by any other group
+listed in `words[1]`, passing those shards into `commit_xbatch()`.
+
+Verified under ASan+UBSan with `clusterxbatchtest.py`, `clustersplitfencetest.py`, and
+`clustersplitlivetest.py`.
+
+## 1107. `hand_off()` reset `fence_from` to `SIZE_MAX` on failure [26-12-2026]
+TODO 1162. On a second split of an already-split group (`to == m1`, `fence_from == m1`), if
+`hand_off()` hit `pending_tx_from()` or a refused append, it reset `fence_from = SIZE_MAX`
+instead of the previous fence, unfencing shards handed off by the first split.
+
+Now `hand_off()` records `prev_fence` under `append_lock` before lowering `fence_from` and
+restores `prev_fence` on `pending_tx_from()` or `outcome::refused`.
+
+Verified under ASan+UBSan with `clusteraudittest.py`, `clustersplitfencetest.py`, and
+`clustersplitlivetest.py`.
+
+## 1108. `pending_tx_from()` and `commit_tx()` did not strip `tx_range_bit` [26-12-2026]
+TODO 1163. `tx_range_bit` (`0x80000000u`) tags range-walk read words. `apply_tx()` stripped
+it, but `pending_tx_from()` and `commit_tx()` compared the raw `uint32_t` shard against `m`
+and `fence_from`, so range-walk reads on unaffected shards `< m` falsely blocked or got
+fenced by splits.
+
+Both now mask with `& ~tx_range_bit`. Verified under ASan+UBSan with `clusteraudittest.py`
+and `clustertxsplittest.py`.
+
+## 1109. `CLUSTER DIGEST` only checked the first group of a split space [26-12-2026]
+TODO 1164. `CLUSTER DIGEST` in `src/cluster/cluster.cpp` kept only the first group matching
+the space name, so a second or later group of a split space could be rebuilding, copying a
+snapshot, or applying entries during the scan without returning `TRYAGAIN`.
+
+Now `CLUSTER DIGEST` collects all groups for the space, checks `in_flux()` on every group
+before and after the scan, and checks that every group's `applied` index stayed unchanged.
+
+Test: `test/clusteraudittest.py` holds the second group (`orders/1`) in rebuild at
+`rebuild_copy` and verifies `CLUSTER DIGEST orders` returns `TRYAGAIN`. Passes under
+ASan+UBSan alongside `clusterrebuilddigesttest.py`.
+
+## 1110. `raft_group::promote()` skipped the `call` shutdown barrier [26-12-2026]
+TODO 1165. Unlike `append()`, `add_member()`, and `remove_member()`, `raft_group::promote()`
+in `src/cluster/raft_group.cpp` called `srv()` directly without holding `call c(*this)` and
+did not check `refusing.load()` inside `wait_for()`.
+
+Now `promote()` acquires `call c(*this)` and exits `wait_for()` when `refusing` is set.
+Verified under ASan+UBSan with `raftgrouptest` and the cluster suite.
+
+## 1111. `raft_callback_` raw `this` capture and `lease_valid()` config cache [26-12-2026]
+TODO 1166. `raft_group::start()` captured raw `this` in `raft_callback_` to invoke `events`
+and `last_object`, even though `stop()` notes NuRaft threads can outlive `launcher.shutdown(5)`.
+Also `lease_valid()` cached `lease_until` for 50 ms keyed only on `term`, and
+`confirm_leader()` snapshotted the voter set once before its wait loop.
+
+Now `events` and `last_object` live in a `shared_ptr<callback_hooks>` cleared under its
+mutex in `stop()`, eliminating the raw `this` capture. `lease_valid()` keys its 50 ms cache
+on both `term` and `s->get_config()->get_log_idx()`, and `confirm_leader()` refreshes the
+voter set on each wait slice.
+
+Verified under ASan+UBSan with `raftgrouptest` and the cluster suite.
+
+## 1112. `group_store::install_next()` stale state and `write_at()` gap handling [26-12-2026]
+TODO 1167. `group_store::install_next()` left `installing_at` and `installing_bytes` armed
+if a snapshot install aborted before `compact()`. And `write_at()` did not clear `entries`
+or advance `start` when `index > start + entries.size()` while `!entries.empty()`.
+
+Now non-matching `compact()` calls clear `installing_at` and `installing_bytes`, a new
+`clear_install()` method clears them when `save_logical_snp_obj()` starts `obj_id == 0`, and
+`write_at()` handles gaps past `next_slot()` the same way `apply_pack()` does.
+
+Test: unit checks added to `test/raftgrouptest.cpp` covering stale `install_next()`,
+`clear_install()`, and `write_at()` past `next_slot()` across reopen. Passes under
+ASan+UBSan.
+
+## 1113. `raft_auth.cpp` HMACs did not bind the Raft group number [26-12-2026]
+TODO 1168. Inspection of NuRaft's `asio_service.cxx` confirmed what `src/cluster/raft_auth.h`
+already noted: NuRaft invokes `read_resp_meta_` before deserializing `hint`, `ctx`, and
+`result_code` from the response buffer, so `resp.get_ctx()` and `resp.get_result_code()` are
+not populated yet when `read_resp_meta_` runs. `raft_tls` remains the layer covering response
+context and replays.
+
+The group number, however, was missing from both request and response HMACs even though every
+group shares `cluster_secret` and `server_id`s. `sign_request()` and `sign_response()` now
+take `uint32_t group` and domain-separate under `"barch raft request 2"` / `"barch raft
+response 2"` with `group` hashed in. Updated `raft_group.cpp`, `test/raftgrouptest.cpp`, and
+`test/fuzz/fuzz_raft_message.cpp`.
+
+Test: `test/raftgrouptest.cpp` verifies a request signed with the cluster secret for group 2
+is refused and counted on group 1's port. Passes under ASan+UBSan alongside
+`clustersecuritytest.py`.

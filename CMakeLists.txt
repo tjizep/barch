@@ -4255,6 +4255,13 @@ if (BARCH_CLUSTER AND TEST_OD)
     set_tests_properties(TestClusterCrash PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+    # rebuild failure, snapshot across split, split digest, range-walk tx - TODO 1159-1164
+    add_test(NAME TestClusterAudit
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusteraudittest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterAudit PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
     # the live split's write fence, and SPLIT again after an unknown answer - TODO 617
     add_test(NAME TestClusterSplitFence
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustersplitfencetest.py

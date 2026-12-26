@@ -4543,3 +4543,29 @@
 1157. [Done] KEYS over DEPENDS looked in the top space without its lock [23-12-2026] Nr 1102 e413685
 
 1158. [Done] A removed node went on leading its groups [23-12-2026] Nr 1103 e413685
+
+1159. [Done] `rebuild()` cleared `needs_rebuild` on a failed copy and skipped `SAVE` [26-12-2026] Nr 1104 ed23a90
+
+1160. [Done] Snapshot installed across a split never updated `[from, to)` [26-12-2026] Nr 1105 ed23a90
+
+1161. [Done] Forwarded cross-group batches bypassed `fence_from` [26-12-2026] Nr 1106 ed23a90
+
+1162. [Done] `hand_off()` reset `fence_from` to `SIZE_MAX` on failure [26-12-2026] Nr 1107 ed23a90
+
+1163. [Done] `pending_tx_from()` and `commit_tx()` did not strip `tx_range_bit` [26-12-2026] Nr 1108 ed23a90
+
+1164. [Done] `CLUSTER DIGEST` only checked the first group of a split space [26-12-2026] Nr 1109 ed23a90
+
+1165. [Done] `raft_group::promote()` skipped the `call` shutdown barrier [26-12-2026] Nr 1110 ed23a90
+
+1166. [Done] `raft_callback_` raw `this` capture and `lease_valid()` config cache [26-12-2026] Nr 1111 ed23a90
+
+1167. [Done] `group_store::install_next()` stale state and `write_at()` gap handling [26-12-2026] Nr 1112 ed23a90
+
+1168. [Done] `raft_auth.cpp` HMACs did not bind the Raft group number [26-12-2026] Nr 1113 ed23a90
+
+1169. Soak and Antithesis drivers for `CLUSTER SPLIT` and cross-group transactions (26-12-2026)
+    Found in `soak_testing/README.md`. No soak or Antithesis driver runs `CLUSTER SPLIT` or cross-group transactions under faults, leaving the split fence, hand-off recovery, and multi-group transaction recovery untested under nemesis faults and Elle checks.
+    So far (26-12-2026): added `tx` space (`16` seeded accounts in `soak_testing/setup.py`), `parallel_driver_tx` (concurrent `BEGINTX`/`COMMITTX` transfers and `KEYS` range walks), `singleton_driver_split` (`CLUSTER SPLIT` up to 4 groups), multi-group convergence and balance conservation checks in `eventually_converge`, wired into `run-template.sh` and `soak_testing/README.md`, syntax-checked with `py_compile`.
+    Left: run `soak_testing/soak.sh` against Docker containers to verify under nemesis faults.
+    Settled when `soak_testing/` drivers pass a fault-injected `soak.sh` run with convergence and invariant checks green.

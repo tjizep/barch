@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""
+Cross-group balance transfers in the `tx` space under faults and live splits -
+TODO 1169.
+
+Each transfer moves a random amount between two distinct accounts inside
+BEGINTX ... COMMITTX, so the sum of all accounts must stay constant at
+TX_ACCOUNTS * TX_INITIAL. Occasional transfers also walk KEYS acct:* or abort,
+exercising range-read locking across splits.
+"""
+import os
+import time
+
+import redis
+
+import barch_at as at
+
+OPS = int(os.environ.get("TX_DRIVER_OPS", "150"))
+SPACE = at.TX
+
+
+def main():
+    hosts = list(at.VOTERS)
+    committed = 0
+    aborted = 0
+    conflicts = 0
+    for _ in range(OPS):
+        a = at.rand_int(at.TX_ACCOUNTS)
+        b = (a + 1 + at.rand_int(at.TX_ACCOUNTS - 1)) % at.TX_ACCOUNTS
+        ka, kb = "acct:%02d" % a, "acct:%02d" % b
+        amt = 1 + at.rand_int(25)
+        host = hosts[at.rand_int(len(hosts))]
+        c = None
+        try:
+            c = at.client(host, SPACE)
+            # follower reads let a transaction read keys across groups on any node;
+            # COMMITTX checks every read hash on each group's leader
+            c.execute_command("CLUSTER", "READS", "FOLLOWER")
+            c.execute_command("BEGINTX")
+            va = c.execute_command("GET", ka)
+            vb = c.execute_command("GET", kb)
+            if va is None or vb is None:
+                c.execute_command("ABORTTX")
+                aborted += 1
+                continue
+            ia, ib = int(va), int(vb)
+            if at.rand_int(8) == 0:
+                # occasional range walk inside the transaction - exercises tx_range_bit
+                c.execute_command("KEYS", "acct:*")
+            if at.rand_int(10) == 0 or ia < amt:
+                c.execute_command("ABORTTX")
+                aborted += 1
+                continue
+            c.execute_command("SET", ka, str(ia - amt))
+            c.execute_command("SET", kb, str(ib + amt))
+            c.execute_command("COMMITTX")
+            committed += 1
+            at.sometimes(True, "a cross-group transaction committed under load")
+        except redis.ResponseError as e:
+            text = str(e)
+            if "TXCONFLICT" in text or "TXABORTED" in text:
+                conflicts += 1
+                at.sometimes(True, "a transaction met a conflict or abort")
+            if c is not None:
+                try:
+                    c.execute_command("ABORTTX")
+                except Exception:
+                    pass
+            time.sleep(0.02)
+        except (redis.RedisError, OSError):
+            time.sleep(0.05)
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    at.say("tx driver: %d committed, %d aborted, %d conflicts" % (committed, aborted, conflicts))
+
+
+if __name__ == "__main__":
+    main()

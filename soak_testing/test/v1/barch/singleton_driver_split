@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""
+Splits the `tx` space while transactions and faults run - TODO 1169.
+
+Splits at most up to MAX_SPLIT_GROUPS groups (default 4) so repeated soak rounds
+do not run out of shards or Raft ports. Retries UNKNOWN by repeating CLUSTER SPLIT
+on the same label, as documented in docs/CLUSTERING.md.
+"""
+import os
+import re
+import time
+
+import barch_at as at
+
+MAX_GROUPS = int(os.environ.get("MAX_SPLIT_GROUPS", "4"))
+SPACE = at.TX
+
+
+def labels_for_space():
+    for h in at.VOTERS:
+        try:
+            lines = at.group_lines_for(h, SPACE)
+            if not lines:
+                continue
+            out = []
+            for l in lines:
+                m = re.search(r"shards (\d+)-(\d+) label (\S+)", l)
+                if m:
+                    lo, hi, lab = int(m.group(1)), int(m.group(2)), m.group(3)
+                    out.append((hi - lo + 1, lab))
+                else:
+                    out.append((1000, SPACE))
+            if out:
+                return out
+        except Exception:
+            pass
+    return []
+
+
+def main():
+    if os.environ.get("SPLITS", "1") == "0":
+        at.say("split: off for this run")
+        return
+    current = labels_for_space()
+    if not current or len(current) >= MAX_GROUPS:
+        at.say("split: %s already has %d group(s)" % (SPACE, len(current)))
+        return
+    # pick the widest group that has at least 2 shards
+    current.sort(reverse=True)
+    width, label = current[0]
+    if width < 2:
+        at.say("split: widest group %s has only %d shard" % (label, width))
+        return
+    cl = at.Cluster("cluster")
+    for attempt in range(5):
+        status, reply = cl.call("CLUSTER", "SPLIT", label)
+        at.say("split: CLUSTER SPLIT %s -> %s %s" % (label, status, reply))
+        if status == at.OK:
+            at.sometimes(True, "a live CLUSTER SPLIT succeeded under load", {"label": label})
+            return
+        if status == at.UNKNOWN:
+            at.sometimes(True, "a live CLUSTER SPLIT returned UNKNOWN and was retried", {"label": label})
+            time.sleep(0.2)
+            continue
+        at.sometimes(True, "a live CLUSTER SPLIT was refused under load", {"label": label, "reply": str(reply)})
+        return
+
+
+if __name__ == "__main__":
+    main()

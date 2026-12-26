@@ -35,9 +35,11 @@ The scripts are in `test/v1/barch/`. Antithesis runs them by their name prefix.
 | `parallel_driver_reads` | A follower read after `CLUSTER AFTER <index>` returns the write at that index, or is redirected. |
 | `parallel_driver_locks` | A renewed lock gets a higher token. Every grant goes in the ledger. |
 | `parallel_driver_lists` | Appends unique values to four shared lists with RPUSH and reads them whole with LRANGE, on the leader. Every operation goes in the history. |
+| `parallel_driver_tx` | Runs concurrent cross-group `BEGINTX` / `COMMITTX` balance transfers and range walks in `tx`. |
+| `singleton_driver_split` | Splits `tx` via `CLUSTER SPLIT` (up to 4 groups) while transfers and faults run. |
 | `singleton_driver_membership` | Adds n4 if it's out, removes it if it's in. It asserts nothing itself. Only the weekly run turns it on. |
 | `anytime_leader_check` | No two nodes lead one group in one term. |
-| `eventually_converge` | After faults stop: members agree on the applied index and the digest, no acknowledged write is lost, counters stay in range, and no two lock grants share a token. |
+| `eventually_converge` | After faults stop: every group of every space settles on one leader and applied index, members agree on the digest, no acknowledged write is lost, counters stay in range, no two lock grants share a token, and `tx` balances conserve their sum. |
 | `eventually_linearizable` | After faults stop: reads each list once more, then checks every list history with `lib/listcheck.py`. |
 | `finally_digest` | The same checks as `eventually_converge`, at the end. |
 
@@ -119,8 +121,7 @@ hash.
 | `unreachable`: Raft stopped the process | `system_exit` in `raft_group.cpp` |
 | `unreachable`: the log store stopped the process | `die` in `group_store.cpp` |
 
-The split fence has no assertion. Only `CLUSTER SPLIT` reaches it, and no
-driver runs that.
+`CLUSTER SPLIT` runs in `singleton_driver_split` against the `tx` space while `parallel_driver_tx` runs transfers.
 
 With `SDK=1`, `run-local.sh` sets `ANTITHESIS_SDK_LOCAL_OUTPUT` on the nodes.
 At the end, `sdk-report.py` lists the assertions that were hit and fails the

@@ -161,11 +161,11 @@ struct target {
         asio_service::options c;
         c.thread_pool_size_ = 1;
         c.write_req_meta_ = [](const asio_service_meta_cb_params& p) {
-            return barch::cluster::sign_request(secret, *p.req_);
+            return barch::cluster::sign_request(secret, *p.req_, 0);
         };
         c.read_resp_meta_ = [](const asio_service_meta_cb_params& p, const std::string& got) {
             return p.req_ && p.resp_
-                   && barch::cluster::same_signature(got, barch::cluster::sign_response(secret, *p.req_, *p.resp_));
+                   && barch::cluster::same_signature(got, barch::cluster::sign_response(secret, *p.req_, *p.resp_, 0));
         };
         c.invoke_resp_cb_on_empty_meta_ = true;
         service = cs_new<asio_service>(c);

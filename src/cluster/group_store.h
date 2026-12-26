@@ -146,6 +146,8 @@ namespace barch::cluster {
          * that stands for them.
          */
         void install_next(nuraft::snapshot& snap, const std::string& xstate);
+        /** clear an armed snapshot install that did not reach compact() - TODO 1167 */
+        void clear_install();
         /** how many compactions kept more than they were asked to - for tests and INFO */
         [[nodiscard]] uint64_t log_holds() const { return holds.load(); }
         bool flush() override;

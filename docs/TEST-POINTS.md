@@ -73,6 +73,8 @@ started and ended after the read.
 | `snapshot_installed` | the snapshot is applied, and NuRaft isn't told | |
 | `split_group_started` | a split's new group runs, and its shards aren't saved | |
 | `split_group_ranged` | its shards are saved, and the hand-off is still in the old group's file | |
+| `rebuild_copy` | a rebuild has stopped its group and hasn't copied from the leader yet | |
+| `rebuild_copied` | a rebuild has copied and saved its spaces, and hasn't restarted the group yet | |
 
 ## Adding a point
 

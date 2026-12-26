@@ -509,8 +509,16 @@ namespace barch::cluster {
             live_bytes -= entry_bytes(*entries.back());
             entries.pop_back();
         }
-        if (entries.empty())
+        if (entries.empty() || index > start + entries.size()) {
+            if (!entries.empty()) {
+                std::string upto;
+                put_u64(upto, index - 1);
+                write_record(rec_compact, upto);
+                entries.clear();
+                live_bytes = 0;
+            }
             start = index;
+        }
         auto e = clone(*entry);
         ++appended_count;
         write_entry(index, *e);
@@ -671,6 +679,12 @@ namespace barch::cluster {
         }
     }
 
+    void group_store::clear_install() {
+        barch::lock_guard l(m);
+        installing_at = 0;
+        installing_bytes.clear();
+    }
+
     bool group_store::compact(nuraft::ulong last_log_index) {
         barch::lock_guard l(m);
         if (installing_at > 0 && installing_at == last_log_index) {
@@ -682,6 +696,9 @@ namespace barch::cluster {
             write_record(rec_install, payload);
             apply_record(rec_install, (const uint8_t*) payload.data(), payload.size());
         } else {
+            // a non-matching compaction means an earlier install never ran - TODO 1167
+            installing_at = 0;
+            installing_bytes.clear();
             if (last_log_index < start)
                 return true;
             std::string payload;

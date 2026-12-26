@@ -38,15 +38,15 @@ using namespace nuraft;
  * whether an answer came back.
  */
 static bool send_forged(const std::string& endpoint, ptr<req_msg> req, const std::string& secret,
-                        bool pings_first = true) {
+                        bool pings_first = true, uint32_t group = 1) {
     asio_service::options o;
     // a member of this build signs a ping before a big request; an older one doesn't
     if (pings_first) o.unproven_req_limit_ = raft_group::stranger_request_bytes;
     // one worker, so the drain below runs after whatever the client left queued
     o.thread_pool_size_ = 1;
     if (!secret.empty()) {
-        o.write_req_meta_ = [secret](const asio_service_meta_cb_params& p) {
-            return p.req_ ? barch::cluster::sign_request(secret, *p.req_) : std::string{};
+        o.write_req_meta_ = [secret, group](const asio_service_meta_cb_params& p) {
+            return p.req_ ? barch::cluster::sign_request(secret, *p.req_, group) : std::string{};
         };
     }
     auto svc = cs_new<asio_service>(o);
@@ -426,14 +426,18 @@ int main() {
             };
             const bool unsigned_answered = send_forged(target->g->my_endpoint(), forge(term + 100), "");
             const bool wrong_answered = send_forged(target->g->my_endpoint(), forge(term + 100), "not the secret");
+            const bool other_group = send_forged(target->g->my_endpoint(), forge(term + 100), "raftgrouptest secret",
+                                                 true, 2);
             check(!unsigned_answered, "an unsigned request gets no answer");
             check(!wrong_answered, "nor does one signed with the wrong secret");
-            check(target->g->refused_messages() >= refused + 2,
-                  "the follower counts both as refused (" + std::to_string(target->g->refused_messages() - refused) + ")");
+            check(!other_group, "nor does one signed for another group");
+            check(target->g->refused_messages() >= refused + 3,
+                  "the follower counts all three as refused (" + std::to_string(target->g->refused_messages() - refused)
+                  + ")");
             check(target->g->term() == term, "and its term didn't move (" + std::to_string(target->g->term()) + ")");
             // at the term it has, so taking it changes nothing
             check(send_forged(target->g->my_endpoint(), forge(term), "raftgrouptest secret"),
-                  "while one signed with the secret is answered");
+                  "while one signed for this group with the secret is answered");
         }
     }
     std::printf("connections reset before they're picked up\n");
@@ -614,6 +618,54 @@ int main() {
                 threw = std::string(e.what()).find("missing.crt") != std::string::npos;
             }
             check(threw, "and a file that isn't there is an error that names it");
+        }
+    }
+
+    std::printf("group_store: stale install_next and write_at with a gap\n");
+    {
+        // TODO 1167: an armed install_next that never reaches its own compact() is
+        // cleared by a non-matching compact() or clear_install(), and write_at() past
+        // next_slot() keeps in-memory indices aligned with disk replay
+        const std::string gs_path = (dir / "group_store_edge.raft").string();
+        {
+            barch::cluster::group_store gs(gs_path);
+            for (uint64_t i = 1; i <= 6; ++i) {
+                auto e = cs_new<log_entry>(1, value(i));
+                gs.append(e);
+            }
+            gs.flush();
+            auto cfg = cs_new<cluster_config>();
+            cfg->get_servers().push_back(cs_new<srv_config>(1, "127.0.0.1:1"));
+            snapshot stale_snap(5, 1, cfg);
+            gs.install_next(stale_snap, "stale-xstate");
+            // a non-matching compaction clears the stale armed install
+            check(gs.compact(2), "non-matching compact succeeds");
+            check(gs.compact(5), "later compact at the old install index succeeds");
+            check(gs.last_snapshot() == nullptr && gs.xstate().empty(),
+                  "and did not write the stale snapshot or xstate");
+
+            // clear_install() clears before compact() too
+            gs.install_next(stale_snap, "stale-xstate-2");
+            gs.clear_install();
+            check(gs.compact(5), "compact after clear_install succeeds");
+            check(gs.last_snapshot() == nullptr && gs.xstate().empty(),
+                  "and leaves no snapshot installed");
+
+            // write_at() past next_slot() while entries is non-empty (currently [6])
+            auto e10 = cs_new<log_entry>(2, value(100));
+            gs.write_at(10, e10);
+            gs.flush();
+            check(gs.start_index() == 10 && gs.next_slot() == 11,
+                  "write_at past next_slot advances start and next_slot cleanly");
+            check(gs.term_at(10) == 2 && gs.entry_at(10)->get_term() == 2,
+                  "and serves the written entry at its index");
+        }
+        {
+            barch::cluster::group_store reopened(gs_path);
+            check(reopened.start_index() == 10 && reopened.next_slot() == 11,
+                  "reopening the file replays the same start and next_slot");
+            check(reopened.term_at(10) == 2, "and the same entry term");
+            check(reopened.last_snapshot() == nullptr, "with no stale snapshot");
         }
     }
 

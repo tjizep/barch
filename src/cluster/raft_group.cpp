@@ -193,30 +193,30 @@ namespace barch::cluster {
                             "without the cluster's signature, so far", n});
             return false;
         };
-        o.write_req_meta_ = [secret](const nuraft::asio_service_meta_cb_params& p) {
+        o.write_req_meta_ = [secret, group](const nuraft::asio_service_meta_cb_params& p) {
             try {
-                return p.req_ ? sign_request(secret, *p.req_) : std::string{};
+                return p.req_ ? sign_request(secret, *p.req_, group) : std::string{};
             } catch (const std::exception&) {
                 return std::string{};
             }
         };
-        o.read_req_meta_ = [secret, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
+        o.read_req_meta_ = [secret, group, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
             try {
-                if (p.req_ && same_signature(got, sign_request(secret, *p.req_)))
+                if (p.req_ && same_signature(got, sign_request(secret, *p.req_, group)))
                     return true;
             } catch (const std::exception&) {}
             return refuse("a request");
         };
-        o.write_resp_meta_ = [secret](const nuraft::asio_service_meta_cb_params& p) {
+        o.write_resp_meta_ = [secret, group](const nuraft::asio_service_meta_cb_params& p) {
             try {
-                return p.req_ && p.resp_ ? sign_response(secret, *p.req_, *p.resp_) : std::string{};
+                return p.req_ && p.resp_ ? sign_response(secret, *p.req_, *p.resp_, group) : std::string{};
             } catch (const std::exception&) {
                 return std::string{};
             }
         };
-        o.read_resp_meta_ = [secret, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
+        o.read_resp_meta_ = [secret, group, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
             try {
-                if (p.req_ && p.resp_ && same_signature(got, sign_response(secret, *p.req_, *p.resp_)))
+                if (p.req_ && p.resp_ && same_signature(got, sign_response(secret, *p.req_, *p.resp_, group)))
                     return true;
             } catch (const std::exception&) {}
             return refuse("a response");
@@ -428,8 +428,8 @@ namespace barch::cluster {
             if (!g || std::atol(g) == (long) opt.group)
                 mute = f;
         }
-        init.raft_callback_ = [this, closing = closing, marks = marks, deaf, mute](nuraft::cb_func::Type t,
-                                                                                   nuraft::cb_func::Param* p) {
+        init.raft_callback_ = [hooks = hooks, closing = closing, marks = marks, deaf, mute](nuraft::cb_func::Type t,
+                                                                                             nuraft::cb_func::Param* p) {
             if (t == nuraft::cb_func::ProcessReq || t == nuraft::cb_func::RequestAppendEntries)
                 barch::test::jitter("raft_msg"); // TODO 805
             if (!deaf.empty() && (t == nuraft::cb_func::ProcessReq || t == nuraft::cb_func::RequestAppendEntries)) {
@@ -458,9 +458,16 @@ namespace barch::cluster {
              * restarted since can be sent the last one with nothing copied - TODO
              * 1152. NuRaft compacts the log and applies whatever this accepts.
              */
-            if (t == nuraft::cb_func::SaveSnapshot && p && p->ctx && last_object
-                && static_cast<nuraft::snapshot_sync_req*>(p->ctx)->is_done() && !last_object())
-                return nuraft::cb_func::ReturnCode::ReturnNull;
+            if (t == nuraft::cb_func::SaveSnapshot && p && p->ctx
+                && static_cast<nuraft::snapshot_sync_req*>(p->ctx)->is_done()) {
+                std::function<bool()> check_last;
+                {
+                    barch::lock_guard l(hooks->m);
+                    check_last = hooks->last_object;
+                }
+                if (check_last && !check_last())
+                    return nuraft::cb_func::ReturnCode::ReturnNull;
+            }
             /*
              * The lease's marks - TODO 782. NuRaft keeps one request in flight to
              * each peer, so an answer is to the last one sent. When a request goes
@@ -500,7 +507,12 @@ namespace barch::cluster {
                 }
                 m.waiting = false;
             }
-            if (events) events(t, p);
+            std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> on_ev;
+            {
+                barch::lock_guard l(hooks->m);
+                on_ev = hooks->events;
+            }
+            if (on_ev) on_ev(t, p);
             return nuraft::cb_func::ReturnCode::Ok;
         };
 
@@ -595,6 +607,11 @@ namespace barch::cluster {
             notice->server.reset();
         }
         launcher.shutdown(5);
+        {
+            barch::lock_guard l(hooks->m);
+            hooks->events = {};
+            hooks->last_object = {};
+        }
         smgr.reset();
         barch::lock_guard l(ptrs);
         store.reset();
@@ -829,8 +846,10 @@ namespace barch::cluster {
             return false;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t term = s->get_term();
+        const auto cfg = s->get_config();
+        const uint64_t cfg_idx = cfg ? cfg->get_log_idx() : 0;
         barch::lock_guard l(lease_lock);
-        if (term == lease_term && now - lease_checked < std::chrono::milliseconds(50))
+        if (term == lease_term && cfg_idx == lease_cfg_idx && now - lease_checked < std::chrono::milliseconds(50))
             return now < lease_until;
         std::vector<nuraft::ptr<nuraft::srv_config>> all;
         s->get_srv_config_all(all);
@@ -849,6 +868,7 @@ namespace barch::cluster {
                     acked.push_back(p.acked);
         }
         lease_term = term;
+        lease_cfg_idx = cfg_idx;
         lease_checked = now;
         if (need == 0)
             lease_until = std::chrono::steady_clock::time_point::max();
@@ -872,18 +892,18 @@ namespace barch::cluster {
         const uint64_t term = s->get_term();
         // after `asked`: everything committed before the read came in is in it
         index = s->get_committed_log_idx();
-        // the voters before the marks' lock, as lease_valid does: NuRaft's callback
-        // takes that lock while it holds its own
-        std::vector<nuraft::ptr<nuraft::srv_config>> all;
-        s->get_srv_config_all(all);
-        std::set<int32_t> voters;
-        for (const auto& c : all)
-            if (!c->is_learner()) voters.insert(c->get_id());
-        const size_t majority = voters.size() / 2 + 1;
-        const size_t self = voters.count(s->get_id()) ? 1 : 0;
-        const size_t need = majority > self ? majority - self : 0;
         const int32_t me = s->get_id();
         for (;;) {
+            // refresh voters before taking marks->m so a membership change mid-wait
+            // updates the quorum size - TODO 1166
+            std::vector<nuraft::ptr<nuraft::srv_config>> all;
+            s->get_srv_config_all(all);
+            std::set<int32_t> voters;
+            for (const auto& c : all)
+                if (!c->is_learner()) voters.insert(c->get_id());
+            const size_t majority = voters.size() / 2 + 1;
+            const size_t self = voters.count(me) ? 1 : 0;
+            const size_t need = majority > self ? majority - self : 0;
             {
                 barch::unique_lock m(marks->m);
                 // a slice at a time, to see whether it still leads in between
@@ -936,7 +956,8 @@ namespace barch::cluster {
 
     bool raft_group::promote(int32_t id, int wait_ms, std::string& err) {
         barch::lock_guard l(change);
-        auto s = srv();
+        call c(*this);
+        const auto& s = c.s;
         if (!s || !s->is_leader()) {
             err = "not the leader";
             return false;
@@ -948,10 +969,13 @@ namespace barch::cluster {
             return false;
         }
         if (wait_ms == 0) return true;
-        const bool voter = wait_for(wait_ms, [&] {
-            auto c = s->get_srv_config(id);
-            return c && !c->is_learner();
+        wait_for(wait_ms, [&] {
+            if (refusing.load()) return true;
+            auto cfg = s->get_srv_config(id);
+            return cfg && !cfg->is_learner();
         });
+        auto cfg = s->get_srv_config(id);
+        const bool voter = cfg && !cfg->is_learner();
         if (!voter)
             err = "it was still a learner after " + std::to_string(wait_ms) + "ms";
         return voter;
@@ -974,6 +998,10 @@ namespace barch::cluster {
 
     void raft_group::install_next(nuraft::snapshot& snap, const std::string& xstate) {
         if (auto s = st()) s->install_next(snap, xstate);
+    }
+
+    void raft_group::clear_install() {
+        if (auto s = st()) s->clear_install();
     }
 
     nuraft::ptr<nuraft::snapshot> raft_group::last_snapshot() const {

@@ -45,7 +45,10 @@ KV = "kv"
 READS = "reads"
 LOCKS = "locks"
 LISTS = "lists"
-SPACES = (KV, READS, LOCKS, LISTS)
+TX = "tx"
+SPACES = (KV, READS, LOCKS, LISTS, TX)
+TX_ACCOUNTS = 16
+TX_INITIAL = 1000
 
 _failed = []
 
@@ -111,11 +114,23 @@ def group_lines(host):
     return [l for l in info(host) if l.startswith("group ")]
 
 
-def group_line(host, space):
+def group_lines_for(host, space):
+    """all group lines belonging to `space` (more than one once split) - TODO 1169"""
+    token = " spaces %s" % space
+    out = []
     for l in group_lines(host):
-        if (" spaces %s" % space) in l:
-            return l
-    return ""
+        pos = l.find(token)
+        if pos == -1:
+            continue
+        end = pos + len(token)
+        if end == len(l) or l[end] == " ":
+            out.append(l)
+    return out
+
+
+def group_line(host, space):
+    lines = group_lines_for(host, space)
+    return lines[0] if lines else ""
 
 
 def node_id(host):

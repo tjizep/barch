@@ -38,10 +38,27 @@ def members(space):
 
 def settled(space):
     hosts = members(space)
-    lines = [at.group_line(h, space) for h in hosts]
-    applied = [at.field(l, "applied") for l in lines]
-    led = sum("(this node)" in l for l in lines)
-    return len(hosts) >= 2 and led == 1 and len(set(applied)) == 1 and applied[0] > 0
+    if len(hosts) < 2:
+        return False
+    # group every node's lines by group number so split spaces check every group - TODO 1169
+    by_group = {}
+    for h in hosts:
+        lines = at.group_lines_for(h, space)
+        if not lines:
+            return False
+        for l in lines:
+            gnum = int(l.split()[1])
+            by_group.setdefault(gnum, {})[h] = l
+    if not by_group:
+        return False
+    for gnum, per_host in by_group.items():
+        if len(per_host) != len(hosts):
+            return False
+        applied = [at.field(l, "applied") for l in per_host.values()]
+        led = sum("(this node)" in l for l in per_host.values())
+        if led != 1 or len(set(applied)) != 1 or applied[0] <= 0:
+            return False
+    return True
 
 
 def main():
@@ -100,7 +117,22 @@ def main():
         seen.setdefault(k, owner)
     at.check(not dup, "no two owners were granted one lock with one token",
              {"count": len(dup), "first": dup[:10]})
-    at.say("converge: %d acknowledged keys checked, %d grants" % (len(acked), len(grants)))
+    # conservation across all accounts in the split/tx space - TODO 1169
+    tx_cl = at.Cluster(at.TX)
+    balances = []
+    for i in range(at.TX_ACCOUNTS):
+        key = "acct:%02d" % i
+        status, got = tx_cl.call("GET", key, write=False)
+        if status == at.OK and got is not None:
+            balances.append(int(got))
+    want_total = at.TX_ACCOUNTS * at.TX_INITIAL
+    at.check(len(balances) == at.TX_ACCOUNTS and sum(balances) == want_total,
+             "cross-group transactions conserve total balance",
+             {"accounts": len(balances), "total": sum(balances), "want": want_total})
+    at.check(all(b >= 0 for b in balances), "no account balance went negative", {"balances": balances})
+
+    at.say("converge: %d acknowledged keys checked, %d grants, tx total %d"
+           % (len(acked), len(grants), sum(balances)))
 
 
 if __name__ == "__main__":

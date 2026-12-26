@@ -66,9 +66,10 @@ namespace barch::cluster {
         }
     }
 
-    std::string sign_request(const std::string& secret, nuraft::req_msg& req) {
+    std::string sign_request(const std::string& secret, nuraft::req_msg& req, uint32_t group) {
         hmac h(secret);
-        h.text("barch raft request 1");
+        h.text("barch raft request 2");
+        h.u64(group);
         header(h, req);
         auto& entries = req.log_entries();
         h.u64(entries.size());
@@ -82,9 +83,11 @@ namespace barch::cluster {
         return h.done();
     }
 
-    std::string sign_response(const std::string& secret, nuraft::req_msg& req, nuraft::resp_msg& resp) {
+    std::string sign_response(const std::string& secret, nuraft::req_msg& req, nuraft::resp_msg& resp,
+                              uint32_t group) {
         hmac h(secret);
-        h.text("barch raft response 1");
+        h.text("barch raft response 2");
+        h.u64(group);
         header(h, req);
         h.u64(resp.get_term());
         h.u64((uint64_t) resp.get_type());

@@ -170,12 +170,17 @@ namespace barch::cluster {
         void save_snapshot(nuraft::snapshot& s, const std::string* xstate = nullptr);
         /** the snapshot NuRaft installs next - see group_store::install_next */
         void install_next(nuraft::snapshot& s, const std::string& xstate);
+        /** forget a snapshot install that didn't reach compact() - TODO 1167 */
+        void clear_install();
         /**
          * Asked before a member takes a snapshot's last object: false turns it down,
          * and the leader sends the snapshot again from its first - TODO 1152. Set
          * before start().
          */
-        void on_last_object(std::function<bool()> f) { last_object = std::move(f); }
+        void on_last_object(std::function<bool()> f) {
+            barch::lock_guard l(hooks->m);
+            hooks->last_object = std::move(f);
+        }
         [[nodiscard]] nuraft::ptr<nuraft::snapshot> last_snapshot() const;
         /** the batches across groups the last snapshot kept - TODO 666 */
         [[nodiscard]] std::string xstate() const;
@@ -277,7 +282,8 @@ namespace barch::cluster {
 
         /** a hook for NuRaft's events, set before start */
         void on_event(std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> f) {
-            events = std::move(f);
+            barch::lock_guard l(hooks->m);
+            hooks->events = std::move(f);
         }
 
         /** the endpoint a group listens on, for a node at host:base_port */
@@ -298,8 +304,13 @@ namespace barch::cluster {
         nuraft::ptr<state_mgr> smgr;                    // start and stop only
         nuraft::raft_launcher launcher;                 // start and stop only
         nuraft::ptr<nuraft::raft_server> server BARCH_GUARDED_BY(ptrs);
-        std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> events;
-        std::function<bool()> last_object{};
+        // shared with NuRaft's callback so a thread outliving stop() never reads `this` - TODO 1166
+        struct callback_hooks {
+            barch::mutex m;
+            std::function<void(nuraft::cb_func::Type, nuraft::cb_func::Param*)> events BARCH_GUARDED_BY(m);
+            std::function<bool()> last_object BARCH_GUARDED_BY(m);
+        };
+        std::shared_ptr<callback_hooks> hooks = std::make_shared<callback_hooks>();
         int32_t self_id{-1};
         std::string self_endpoint{};
         mutable barch::mutex change;    // one membership change at a time
@@ -307,6 +318,7 @@ namespace barch::cluster {
         mutable std::chrono::steady_clock::time_point lease_checked BARCH_GUARDED_BY(lease_lock){};
         mutable std::chrono::steady_clock::time_point lease_until BARCH_GUARDED_BY(lease_lock){};
         mutable uint64_t lease_term BARCH_GUARDED_BY(lease_lock){0};
+        mutable uint64_t lease_cfg_idx BARCH_GUARDED_BY(lease_lock){0};
         mutable std::atomic<uint64_t> confirmed{0};
         mutable std::atomic<uint64_t> unconfirmed{0};
         // when this node, as leader, last sent each peer a request that peer

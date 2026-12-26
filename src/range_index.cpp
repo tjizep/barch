@@ -301,25 +301,25 @@ size_t range_index::repartition(const heap::vector<shard_ptr>& shards) {
     if (n < 2 || !moveable(shards)) return 0;
 
     auto bounds = sample_boundaries(shards, n);
-    {
-        // the boundaries become the table first, so that route() below says where every
-        // key is going. Shard 0 keeps the span open at the bottom, as always
-        auto t = std::make_shared<table>();
-        for (size_t i = 0; i < bounds.size(); ++i) {
-            entry e;
-            e.key = bounds[i];
-            e.shard = i + 1;
-            t->push_back(std::move(e));
-        }
-        publish(t);
+    auto t = std::make_shared<table>();
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        entry e;
+        e.key = bounds[i];
+        e.shard = i + 1;
+        t->push_back(std::move(e));
     }
 
-    auto t = get();
     size_t moved = 0;
-    for (size_t s = 0; s < n; ++s) {
-        moved += leaf_state::move_routed(shards, s,
-                                         [&t](art::value_type k) { return route(*t, k); },
-                                         repartition_batch_bytes);
+    try {
+        leaf_state::move_routed(shards,
+                                [&t](art::value_type k) { return route(*t, k); },
+                                repartition_batch_bytes, moved);
+    } catch (...) {
+        // Earlier batches may have moved keys; refresh routes if partitioned - TODO 1195.
+        if (moved) {
+            try { rebuild(shards); } catch (...) {}
+        }
+        throw;
     }
     rebuild(shards);
     return moved;
@@ -339,10 +339,16 @@ size_t range_index::fit(const heap::vector<shard_ptr>& shards, const table_ptr& 
         return 0;
     }
     size_t moved = 0;
-    for (size_t s = 0; s < n; ++s) {
-        moved += leaf_state::move_routed(shards, s,
-                                         [&t](art::value_type k) { return route(*t, k); },
-                                         repartition_batch_bytes);
+    try {
+        leaf_state::move_routed(shards,
+                                [&t](art::value_type k) { return route(*t, k); },
+                                repartition_batch_bytes, moved);
+    } catch (...) {
+        // Earlier batches may have moved keys; refresh routes if partitioned - TODO 1195.
+        if (moved) {
+            try { rebuild(shards); } catch (...) {}
+        }
+        throw;
     }
     // publish only once every shard fits `t`: if a move throws OOM partway, a retry
     // still sees rindex.get() != t and finishes moving the rest - TODO 1181

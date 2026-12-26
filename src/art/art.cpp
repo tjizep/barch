@@ -1492,20 +1492,30 @@ static art::node_ptr iterative_insert(
             }
             art::node_ptr l1 = n;
             art::node_ptr l2 = t->tree_make_leaf(key, value, options);
+            // free l2 if node allocation throws before l2 is linked into the tree - TODO 1196
+            art::node_ptr ref{};
+            try {
+                ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {l1, l2});
+                auto *nm = ref.modify();
+                l = n.const_leaf();
+                const unsigned longest_prefix = longest_common_prefix(l, l2.const_leaf(), depth);
+                nm->data().set_prefix_len(longest_prefix);
+                memcpy(nm->data().partial, key.bytes + depth,
+                       std::min<unsigned>(art::max_prefix_llength, longest_prefix));
+                nm->add_child(l->get_key()[depth + longest_prefix], ref, l1);
+                nm = ref.modify();
+                ++nm->data().descendants; // l1
+                const auto l2k = l2.const_leaf()->get_key()[depth + longest_prefix];
+                nm->add_child(l2k, ref, l2);
+                ++ref.modify()->data().descendants; // l2
+            } catch (...) {
+                if (!ref.null())
+                    art::free_node(ref);
+                art::free_leaf_node(l2);
+                t->last_leaf_added = nullptr;
+                throw;
+            }
             t->last_leaf_added = l2;
-            art::node_ptr ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {l1, l2});
-            auto *nm = ref.modify();
-            l = n.const_leaf();
-            const unsigned longest_prefix = longest_common_prefix(l, l2.const_leaf(), depth);
-            nm->data().set_prefix_len(longest_prefix);
-            memcpy(nm->data().partial, key.bytes + depth,
-                   std::min<unsigned>(art::max_prefix_llength, longest_prefix));
-            nm->add_child(l->get_key()[depth + longest_prefix], ref, l1);
-            nm = ref.modify();
-            ++nm->data().descendants; // l1
-            const auto l2k = l2.const_leaf()->get_key()[depth + longest_prefix];
-            nm->add_child(l2k, ref, l2);
-            ++ref.modify()->data().descendants; // l2
             new_sub = ref;
             sub_changed = true;
             break;
@@ -1517,8 +1527,16 @@ static art::node_ptr iterative_insert(
             const int prefix_diff = prefix_mismatch(n, key, depth);
             if ((uint32_t) prefix_diff < d.prefix_len()) {
                 art::node_ptr new_leaf = make_leaf(*t, key, value, options);
+                // free new_leaf if alloc_node_ptr throws before linking - TODO 1196
+                art::node_ptr ref{};
+                try {
+                    ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {n, new_leaf});
+                } catch (...) {
+                    art::free_leaf_node(new_leaf);
+                    t->last_leaf_added = nullptr;
+                    throw;
+                }
                 t->last_leaf_added = new_leaf;
-                art::node_ptr ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {n, new_leaf});
                 auto *rnm = ref.modify();
                 rnm->data().set_prefix_len(prefix_diff);
                 auto &modn = n.modify()->data();
@@ -1557,9 +1575,16 @@ static art::node_ptr iterative_insert(
         }
 
         art::node_ptr l = t->tree_make_leaf(key, value, options);
-        t->last_leaf_added = l;
         art::node_ptr ref = n;
-        nm->add_child(key[depth], ref, l);
+        try {
+            nm->add_child(key[depth], ref, l);
+        } catch (...) {
+            // free l if node growth in add_child threw before linking - TODO 1196
+            art::free_leaf_node(l);
+            t->last_leaf_added = nullptr;
+            throw;
+        }
+        t->last_leaf_added = l;
         ++ref.modify()->data().descendants;
         if (ref != n) {
             new_sub = ref;

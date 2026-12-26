@@ -53807,3 +53807,63 @@ Test: `TestRangeShedOrder` (`324 of 3999` downward steps, 0 wrong), 5 consecutiv
 `rangeshardaudittest.py`, `clusterrangecopytest.py`, `leafstatetest.py`,
 `oldhashedfieldstest.py`, `rangedependstest.py`, `rangeroutingtest.py`, and
 `ci/thread_safety.sh` all passed under ASan+UBSan.
+
+
+## 1139. Partial `fit()` moves and `shard::tree_insert()` hybrid OOM left keys unreachable in `TestRangeShardAudit` [26-12-2026]
+TODO 1195. Three CI workflows (`Ubuntu 24.04 CI Coverage`, `Arch Linux CI`, `Ubuntu 22.04 CI`)
+failed `TestRangeShardAudit` on `TODO 1181` (`OOM during fit()/apply_move() lost 0 keys`).
+
+Found three bugs in the move and insert OOM paths, plus a test-harness race:
+1. In `src/shard.cpp`, `shard::tree_insert()` erased the old key from the hybrid hash `h`
+   before calling `art::insert()`, and left the new ART leaf in place if `hash_add_leaf()`
+   threw `std::bad_alloc` (such as initial hash-table allocation on an empty shard). Hybrid
+   `GET` then missed the key while `shard->size` counted it.
+2. In `src/shard.cpp`, `leaf_state::move_routed()` moved keys one shard and one key at a
+   time. An OOM mid-batch stranded already-moved keys behind `rindex`'s old table. Even
+   after switching a single shard to two-phase insert/rollback, calling `move_routed()` per
+   shard with a return value had two more failure modes: an OOM in `art::raw_iterator` on
+   the rescan after shard 1 finished unwound before incrementing `fit()`'s `moved` counter
+   (so `rebuild(shards)` did not run), and committing shard `s` before shard `s + 1` threw
+   could leave shards overlapping where `rebuild()` cannot build a valid partition.
+3. In `test/rangeshardaudittest.py`, `TODO 1179/1180` checked `sum(sz.values()) == 400` on
+   four sequential `INFO SHARD` calls while maintenance `sweep()` was still shifting keys.
+
+Fix:
+- In `shard::tree_insert()`, saved `prev_indexed` before `h.erase()`, restored it if
+  `art::insert()` throws, and rolled back the new ART leaf if `hash_add_leaf()` throws
+  before the leaf lands in `h`.
+- Changed `leaf_state::move_routed()` (`src/leaf_state.h`, `src/shard.cpp`) to scan all
+  shards into one flat `leaf_batch` up to `batch_bytes`, insert the whole batch into
+  destinations with full rollback on OOM, remove from sources while incrementing `size_t&
+  moved`, and stop without rescanning when the batch was not capped.
+- Simplified `range_index::repartition()` and `range_index::fit()` (`src/range_index.cpp`)
+  to call the cross-shard `move_routed()` and call `try { rebuild(shards); } catch (...) {}`
+  if an exception occurs after an earlier batch moved keys.
+- Added `expected=None` to `wait_rebalanced()` in `test/rangeshardaudittest.py` and waited
+  for `expected=400` on `rs_bloom`.
+
+Test: 60-trial multi-shard `fit()` OOM stress test across all four combinations of
+`BARCH_USE_AFTER_FREE_CHECK={on,off}` and `static_bloom_filter={on,off}` (1,560 OOMs, 0
+lost or leaked keys); 10 consecutive runs of `rangeshardaudittest.py` (5 `UAF=off`, 5
+`UAF=on`); `leafstatetest.py`; `heapfailtest.py`; `oldhashedfieldstest.py`;
+`rangedependstest.py`; `clusterrangecopytest.py`; `TestRangeShedOrder`; and
+`ci/thread_safety.sh` all passed under ASan+UBSan.
+
+## 1140. `art::iterative_insert()` leaked unlinked leaves on OOM in `alloc_node_ptr()` or `add_child()` [26-12-2026]
+TODO 1196. While verifying `TODO 1195` under `heap_fail`, `KEYS *` returned 61 keys
+(with a duplicate `s0063`) when `shard->size` summed to 60.
+
+In `src/art/art.cpp`, all three node-creation and child-addition paths inside
+`iterative_insert()` called `tree_make_leaf()` before `alloc_node_ptr()` or
+`nm->add_child()`. When the node allocation threw `std::bad_alloc`, the unlinked leaf
+remained live in the leaf arena without `set_deleted()`, so arena walks (`KEYS *`, `SCAN`,
+`page_iterator`) still saw it as a ghost key.
+
+Guarded all three branches with `try/catch` to call `art::free_leaf_node(...)` (and
+`art::free_node(ref)` where a new `node4` had already been allocated), clear
+`t->last_leaf_added = nullptr`, and rethrow.
+
+Test: `heap_fail` `n=1..50` sweeps under `BARCH_USE_AFTER_FREE_CHECK={on,off}` and the
+60-trial multi-shard `fit()` OOM test reported 0 lost keys and 0 ghost/duplicate keys in
+`KEYS *`; `heapfailtest.py`, `leafstatetest.py`, `rangeshardaudittest.py`, and
+`ci/thread_safety.sh` all passed under ASan+UBSan.

@@ -79,12 +79,12 @@ def shard_sizes(r, n=4):
     return out
 
 
-def wait_rebalanced(r, n=4, timeout=12.0):
+def wait_rebalanced(r, n=4, timeout=12.0, expected=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
         sz = shard_sizes(r, n)
         nonzero = sum(1 for v in sz.values() if v > 0)
-        if nonzero >= 2:
+        if nonzero >= 2 and (expected is None or sum(sz.values()) == expected):
             return sz
         time.sleep(0.05)
     return shard_sizes(r, n)
@@ -221,7 +221,7 @@ def main():
             print("TODO 1179/1180: static_bloom_filter + pipelined GET under rebalance")
             rb = client(PORT, "rs_bloom")
             pipe_set(rb, "rs_bloom", [("k%04d" % i, "val%04d" % i) for i in range(400)])
-            sz = wait_rebalanced(rb)
+            sz = wait_rebalanced(rb, expected=400)
             check(sum(1 for v in sz.values() if v > 0) >= 2 and sum(sz.values()) == 400,
                   "rs_bloom rebalanced with static_bloom_filter=on (%r)" % (sz,))
 

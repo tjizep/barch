@@ -64,15 +64,16 @@ namespace barch {
                                   size_t batch_bytes, size_t& moved);
 
         /**
-         * Move every leaf in `shards[from_index]` whose `dest_of(key) != from_index` into
+         * Move every misplaced leaf across `shards` (`dest_of(key) != src`) into
          * `shards[dest]`, in flat batches capped at `batch_bytes`. All shards must be
-         * write-locked by the caller. Inserts into the destination before removing from
-         * the source so OOM loses no keys.
+         * write-locked by the caller. Each batch inserts into destinations before
+         * removing from sources and rolls back on OOM, incrementing `moved` as leaves
+         * leave their source shards.
          */
-        static size_t move_routed(const heap::vector<shard_ptr>& shards,
-                                  size_t from_index,
-                                  const std::function<size_t(art::value_type)>& dest_of,
-                                  size_t batch_bytes);
+        static void move_routed(const heap::vector<shard_ptr>& shards,
+                                const std::function<size_t(art::value_type)>& dest_of,
+                                size_t batch_bytes,
+                                size_t& moved);
     };
 }
 

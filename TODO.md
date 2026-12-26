@@ -4620,3 +4620,7 @@
 1193. [Done] `TestRangeShedOrder` regressed downward steps when `move_keys()` removed ascending [26-12-2026] Nr 1137 86471c6
 
 1194. [Done] Centralize same-space leaf copying and moves in `art::leaf::to_vector()` and `barch::leaf_state` [26-12-2026] Nr 1138 86471c6
+
+1195. [Done] Partial `fit()` moves and `shard::tree_insert()` hybrid OOM left keys unreachable in `TestRangeShardAudit` [26-12-2026] Nr 1139 30a45d8
+
+1196. [Done] `art::iterative_insert()` leaked unlinked leaves on OOM in `alloc_node_ptr()` or `add_child()` [26-12-2026] Nr 1140 30a45d8

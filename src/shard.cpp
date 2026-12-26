@@ -2184,11 +2184,39 @@ bool barch::shard::insert(const key_options& options, value_type unfiltered_key,
 bool barch::shard::tree_insert(const art::key_options &options, art::value_type key, art::value_type value, bool update, const art::NodeResult &fc) {
     ++inserts;
     add_bloom(key);   // range moves and repartitions insert here - TODO 1180
-    if (hybrid_active())
-        hash_unindex(key);
-    bool r = art::insert(this, options, key, value, update, fc);
-    if (hybrid_active())
-        hash_add_leaf(last_leaf_added);
+    const bool hybrid = hybrid_active();
+    node_ptr prev_indexed{};
+    if (hybrid) {
+        auto i = h.find(key_query{key});
+        if (i != h.end()) {
+            prev_indexed = i->node(this);
+            h.erase(i);
+        }
+    }
+    bool r = false;
+    try {
+        r = art::insert(this, options, key, value, update, fc);
+    } catch (...) {
+        // art::insert threw before replacing the old leaf: restore its hybrid index entry - TODO 1195
+        if (hybrid && !prev_indexed.null()) {
+            try { hash_add_leaf(prev_indexed); } catch (...) {}
+        }
+        throw;
+    }
+    if (hybrid && !last_leaf_added.null() && last_leaf_added.is_leaf) {
+        try {
+            hash_add_leaf(last_leaf_added);
+        } catch (...) {
+            // mirror hash_insert: only roll back if the leaf did not land in `h` - TODO 1195
+            const hashed_key* at = h.find(key_query{key});
+            if (at == h.end() || at->addr != hashed_key{last_leaf_added}.addr) {
+                if (prev_indexed.null()) {
+                    try { art::erase(this, key, [](const node_ptr&) {}); } catch (...) {}
+                }
+                throw;
+            }
+        }
+    }
     return r;
 }
 
@@ -4207,46 +4235,69 @@ void barch::leaf_state::move_from_end(const shard_ptr& from, const shard_ptr& to
     }
 }
 
-size_t barch::leaf_state::move_routed(const heap::vector<shard_ptr>& shards,
-                                      size_t from_index,
-                                      const std::function<size_t(art::value_type)>& dest_of,
-                                      size_t batch_bytes) {
-    auto* src = static_cast<shard*>(shards[from_index].get());
+void barch::leaf_state::move_routed(const heap::vector<shard_ptr>& shards,
+                                    const std::function<size_t(art::value_type)>& dest_of,
+                                    size_t batch_bytes,
+                                    size_t& moved) {
+    struct route_move {
+        size_t src;
+        size_t dst;
+    };
     auto fc = [](const node_ptr&) {};
-    size_t moved = 0;
     leaf_batch batch;
-    heap::vector<size_t> dests;
-    for (;;) {
+    heap::vector<route_move> moves;
+    size_t start_shard = 0;
+    while (start_shard < shards.size()) {
         batch.clear();
-        dests.clear();
-        // src's own minimum (ignoring pull sources) so DEPENDS dependants walk all own leaves
-        auto first = art::minimum(src);
-        if (!first.is_leaf) break;
-        for (art::raw_iterator i(shards[from_index], first.cl()->get_key()); i.ok(); i.next()) {
-            const leaf* l = i.l();
-            if (!l) continue;
-            const size_t dst_idx = dest_of(l->get_key());
-            if (dst_idx == from_index) continue;
-            batch.push(l);
-            dests.push_back(dst_idx);
-            if (batch.byte_size() >= batch_bytes) break;
+        moves.clear();
+        bool capped = false;
+        size_t s = start_shard;
+        for (; s < shards.size(); ++s) {
+            auto* src = static_cast<shard*>(shards[s].get());
+            // Walk src's own leaves only (ignoring pull sources).
+            auto first = art::minimum(src);
+            if (!first.is_leaf) continue;
+            for (art::raw_iterator i(shards[s], first.cl()->get_key()); i.ok(); i.next()) {
+                const leaf* l = i.l();
+                if (!l) continue;
+                const size_t dst_idx = dest_of(l->get_key());
+                if (dst_idx == s) continue;
+                batch.push(l);
+                moves.push_back({s, dst_idx});
+                if (batch.byte_size() >= batch_bytes) {
+                    capped = true;
+                    break;
+                }
+            }
+            if (capped) break;
         }
         if (batch.empty()) break;
-        for (size_t k = 0; k < batch.count(); ++k) {
-            const leaf* copy = batch.at(k);
-            auto* dst = static_cast<shard*>(shards[dests[k]].get());
-            reinsert(*dst, *copy, false);
-            try {
-                src->tree_remove(copy->get_key(), fc);
-            } catch (...) {
-                try { dst->tree_remove(copy->get_key(), fc); } catch (...) {}
-                throw;
+        // Phase 1: insert the whole batch into destinations. Roll back on OOM
+        // so all shards stay whole and existing routes stay valid - TODO 1195.
+        size_t inserted = 0;
+        try {
+            for (; inserted < batch.count(); ++inserted) {
+                const leaf* copy = batch.at(inserted);
+                auto* dst = static_cast<shard*>(shards[moves[inserted].dst].get());
+                reinsert(*dst, *copy, false);
             }
+        } catch (...) {
+            for (size_t j = 0; j < inserted; ++j) {
+                auto* dst = static_cast<shard*>(shards[moves[j].dst].get());
+                try { dst->tree_remove(batch.at(j)->get_key(), fc); } catch (...) {}
+            }
+            throw;
+        }
+        // Phase 2: remove the batch from source shards.
+        for (size_t k = 0; k < batch.count(); ++k) {
+            auto* src = static_cast<shard*>(shards[moves[k].src].get());
+            src->tree_remove(batch.at(k)->get_key(), fc);
             count_range_move();
             ++moved;
         }
+        if (!capped) break;
+        start_shard = s;
     }
-    return moved;
 }
 
 void barch::shard::refile_hashed_containers(const scratch::set<std::string>& keys) {

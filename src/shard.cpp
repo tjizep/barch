@@ -2181,7 +2181,7 @@ bool barch::shard::insert(const key_options& options, value_type unfiltered_key,
 }
 bool barch::shard::tree_insert(const art::key_options &options, art::value_type key, art::value_type value, bool update, const art::NodeResult &fc) {
     ++inserts;
-    //add_bloom(key);
+    add_bloom(key);   // range moves and repartitions insert here - TODO 1180
     if (hybrid_active())
         hash_unindex(key);
     bool r = art::insert(this, options, key, value, update, fc);
@@ -2215,6 +2215,7 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
     }
     ++inserts;
     ++statistics::insert_ops;
+    key_options eff = options;
     if (auto i = h.find(key_query{key}); i != h.end()) {
         if (!update) {
             return false;
@@ -2222,22 +2223,21 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
         auto n = i->node(this);
         leaf *dl = n.modify_leaf();
         fc(n);
-        // a write over a tomb takes it off the count, as art::insert does - TODO 1139
-        erase_tomb(dl);
         if (art::is_leaf_direct_replacement(dl, value, options)) {
-            dl->set_value(value);
-            dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
-            options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
-            dl->set_compressed(options.is_compressed());
+            replace_leaf_in_place(dl, value, options);
             last_leaf_added = n;
             ++statistics::keys_replaced;
             return false;
         }
+        // resolve KEEPTTL before reallocating, and leave dl's tomb flag untouched
+        // until the replacement is installed so OOM leaves the old state whole -
+        // TODO 1172, 1173
+        eff = art::resolved_replace_options(dl, options);
     }
     // test only: heap_fail counts the leaf as one heap block - TODO 1120
     if (measurement::scope::test_fail())
         throw std::bad_alloc();
-    node_ptr l = this->make_leaf(key, value, options);
+    node_ptr l = this->make_leaf(key, value, eff);
     l.l()->set_hashed();
     // found again: making the leaf may have changed the set
     decltype(h)::claim room;
@@ -2250,6 +2250,7 @@ bool barch::shard::hash_insert(const key_options &options, value_type key, value
     }
     if (i != h.end()) {
         node_ptr old = logical_address{i->addr, this};
+        erase_tomb(old.modify_leaf());
         *i = l;
         old.free_from_storage();
         last_leaf_added = l;
@@ -3005,10 +3006,7 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
                     leaf *dl = n.modify_leaf();
                     if (dl && art::is_leaf_direct_replacement(dl, value, options)) {
                         fc(n);
-                        dl->set_value(value);
-                        dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
-                        options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
-                        dl->set_compressed(options.is_compressed());
+                        replace_leaf_in_place(dl, value, options);
                         last_leaf_added = n;
                         ++statistics::keys_replaced;
                         ++statistics::set_ops;
@@ -3129,9 +3127,7 @@ bool barch::shard::update_unlogged(value_type unfiltered_key, const std::functio
     auto i = h.find(key_query{key});
     if (hash_only(key)){
         if (i != h.end()) {
-
             node_ptr old = logical_address{i->addr,this};
-            erase_tomb(old.l());
             bool hashed = old.cl()->is_hashed();
             if (!hashed)
                 abort_with("no art caching allowed");
@@ -3142,9 +3138,15 @@ bool barch::shard::update_unlogged(value_type unfiltered_key, const std::functio
                 return false; // nothing to do
             }
             if (!n.null()) {
+                // overwrite the existing slot in place (same key, same hash) and clear
+                // tomb only once the replacement is ready - TODO 1173, 1174
                 n.l()->set_hashed();
-                h.erase(i);
-                h.insert(n);
+                erase_tomb(old.modify_leaf());
+                auto slot = h.find(key_query{key});
+                if (slot != h.end())
+                    *slot = n;
+                else
+                    h.insert(n);
                 old.free_from_storage();// ok if old is null - nothing will happen
                 ++inserts;      // a modification for save_due - TODO 484
             }
@@ -3778,7 +3780,7 @@ void barch::shard::insert_cached_miss(value_type unfiltered_key, uint64_t ttl_ms
         wake_key(key);
         return;
     }
-    if (valid_tomb && !ttl_ms) {
+    if (valid_tomb && !ttl_ms && !existing.cl()->is_expiry()) {
         wake_key(key);
         return;
     }
@@ -4183,40 +4185,32 @@ static void erase_page(const barch::shard_ptr& shard, const std::pair<heap::buff
 }
 // the concrete shard, not the interface: a tombstone's count lives on the tree - TODO 364
 static void defrag_page(barch::shard* shard, const std::pair<heap::buffer<uint8_t>, size_t>& page) {
-    key_options options;
     auto fc = [](const node_ptr & unused(n)) -> void {
     };
-    page_iterator(page.first, page.second, [&fc,&options,shard](const leaf *l, uint32_t ) {
-        /*
-         * A tombstone goes back as a tombstone - TODO 364. It's what hides a key the
-         * source still has, and put back as a plain leaf it would answer as an empty
-         * value instead. erase_page took it off the tombstone count, so it goes back
-         * on, through the same insert_tomb a DEL uses. A hashed one used to be
-         * marked through last_leaf_added, which hash_insert didn't set - TODO 1141.
-         */
+    page_iterator(page.first, page.second, [&fc,shard](const leaf *l, uint32_t ) {
+        // preserve expiry and volatile flags for tombs too (cached misses carry a TTL) - TODO 1177
+        key_options options;
+        options.set_keep_ttl(false);
+        options.set_expiry(l->expiry_ms());
+        options.set_volatile(l->is_volatile());
         if (l->is_tomb()) {
             const bool in_hash = l->is_hashed();
             size_t c1 = shard->get_tree_size();
-            shard->insert_tomb({}, l->get_key(), in_hash);
-            if (!in_hash) {
-                if (c1 + 1 != shard->get_tree_size())
-                    abort_with("tombstone not added");
-                --statistics::insert_ops;
-                --statistics::new_keys_added;
-            }
+            shard->insert_tomb(options, l->get_key(), in_hash);
+            if (!in_hash && c1 + 1 != shard->get_tree_size())
+                abort_with("tombstone not added");
+            --statistics::insert_ops;
+            --statistics::new_keys_added;
             return true;
         }
+        options.set_compressed(l->is_compressed());
         if (l->is_hashed()) {
-            options.set_expiry(l->expiry_ms());
-            options.set_volatile(l->is_volatile());
-            options.set_compressed(l->is_compressed());
-            shard->hash_insert(options, l->get_key(), l->get_value(),true,fc);
+            shard->hash_insert(options, l->get_key(), l->get_value(), true, fc);
+            --statistics::insert_ops;
+            --statistics::new_keys_added;
             return true;
         }
         size_t c1 = shard->get_tree_size();
-        options.set_expiry(l->expiry_ms());
-        options.set_volatile(l->is_volatile());
-        options.set_compressed(l->is_compressed());
         auto v = l->get_value();
         // TODO: one day add compression here
         shard->tree_insert(options, l->get_key(), v, true, fc);
@@ -4646,7 +4640,6 @@ void run_compress_cold_keys(barch::shard *t) {
      * write latch is then taken only for as long as it takes to put the shorter
      * value back, and not at all when there was no gain.
      */
-    auto fc = [](const art::node_ptr &) -> void {};
     heap::vector<uint8_t> held;
     for (const auto& ks : cold) {
         try_upgradable_latch guard(t->latch, lock_to);
@@ -4670,8 +4663,6 @@ void run_compress_cold_keys(barch::shard *t) {
         // the compressor hands back its own reusable buffer, and the insert
         // below runs after the tree has moved things around, so take a copy
         held.assign(c.bytes, c.bytes + c.size);
-        const auto expiry = cl->expiry_ms();
-        const bool vol = cl->is_volatile();
         const auto was = (uint64_t) v.size;
 
         if (!guard.upgrade(lock_to)) return;

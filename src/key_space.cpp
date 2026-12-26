@@ -472,6 +472,8 @@ namespace barch {
             if (s->get_tree_size() != 0 || s->get_hash_size() != 0) empty = false;
         }
         if (same) return true;
+        // range sharding depends on ART trees; refuse turning ordered off - TODO 1186
+        if (!on && spc->is_range_sharded()) return false;
         if (!empty) return false;
         spc->opt_ordered_keys = on;
         for (const auto& s : spc->get_shards())
@@ -2882,7 +2884,15 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         // out by this table, and a rebuild could move a boundary under them - TODO 716
         const bool shared = rebalance_held() || (src && src->is_range_sharded());
         if (!shared) {
-            rindex.rebuild(with);
+            if (rindex.rebuild(with))
+                return;
+            // shards loaded or retrieved out of range order: repartition as load does - TODO 1188
+            const size_t moved = rindex.repartition(with);
+            if (rindex.rebuild(with))
+                barch::log({"repartitioned", name, "moving", moved, "keys"});
+            else
+                barch::err({"could not repartition key space", name,
+                            "- range routing will not find every key"});
             return;
         }
         const size_t moved = rindex.fit(with, rindex.get());

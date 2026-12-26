@@ -10,6 +10,7 @@
 #include "keyspec.h"
 #include "key_type.h"
 #include "lzr_log.h"
+#include "plain_value.h"
 #include "rpc/server.h"
 #include "sharded_store.h"
 #include "shard.h"
@@ -60,11 +61,13 @@ static int push_get_value(caller& call, const art::node_ptr& n) {
     return call.push_vt(vt);
 }
 
-static int reply_after_wait(caller& call, art::value_type key, bool as_exists, bool dec_resp) {
+static int reply_after_wait(caller& call, art::value_type key, bool as_exists, bool dec_resp,
+                            const shard_ptr& origin) {
     sharded_store store(call.kspace());
     std::string kstr = key_bytes(key);
     std::shared_ptr<shard::foreign_flight> fl;
-    store.with_key_write(key, [&](const shard_ptr& t) {
+    // clean up on the shard that owns the flight, even if rebalancing moved key - TODO 1183
+    auto cleanup = [&](const shard_ptr& t) {
         auto it = as_shard(t)->flights.find(kstr);
         if (it != as_shard(t)->flights.end())
             fl = it->second;
@@ -73,7 +76,13 @@ static int reply_after_wait(caller& call, art::value_type key, bool as_exists, b
         if (dec_resp && statistics::foreign_waiters > 0)
             --statistics::foreign_waiters;
         maybe_erase(t, kstr, fl);
-    });
+    };
+    if (origin) {
+        storage_release rel(origin);
+        cleanup(origin);
+    } else {
+        store.with_key_write(key, cleanup);
+    }
     // read under swig_mu: fail_foreign can set the error again meanwhile - TODO 1148
     if (fl) {
         const auto st = fl->look();
@@ -104,7 +113,7 @@ static bool log_miss(const key_space_ptr& space, const std::string& kstr, std::s
 
 static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generation,
                          std::shared_ptr<shard::foreign_flight> fl, result res,
-                         int64_t started) {
+                         int64_t started, shard_ptr origin) {
     auto elapsed = art::now() - started;
     if (elapsed > 100) {
         ++statistics::foreign_slow;
@@ -180,6 +189,12 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
         }
         finish();
     });
+    if (origin && origin != wake) {
+        // rebalancing moved key mid-fetch: erase flight and wake waiters on origin - TODO 1183
+        storage_release rel(origin);
+        maybe_erase(origin, kstr, fl);
+        origin->call_unblock(kstr);
+    }
     if (wake) {
         /*
          * The latch, because `blocked_sessions` is the shard's - TODO 403.
@@ -205,12 +220,17 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
         // that does not have it. See TODO 402 on what that still leaves open.
         fl->settle_failed(e.what());
         release_inflight(space, *fl);
+        if (origin) {
+            std::unique_lock lock(origin->get_latch());
+            maybe_erase(origin, kstr, fl);
+            origin->call_unblock(kstr);
+        }
         barch::err({"foreign write-back", space->get_canonical_name(), e.what()});
     }
 }
 
 static void run_fetch(key_space_ptr space, std::string kstr, uint64_t generation,
-                      std::shared_ptr<shard::foreign_flight> fl) {
+                      std::shared_ptr<shard::foreign_flight> fl, shard_ptr origin) {
     driver* drv = nullptr;
     if (space->opt_foreign == key_space::foreign_kind::fake)
         drv = &fake_driver();
@@ -230,19 +250,19 @@ static void run_fetch(key_space_ptr space, std::string kstr, uint64_t generation
         const auto via = space->raft_for_shard(space->get_shard_index(art::value_type{kstr}));
         if (via && !via->leader()) {
             finish_fetch(std::move(space), std::move(kstr), generation, std::move(fl),
-                         {result::status::error, via->not_leader()}, started);
+                         {result::status::error, via->not_leader()}, started, std::move(origin));
             return;
         }
     }
     ++statistics::foreign_queries;
     if (!drv) {
         finish_fetch(std::move(space), std::move(kstr), generation, std::move(fl),
-                     {result::status::error, "FOREIGN no driver"}, started);
+                     {result::status::error, "FOREIGN no driver"}, started, std::move(origin));
         return;
     }
     drv->fetch_async(space->get_canonical_name(), kstr, space->foreign_query_timeout_ms,
-                     [space, kstr, generation, fl, started](result res) {
-                         finish_fetch(space, kstr, generation, fl, std::move(res), started);
+                     [space, kstr, generation, fl, started, origin = std::move(origin)](result res) mutable {
+                         finish_fetch(space, kstr, generation, fl, std::move(res), started, std::move(origin));
                      });
 }
 
@@ -255,6 +275,7 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
 
     std::shared_ptr<shard::foreign_flight> fl;
     std::shared_ptr<shard::foreign_flight> start_fl;
+    shard_ptr origin;
     uint64_t start_gen = 0;
     bool created = false;
     bool overloaded = false;
@@ -286,30 +307,30 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
             ++space->foreign_inflight;
             created = true;
         }
+        origin = t;
         if (ctx == ctx_resp) {
             ++fl->resp_pending;
             ++statistics::foreign_waiters;
-            size_t shard_i = space->get_shard_index(key);
+            size_t shard_i = t->get_shard_number();
             caller::keys_t blocks;
             blocks.emplace_back(kstr, shard_i);
             call.add_block(blocks, space->waiter_timeout_ms(),
-                           [kstr, as_exists](caller& c, const caller::keys_t& keys) {
+                           [kstr, as_exists, origin](caller& c, const caller::keys_t& keys) {
                                art::value_type k{kstr};
                                if (keys.empty()) {
-                                   sharded_store st(c.kspace());
-                                   st.with_key_write(k, [&](const shard_ptr& sh) {
-                                       auto i = as_shard(sh)->flights.find(kstr);
-                                       if (i == as_shard(sh)->flights.end()) return;
+                                   storage_release rel(origin);
+                                   auto i = as_shard(origin)->flights.find(kstr);
+                                   if (i != as_shard(origin)->flights.end()) {
                                        if (i->second->resp_pending > 0)
                                            --i->second->resp_pending;
                                        if (statistics::foreign_waiters > 0)
                                            --statistics::foreign_waiters;
-                                       maybe_erase(sh, kstr, i->second);
-                                   });
+                                       maybe_erase(origin, kstr, i->second);
+                                   }
                                    c.push_error("FOREIGN timeout");
                                    return;
                                }
-                               reply_after_wait(c, k, as_exists, true);
+                               reply_after_wait(c, k, as_exists, true, origin);
                            });
         } else if (ctx == ctx_swig) {
             ++fl->swig_waiters;
@@ -322,7 +343,9 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
         }
     });
     if (start_fl)
-        enqueue([space, kstr, start_gen, start_fl]() { run_fetch(space, kstr, start_gen, start_fl); });
+        enqueue([space, kstr, start_gen, start_fl, origin]() {
+            run_fetch(space, kstr, start_gen, start_fl, origin);
+        });
 
     if (overloaded)
         return call.push_error("FOREIGN overloaded");
@@ -351,16 +374,17 @@ static int park_or_wait(caller& call, art::value_type key, bool as_exists) {
         while (!fl->finished && fl->swig_cv.wait_until(lk.std_lock(), until) == std::cv_status::no_timeout) {}
         finished = fl->finished;
     }
-    store.with_key_write(key, [&](const shard_ptr& t) {
+    {
+        storage_release rel(origin);
         if (fl->swig_waiters > 0)
             --fl->swig_waiters;
         if (statistics::foreign_waiters > 0)
             --statistics::foreign_waiters;
-        maybe_erase(t, kstr, fl);
-    });
+        maybe_erase(origin, kstr, fl);
+    }
     if (!finished)
         return call.push_error("FOREIGN timeout");
-    return reply_after_wait(call, key, as_exists, false);
+    return reply_after_wait(call, key, as_exists, false, origin);
 }
 
 int point_get(caller& call, art::value_type key) {
@@ -374,6 +398,7 @@ int point_exists(caller& call, art::value_type key) {
 struct join_handle {
     enum class status { ready, failed, overloaded, waiting } status{status::ready};
     std::shared_ptr<shard::foreign_flight> fl;
+    shard_ptr origin;
     std::string kstr;
     std::string error;
 };
@@ -393,6 +418,7 @@ static join_handle start_or_join(const key_space_ptr& space, art::value_type key
             const auto st = it->second->look();
             if (st.failed) {
                 h.fl = it->second;
+                h.origin = t;
                 h.status = join_handle::status::failed;
                 h.error = st.error.empty() ? "FOREIGN failed" : st.error;
                 return;
@@ -412,6 +438,7 @@ static join_handle start_or_join(const key_space_ptr& space, art::value_type key
             as_shard(t)->flights[h.kstr] = h.fl;
             ++space->foreign_inflight;
         }
+        h.origin = t;
         ++h.fl->swig_waiters;
         ++statistics::foreign_waiters;
         h.status = join_handle::status::waiting;
@@ -422,24 +449,31 @@ static join_handle start_or_join(const key_space_ptr& space, art::value_type key
         }
     });
     if (start_fl)
-        enqueue([space, kstr = h.kstr, start_gen, start_fl]() {
-            run_fetch(space, kstr, start_gen, start_fl);
+        enqueue([space, kstr = h.kstr, start_gen, start_fl, origin = h.origin]() {
+            run_fetch(space, kstr, start_gen, start_fl, origin);
         });
     return h;
 }
 
 static void release_join(const key_space_ptr& space, join_handle& h) {
     if (!h.fl) return;
-    art::value_type key{h.kstr};
-    sharded_store store(space);
-    store.with_key_write(key, [&](const shard_ptr& t) {
+    auto cleanup = [&](const shard_ptr& t) {
         if (h.fl->swig_waiters > 0)
             --h.fl->swig_waiters;
         if (statistics::foreign_waiters > 0)
             --statistics::foreign_waiters;
         maybe_erase(t, h.kstr, h.fl);
-    });
+    };
+    if (h.origin) {
+        storage_release rel(h.origin);
+        cleanup(h.origin);
+    } else {
+        art::value_type key{h.kstr};
+        sharded_store store(space);
+        store.with_key_write(key, cleanup);
+    }
     h.fl.reset();
+    h.origin.reset();
 }
 
 /*
@@ -572,7 +606,7 @@ int mget(caller& call, const arg_t& argv) {
             if (r.null()) {
                 call.push_null();
             } else {
-                call.push_vt(r.const_leaf()->get_value());
+                call.push_vt(barch::plain_value(r));
             }
         });
     }
@@ -623,21 +657,22 @@ int exists_many(caller& call, const arg_t& argv) {
     return call.push_ll(found);
 }
 
-void kick(const key_space_ptr& space, const std::string& kstr) {
+void kick(const key_space_ptr& space, const std::string& kstr, size_t shard_hint) {
     if (!space || !space->has_foreign())
         return;
     art::value_type key{kstr};
     std::shared_ptr<shard::foreign_flight> start_fl;
+    shard_ptr origin;
     uint64_t start_gen = 0;
-    sharded_store store(space);
-    store.with_key_write(key, [&](const shard_ptr& t) {
+    auto inspect = [&](const shard_ptr& t) {
         auto it = as_shard(t)->flights.find(kstr);
         if (it == as_shard(t)->flights.end())
             return;
         auto fl = it->second;
-        auto leaf = t->raw_leaf(key);
         const auto st = fl->look();
-        if (leaf_stops_fetch(leaf) || !st.pending()) {
+        // only trust t->raw_leaf(key) when t still owns key; otherwise let finish_fetch check
+        const bool filled = !space->route_moved(key, t) && leaf_stops_fetch(t->raw_leaf(key));
+        if (filled || !st.pending()) {
             fl->settle();
             t->call_unblock(kstr);
             release_inflight(space, *fl);
@@ -650,10 +685,24 @@ void kick(const key_space_ptr& space, const std::string& kstr) {
             fl->enqueued = true;
             start_gen = fl->generation;
             start_fl = fl;
+            origin = t;
         }
-    });
+    };
+    // use the shard the block registered on so a mid-park rebalance never misses the flight - TODO 1183
+    if (shard_hint < space->get_shard_count()) {
+        auto t = space->get(shard_hint);
+        if (t) {
+            storage_release rel(t);
+            inspect(t);
+        }
+    } else {
+        sharded_store store(space);
+        store.with_key_write(key, inspect);
+    }
     if (start_fl)
-        enqueue([space, kstr, start_gen, start_fl]() { run_fetch(space, kstr, start_gen, start_fl); });
+        enqueue([space, kstr, start_gen, start_fl, origin]() {
+            run_fetch(space, kstr, start_gen, start_fl, origin);
+        });
 }
 
 int FAKE(caller& call, const arg_t& argv) {

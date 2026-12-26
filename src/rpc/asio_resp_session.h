@@ -1120,7 +1120,7 @@ namespace barch {
             caller.after_blocks_registered();
             for (auto& d : caller.get_blocks()) {
                 if (d.space && d.space->has_foreign())
-                    barch::foreign::kick(d.space, d.key);
+                    barch::foreign::kick(d.space, d.key, d.shard_index);
             }
             watch_for_disconnect();
         }

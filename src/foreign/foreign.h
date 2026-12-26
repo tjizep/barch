@@ -10,7 +10,7 @@ namespace foreign {
 
 int point_get(caller& call, art::value_type key);
 int point_exists(caller& call, art::value_type key);
-void kick(const key_space_ptr& space, const std::string& key);
+void kick(const key_space_ptr& space, const std::string& key, size_t shard_hint = SIZE_MAX);
 /**
  * Fill one key from the foreign source and wait for it, with no caller involved.
  *

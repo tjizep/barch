@@ -48,6 +48,7 @@
 
 // TODO 1121: the switch moves no key, so only an empty space switches
 static const char* ordered_refused = "ERR the key space holds keys; ordered switches only an empty one";
+static const char* ordered_range_refused = "ERR range sharding needs ordered keys";
 
 extern "C" {
 #include "../external/include/valkeymodule.h"
@@ -85,13 +86,13 @@ static size_t save(caller& call) {
     - `KSPACE EXIST {key space name} return `1` if space exists else `0`
  */
 int KSPACE(caller& call, const arg_t& argv) {
-    if (argv.size() < 3) {
+    if (argv.size() < 2) {
         return call.wrong_arity();
     }
 
     art::kspace_spec parser(argv);
     if (parser.parse_options() != 0) {
-        return call.syntax_error();
+        return argv.size() < 3 ? call.wrong_arity() : call.syntax_error();
     }
     if (parser.is_acl) {
         /*
@@ -190,14 +191,18 @@ int KSPACE(caller& call, const arg_t& argv) {
     }
 
     if (parser.is_merge) {
+        barch::key_space_ptr to, from;
         if (parser.is_merge_default) {
-            merge_options opts;
-            opts.set_compressed(parser.is_merge_compress);
-            call.kspace()->merge(opts);
-            return call.push_simple("OK");
+            // unify with the locked two-arg path so default merge holds locks and
+            // rebalance - TODO 1187
+            from = call.kspace();
+            to = from->source();
+            if (!to)
+                return call.push_simple("OK");
+        } else {
+            to = barch::get_keyspace(parser.source);
+            from = barch::get_keyspace(parser.dependant);
         }
-        auto to = barch::get_keyspace(parser.source);
-        auto from = barch::get_keyspace(parser.dependant);
         /*
          * A hash sharded target takes shard N into shard N, which only finds every key
          * again when the space merged from hashes the same way - TODO 718. A range
@@ -211,15 +216,19 @@ int KSPACE(caller& call, const arg_t& argv) {
         }
         /*
          * A range sharded pair keeps the boundaries it shares until the merge is done,
-         * and a range sharded target keeps the table it routes by - TODO 716, 718. Held before the dependency is let
-         * go below, which would otherwise free the source to rebalance before the locks
-         * are taken, and the dependant too.
+         * and a range sharded target keeps the table it routes by - TODO 716, 718.
+         * Hold and settle before detaching `depends`, so no shed already underway can
+         * publish a new table before the locks are taken - TODO 1187.
          */
         struct holding {
             barch::key_space_ptr a, b;
             holding(barch::key_space_ptr a, barch::key_space_ptr b) : a(std::move(a)), b(std::move(b)) {
                 this->a->hold_rebalance();
                 this->b->hold_rebalance();
+                if (this->a->is_range_sharded())
+                    this->a->routes().settle();
+                if (this->b->is_range_sharded())
+                    this->b->routes().settle();
             }
             ~holding() {
                 a->release_rebalance();
@@ -231,15 +240,22 @@ int KSPACE(caller& call, const arg_t& argv) {
             old = to;
             from->depends(nullptr);
         }
-        ks_two held(from, ks_mode::shared, to, ks_mode::unique);
+        // hold `from` unique when re-attaching `depends(old)` so fit() never runs under
+        // a shared lock - TODO 1187
+        ks_two held(from, old ? ks_mode::unique : ks_mode::shared, to, ks_mode::unique);
+        struct reattach {
+            barch::key_space_ptr& from;
+            barch::key_space_ptr& old;
+            ~reattach() {
+                if (old)
+                    from->depends(old);
+            }
+        } restore{from, old};
 
         // COMPRESS was parsed and then dropped here - TODO 451
         merge_options opts;
         opts.set_compressed(parser.is_merge_compress);
         from->merge(to, opts);
-        if (old) {
-            from->depends(to);
-        }
         return call.push_simple("OK");
     }
 
@@ -339,9 +355,10 @@ int KSPACE(caller& call, const arg_t& argv) {
         barch::sharded_store store(spc);
         ks_unique ul(spc);
         if (parser.name == "ORDERED") {
-            // refused while the space holds keys; ul holds every latch - TODO 1121
-            if (!barch::set_space_ordered(spc, parser.value == "ON", true))
-                return call.push_error(ordered_refused);
+            // refused while the space holds keys or is range sharded; ul holds every latch - TODO 1121, 1186
+            const bool on = parser.value == "ON";
+            if (!barch::set_space_ordered(spc, on, true))
+                return call.push_error((!on && spc->is_range_sharded()) ? ordered_range_refused : ordered_refused);
             return call.push_simple("OK");
         }
         if (parser.name == "HYBRID") {
@@ -661,7 +678,7 @@ int KSOPTIONS(caller& call, const arg_t& argv) {
         // refused while the space holds keys - TODO 1121
         if (argv[2] == "UNORDERED") {
             if (!barch::set_space_ordered(call.kspace(), false))
-                return call.push_error(ordered_refused);
+                return call.push_error(call.kspace()->is_range_sharded() ? ordered_range_refused : ordered_refused);
             return call.push_simple("OK");
         }
         if (argv[2] == "ORDERED") {

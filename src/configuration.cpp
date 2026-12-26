@@ -1837,7 +1837,9 @@ static int SetOrderedKeys(std::string test_ordered_keys) {
     }
     const bool on = test_ordered_keys == "on" || test_ordered_keys == "true" || test_ordered_keys == "yes";
     if (!barch::set_space_ordered(spc, on)) {
-        configuration_refusal = "the default key space holds keys; ordered_keys switches only an empty one";
+        configuration_refusal = (!on && spc && spc->is_range_sharded())
+            ? "range sharding needs ordered keys"
+            : "the default key space holds keys; ordered_keys switches only an empty one";
         return VALKEYMODULE_ERR;
     }
     std::lock_guard lock(state().config_mutex);

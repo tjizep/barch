@@ -1410,6 +1410,11 @@ int RETRIEVE(caller& call, const arg_t& argv) {
             }
         });
         /*
+         * Rebuild routes before reading the dictionary meta key, which routes
+         * through rindex - TODO 1184. Matches LOAD.
+         */
+        ks->refit_routes(store.shards());
+        /*
          * Read before the lock drops, so nothing reads the new files with the old
          * dictionary - TODO 521. A source from before TODO 527 has no key in its
          * files and sends the dictionary beside them instead, so that one goes in
@@ -1424,7 +1429,6 @@ int RETRIEVE(caller& call, const arg_t& argv) {
                 barch::err({"RETRIEVE: could not take", space + "'s dictionary from the source -", e,
                             "- its compressed values won't read here"});
         }
-        ks->refit_routes(store.shards());
     }
     /*
      * The space is a copy of the source's now, which only matters to the primary

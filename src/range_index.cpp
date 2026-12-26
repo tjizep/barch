@@ -148,8 +148,9 @@ struct moved_key {
     explicit moved_key(const art::leaf* l) : tomb(l->is_tomb()) {
         l->get_key().to_vector(key);
         l->get_value().to_vector(value);
-        // the same three the defragmenter carries when it reinserts a leaf into its own
-        // shard: a move is that operation with a different destination
+        // the same flags the defragmenter carries when it reinserts a leaf into its own
+        // shard; clear keep_ttl so the moved leaf's expiry always wins - TODO 1181
+        options.set_keep_ttl(false);
         options.set_expiry(l->expiry_ms());
         options.set_volatile(l->is_volatile());
         options.set_compressed(l->is_compressed());
@@ -170,11 +171,12 @@ static void count_move() {
 
 static void apply_move(const shard_ptr& from, const shard_ptr& to, const moved_key& m) {
     auto fc = [](const art::node_ptr&) -> void {};
-    from->tree_remove(m.k(), fc);
+    // insert into `to` before removing from `from`, so OOM leaves the key intact - TODO 1181
     if (m.tomb)
         to->tree_insert_tomb(m.options, m.k());
     else
         to->tree_insert(m.options, m.k(), m.v(), true, fc);
+    from->tree_remove(m.k(), fc);
     count_move();
 }
 
@@ -187,46 +189,40 @@ static void apply_move(const shard_ptr& from, const shard_ptr& to, const moved_k
  *
  * Keys going up come off the top largest first. Inserted that way, the shard above
  * lays its new leaves down in descending order, and a read in key order runs about
- * twice as slow over them - TODO 964. So they go up in batches, each inserted from
- * its smallest key. The locks are held throughout, so no reader sees a key in neither
- * shard.
+ * twice as slow over them - TODO 964. So they are gathered backwards without removing
+ * from `from` first, then inserted ascending into `to` and removed from `from` one by
+ * one after each insert succeeds (TODO 1181). Cached-miss tombs move too (TODO 1182).
  */
-static size_t move_keys(const shard_ptr& from, const shard_ptr& to, size_t count,
-                        bool from_top) {
-    size_t moved = 0;
+static void move_keys(const shard_ptr& from, const shard_ptr& to, size_t count,
+                      bool from_top, size_t& moved) {
     if (!from_top) {
-        for (; moved < count; ++moved) {
+        for (; moved < count; ) {
             auto n = from->raw_minimum();
             if (!n.is_leaf) break;
             const art::leaf* l = n.const_leaf();
-            if (!l || l->is_tomb()) break;
+            if (!l) break;
             apply_move(from, to, moved_key(l));
+            ++moved;
         }
-        return moved;
+        return;
     }
-    auto fc = [](const art::node_ptr&) -> void {};
-    bool more = true;
-    while (more && moved < count) {
+    while (moved < count) {
         heap::vector<moved_key> batch;
         size_t bytes = 0;
-        while (moved + batch.size() < count && bytes < repartition_batch_bytes) {
-            auto n = from->raw_maximum();
-            const art::leaf* l = n.is_leaf ? n.const_leaf() : nullptr;
-            if (!l || l->is_tomb()) {
-                more = false;
-                break;
-            }
+        art::raw_iterator it(from);
+        if (!it.last()) break;
+        for (; it.ok() && moved + batch.size() < count && bytes < repartition_batch_bytes; it.previous()) {
+            const art::leaf* l = it.l();
+            if (!l) break;
             batch.emplace_back(l);
             bytes += batch.back().bytes();
-            from->tree_remove(batch.back().k(), fc);
         }
+        if (batch.empty()) break;
         for (auto m = batch.rbegin(); m != batch.rend(); ++m) {
-            to->tree_insert(m->options, m->k(), m->v(), true, fc);
-            count_move();
+            apply_move(from, to, *m);
+            ++moved;
         }
-        moved += batch.size();
     }
-    return moved;
 }
 
 // ---- the sweep ----------------------------------------------------------------------
@@ -324,8 +320,17 @@ range_index::sweep_result range_index::sweep(const heap::vector<shard_ptr>& shar
                 // On either side: this space a source now, or a dependant since the
                 // sweep began
                 if ((held && held()) || shards[lo]->sources() || shards[hi]->sources()) return r;
-                moved = move_keys(shards[cur], shards[other], take, up);
-                if (moved) refresh(shards, lo, hi);
+                // refresh even if move_keys throws mid-batch so rindex matches what moved - TODO 1181
+                struct sync_routes {
+                    range_index* self;
+                    const heap::vector<shard_ptr>& shards;
+                    size_t lo, hi;
+                    size_t& moved;
+                    ~sync_routes() {
+                        if (moved) self->refresh(shards, lo, hi);
+                    }
+                } sync{this, shards, lo, hi, moved};
+                move_keys(shards[cur], shards[other], take, up, moved);
             }
             // the locks are dropped here on purpose: a sweep with a lot to do would
             // otherwise hold two shards still for all of it
@@ -415,7 +420,8 @@ size_t range_index::repartition(const heap::vector<shard_ptr>& shards) {
             if (first.empty()) break;
             for (art::raw_iterator i(shards[s], first); i.ok(); i.next()) {
                 const art::leaf* l = i.l();
-                if (!l || l->is_tomb()) continue;
+                // move cached-miss tombs too so shards stay partitioned - TODO 1182
+                if (!l) continue;
                 if (route(*t, l->get_key()) == s) continue;
                 batch.emplace_back(l);
                 bytes += batch.back().bytes();
@@ -440,9 +446,11 @@ void range_index::settle() const {
 // ---- fitting the shards to a table ------------------------------------------------
 
 size_t range_index::fit(const heap::vector<shard_ptr>& shards, const table_ptr& t) {
-    publish(std::const_pointer_cast<table>(t));
     const size_t n = shards.size();
-    if (n < 2) return 0;
+    if (n < 2) {
+        publish(std::const_pointer_cast<table>(t));
+        return 0;
+    }
     size_t moved = 0;
     for (size_t s = 0; s < n; ++s) {
         // in batches, as repartition does. Tombstones go too: one left behind in the
@@ -468,6 +476,9 @@ size_t range_index::fit(const heap::vector<shard_ptr>& shards, const table_ptr& 
             }
         }
     }
+    // publish only once every shard fits `t`: if a move throws OOM partway, a retry
+    // still sees rindex.get() != t and finishes moving the rest - TODO 1181
+    publish(std::const_pointer_cast<table>(t));
     return moved;
 }
 

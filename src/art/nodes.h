@@ -1090,10 +1090,17 @@ namespace art {
             if (v.size > val_len()) {
                 abort_with("set_shorter_value given a longer value");
             }
+            // expiry_ms sits at val() + val_len(), so read it before shrinking
+            // val_len and move it to the new tail - TODO 1170
+            const bool has_exp = is_expiry();
+            const ExpiryType exp = has_exp ? expiry_ms() : 0;
             if (v.size) {
                 memcpy(val(), v.bytes, v.size);
             }
             set_val_len(v.size);
+            if (has_exp) {
+                set_expiry(exp);
+            }
             set_compressed(compressed);
         }
 

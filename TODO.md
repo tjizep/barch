@@ -4569,3 +4569,42 @@
     So far (26-12-2026): added `tx` space (`16` seeded accounts in `soak_testing/setup.py`), `parallel_driver_tx` (concurrent `BEGINTX`/`COMMITTX` transfers and `KEYS` range walks), `singleton_driver_split` (`CLUSTER SPLIT` up to 4 groups), multi-group convergence and balance conservation checks in `eventually_converge`, wired into `run-template.sh` and `soak_testing/README.md`, syntax-checked with `py_compile`.
     Left: run `soak_testing/soak.sh` against Docker containers to verify under nemesis faults.
     Settled when `soak_testing/` drivers pass a fault-injected `soak.sh` run with convergence and invariant checks green.
+
+1170. [Done] `leaf::set_shorter_value()` and `run_compress_cold_keys()` corrupted `expiry_ms` [26-12-2026] Nr 1114 eb075d1
+
+1171. [Done] Hybrid direct replacement in `insert_unlogged()` skipped `erase_tomb(dl)` [26-12-2026] Nr 1115 eb075d1
+
+1172. [Done] `hash_insert()` dropped `KEEPTTL`, and `is_leaf_direct_replacement()` mischecked it [26-12-2026] Nr 1116 eb075d1
+
+1173. [Done] `erase_tomb(dl)` mutated live leaves before fallible allocation or callbacks [26-12-2026] Nr 1117 eb075d1
+
+1174. [Done] `update_unlogged()` hash path erased before re-inserting [26-12-2026] Nr 1118 eb075d1
+
+1175. [Done] `FOREIGN` batch read and Luau `cursor_value_read` read compressed leaves raw [26-12-2026] Nr 1119 eb075d1
+
+1176. [Done] `COMPRESS` and `DECOMPRESS` skipped plain keys in unordered spaces [26-12-2026] Nr 1120 eb075d1
+
+1177. [Done] `defrag_page()` dropped tomb TTLs and miscounted stats on hashed keys [26-12-2026] Nr 1121 eb075d1
+
+1178. [Done] `insert_cached_miss()` with `ttl_ms == 0` kept an old expiry on an existing tomb [26-12-2026] Nr 1122 eb075d1
+
+
+1179. [Done] `sharded_store::search_leaf()` skipped `route_moved()` and checked bloom unlocked [26-12-2026] Nr 1123 eb075d1
+
+1180. [Done] `shard::tree_insert()` skipped `add_bloom(key)` on range moves [26-12-2026] Nr 1124 eb075d1
+
+1181. [Done] Rebalance moves deleted from `from` before inserting into `to` [26-12-2026] Nr 1125 eb075d1
+
+1182. [Done] Cached-miss tombs stalled `sweep()` and broke `repartition()` [26-12-2026] Nr 1126 eb075d1
+
+1183. [Done] Foreign range-sharded spaces hung waiters and leaked flights across rebalances [26-12-2026] Nr 1127 eb075d1
+
+1184. [Done] `RETRIEVE` loaded and installed the dictionary before `refit_routes()` [26-12-2026] Nr 1128 eb075d1
+
+1185. [Done] Cluster `logical_copy()` misrouted range-sharded exports and skipped `refit_routes()` [26-12-2026] Nr 1129 eb075d1
+
+1186. [Done] `set_space_ordered(spc, false)` allowed turning `ORDERED` off on range-sharded spaces [26-12-2026] Nr 1130 eb075d1
+
+1187. [Done] `KSPACE MERGE` default path skipped locks and two-arg path raced `depends()` [26-12-2026] Nr 1131 eb075d1
+
+1188. [Done] `clear_space()` kept stale `rindex` boundaries and `refit_routes()` ignored failure [26-12-2026] Nr 1132 eb075d1

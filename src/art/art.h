@@ -153,6 +153,18 @@ namespace art {
             tomb_stones.fetch_sub(1, std::memory_order_relaxed);
             return true;
         }
+        // Replace an existing leaf in place once is_leaf_direct_replacement holds:
+        // clears tomb state, copies value, updates expiry/volatile/compressed in one
+        // place - TODO 1171, 1172.
+        void replace_leaf_in_place(leaf* dl, value_type value, const key_options& options) {
+            const bool was_tomb = dl->is_tomb();
+            const auto keep_exp = was_tomb ? leaf::ExpiryType{0} : dl->expiry_ms();
+            erase_tomb(dl);
+            dl->set_value(value);
+            dl->set_expiry(options.is_keep_ttl() ? keep_exp : options.get_expiry());
+            options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
+            dl->set_compressed(options.is_compressed());
+        }
         void update_trace(int direction);
         void clear_trace() {
             if (opt_use_trace)
@@ -366,6 +378,19 @@ namespace art {
      * @return if it can be overwritten directly
      */
     bool is_leaf_direct_replacement(const art::leaf* dl, art::value_type value, const art::key_options &options);
+    /**
+     * Resolve KEEPTTL against an existing leaf `dl` before allocating a replacement.
+     * A tomb is logically absent, so KEEPTTL does not inherit a tomb's cached-miss
+     * expiry - TODO 1172.
+     */
+    inline key_options resolved_replace_options(const art::leaf* dl, const art::key_options& options) {
+        if (!options.is_keep_ttl())
+            return options;
+        key_options out = options;
+        out.set_keep_ttl(false);
+        out.set_expiry(dl->is_tomb() ? 0 : dl->expiry_ms());
+        return out;
+    }
 
     /**
      * filter a key - may throw if key is malformed

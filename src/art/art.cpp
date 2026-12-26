@@ -1374,8 +1374,10 @@ static int prefix_mismatch(const art::node_ptr &n, art::value_type key, unsigned
  * @return true if the value.size is the same as current leaf and no expiry is set
  */
 bool art::is_leaf_direct_replacement(const art::leaf* dl, art::value_type value, const art::key_options &options) {
-    return dl->val_len() == value.size && !dl->expired() &&
-            (options.get_expiry() > 0) == dl->is_expiry();
+    const bool want_expiry = (options.is_keep_ttl() && !dl->is_tomb())
+        ? (dl->expiry_ms() > 0)
+        : (options.get_expiry() > 0);
+    return dl->val_len() == value.size && !dl->expired() && want_expiry == dl->is_expiry();
 }
 
 /**
@@ -1407,22 +1409,22 @@ static art::node_ptr handle_leaf_replacement(
         fc(n);
         // a replacement is not a read - see node_ptr::modify_leaf
         art::leaf *dl = n.modify_leaf();
-        t->erase_tomb(dl);
         if (art::is_leaf_direct_replacement(dl,value,options))
         {
-            dl->set_value(value);
-            dl->set_expiry(options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry());
-            dl->set_compressed(options.is_compressed());
-            options.is_volatile() ? dl->set_volatile() : dl->unset_volatile();
+            t->replace_leaf_in_place(dl, value, options);
             t->last_leaf_added = n; // tje
         }
         else
         {
-            // create a new leaf to carry the new value
+            // resolve KEEPTTL and allocate before clearing dl's tomb flag so OOM
+            // leaves the old tomb intact - TODO 1172, 1173
+            const auto resolved = art::resolved_replace_options(dl, options);
             ref = t->tree_make_leaf(key, value,
-                options.is_keep_ttl() ? dl->expiry_ms() : options.get_expiry(),
-                options.is_volatile(),
-                options.is_compressed());
+                resolved.get_expiry(),
+                resolved.is_volatile(),
+                resolved.is_compressed());
+            // re-resolve n after tree_make_leaf: arena growth may mremap dl - TODO 1173
+            t->erase_tomb(n.modify_leaf());
             t->last_leaf_added = ref;
             ++statistics::leaf_nodes_replaced;
             return n; // the old val (n) will be removed by caller

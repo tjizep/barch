@@ -442,13 +442,13 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
 bool sharded_store::search_leaf(art::value_type key, uint64_t kh, shard_ref t, leaf_node_fn cb, void* ctx) const {
     if (!t) return false;
     if (spc->routes_move()) {
-        auto owned = shard_for(key, kh);
+        // settle the route under the read lock before consulting the bloom filter
+        // or searching, matching search() and exists() - TODO 1179
+        std::optional<read_lock> release;
+        auto owned = route_locked<read_lock>(*this, key, release, shard_for(key, kh));
         if (!owned) return false;
         if (!owned->sources() && owned->has_static_bloom_filter() && !owned->is_bloom(key))
             return false;
-        std::optional<read_lock> release;
-        if (!shard_already_held(spc.get(), owned.get()))
-            release.emplace(owned);
         auto r = owned->search(key, kh);
         if (r.null()) return false;
         const art::leaf* cl = r.const_leaf();
@@ -1139,6 +1139,8 @@ void sharded_store::clear_space() const {
     if (const auto& change_log = space()->get_change_log())
         change_log->append_clear(space()->space_name(), (uint32_t) shards().size());
     each_shard([](const shard_ptr& shard) { shard->clear_holding_lock(); });
+    // reset stale range boundaries on an unshared space (keep them if shared) - TODO 1188
+    space()->refit_routes(shards());
     // the dictionary key went with everything else - TODO 527
     dictionary::forget(space()->get_name());
     if (repl::capturing()) {

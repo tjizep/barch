@@ -2207,11 +2207,15 @@ static bool cursor_value_read(lua_State* L, int idx, size_t n, void (*f)(void*, 
         auto& pin = *cur->pin;
         read_lock held(pin.shard);
         if (pin.shard->get_latch().epoch() == pin.epoch) {
-            const auto v = art::node_ptr(pin.leaf).const_leaf()->get_value();
-            if (v.size != n)
-                return false;
-            f(arg, v.bytes);
-            return true;
+            const auto* cl = art::node_ptr(pin.leaf).const_leaf();
+            // compressed leaves fall through to cursor_read, which decompresses - TODO 1175
+            if (!cl->is_compressed()) {
+                const auto v = cl->get_value();
+                if (v.size != n)
+                    return false;
+                f(arg, v.bytes);
+                return true;
+            }
         }
     }
     bool ran = false;

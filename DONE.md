@@ -53411,3 +53411,287 @@ response 2"` with `group` hashed in. Updated `raft_group.cpp`, `test/raftgroupte
 Test: `test/raftgrouptest.cpp` verifies a request signed with the cluster secret for group 2
 is refused and counted on group 1's port. Passes under ASan+UBSan alongside
 `clustersecuritytest.py`.
+
+## 1114. `leaf::set_shorter_value()` and `run_compress_cold_keys()` corrupted `expiry_ms` [26-12-2026]
+TODO 1170. `leaf::expiry_ms()` reads an 8-byte `ExpiryType` at `val() + val_len()`.
+`leaf::set_shorter_value()` in `src/art/nodes.h` copied the shorter payload, updated
+`val_len`, and filled the tail gap with zeroes without moving `ExpiryType`. After
+`run_compress_cold_keys()` shrunk a value in place, `expiry_ms()` read stale value bytes
+as the expiry timestamp, dropping or corrupting the key's TTL.
+
+`set_shorter_value()` now reads `expiry_ms()` before changing `val_len` and writes it back
+at the new tail offset when `is_expiry()` is set. Unused `expiry`, `vol`, and `fc` locals
+were removed from `run_compress_cold_keys()` in `src/shard.cpp`.
+
+Test: `test/leafstatetest.py` sets 64 compressible keys with a 600 s TTL, waits for the
+cold-key compression sweep (`compressed_bytes > 0`), and checks every key's value and TTL.
+Passes under ASan+UBSan with `BARCH_TEST_CHECK_TOMBS=1`.
+
+## 1115. Hybrid direct replacement in `insert_unlogged()` skipped `erase_tomb(dl)` [26-12-2026]
+TODO 1171. In-place leaf replacement was duplicated across `handle_leaf_replacement()` in
+`src/art/art.cpp`, `shard::hash_insert()` in `src/shard.cpp`, and the hybrid fast path in
+`shard::insert_unlogged()`. The hybrid fast path omitted `erase_tomb(dl)`. Writing `""`
+over a tomb in a hybrid space matched `val_len == 0`, took the fast path, left `is_tomb()`
+set, and left `tomb_stones` off by one.
+
+Added `art::tree::replace_leaf_in_place(dl, value, options)` in `src/art/art.h` to clear
+tomb state, copy the value, and update expiry, volatile, and compressed flags in one place.
+All three replacement sites now call it.
+
+Test: `test/leafstatetest.py` writes `""` over a tomb in a hybrid `DEPENDS` space and
+checks `GET`, `EXISTS`, `DBSIZE`, and `SAVE` + restart with `BARCH_TEST_CHECK_TOMBS=1`.
+Passes under ASan+UBSan alongside `dependstombtest.py` and `tombreloadtest.py`.
+
+## 1116. `hash_insert()` dropped `KEEPTTL`, and `is_leaf_direct_replacement()` mischecked it [26-12-2026]
+TODO 1172. `art::is_leaf_direct_replacement()` checked `(options.get_expiry() > 0) == dl->is_expiry()`
+without accounting for `options.is_keep_ttl()`. A `KEEPTTL` write on a key with a TTL
+forced reallocation. On the reallocation path, `shard::hash_insert()` passed `options`
+straight to `make_leaf()` with `expiry == 0`, wiping the TTL in unordered spaces. Also,
+`KEEPTTL` over a tomb could inherit the tomb's cached-miss expiry.
+
+Added `art::resolved_replace_options(dl, options)` in `src/art/art.h`, which resolves
+`KEEPTTL` against `dl` and never inherits a tomb's expiry. Updated
+`is_leaf_direct_replacement()`, `handle_leaf_replacement()`, and `hash_insert()` to use it.
+
+Test: `test/leafstatetest.py` runs `SET k v KEEPTTL` with both same-length and
+different-length values in ordered, hybrid, and unordered spaces, and over an expiring
+tomb. Passes under ASan+UBSan alongside `carriedttltest.py`.
+
+## 1117. `erase_tomb(dl)` mutated live leaves before fallible allocation or callbacks [26-12-2026]
+TODO 1173. `handle_leaf_replacement()` (`src/art/art.cpp`) and `hash_insert()` and
+`update_unlogged()` (`src/shard.cpp`) cleared `is_tomb()` and decremented `tomb_stones`
+before calling `tree_make_leaf()`, `make_leaf()`, or `updater(old)`. If allocation threw
+`std::bad_alloc` or the updater failed, the tomb became a live empty key and `tomb_stones`
+drifted.
+
+All three sites now call `erase_tomb()` only when replacing in place or after the
+replacement leaf is allocated and ready to install. In `handle_leaf_replacement()`, `n`
+is re-resolved with `n.modify_leaf()` after `tree_make_leaf()` because arena growth can
+`mremap` the raw `dl` pointer.
+
+Test: `test/leafstatetest.py` sweeps `heap_fail` across `SET` over tombs in ordered and
+unordered spaces, verifying every failed write leaves the tomb missing from `GET` and
+`DBSIZE`, with `BARCH_TEST_CHECK_TOMBS=1` clean. Passes under ASan+UBSan alongside
+`heapfailtest.py`.
+
+## 1118. `update_unlogged()` hash path erased before re-inserting [26-12-2026]
+TODO 1174. Unlike `hash_insert()` (DONE 1066), `shard::update_unlogged()` in
+`src/shard.cpp` ran `h.erase(i); h.insert(n);` on the hash-only path. If `h.insert(n)`
+threw on rehash or OOM, the existing key vanished and both leaves leaked.
+
+`update_unlogged()` now overwrites the existing hash slot (`*slot = n`) in place (same
+key, same hash) before freeing `old`.
+
+Test: `test/leafstatetest.py` sweeps `heap_fail` over `INCR` on an unordered key and checks
+that the old value survives every injected fault and the final increment succeeds. Passes
+under ASan+UBSan alongside `heapfailtest.py`.
+
+## 1119. `FOREIGN` batch read and Luau `cursor_value_read` read compressed leaves raw [26-12-2026]
+TODO 1175. `foreign::mget()` in `src/foreign/foreign.cpp` and the fast pinned-leaf branch
+in `cursor_value_read()` (`src/foreign/luau_bindings.cpp`) called
+`const_leaf()->get_value()` directly without checking `is_compressed()`. Both returned raw
+compressed bytes when a cached leaf was compressed.
+
+`foreign::mget()` now decodes through `barch::plain_value()`. `cursor_value_read()` now
+checks `!cl->is_compressed()` before taking the direct pin path, falling through to
+`s->cursor_read` (which decompresses through `store.read_through`) when compressed.
+
+Test: `test/leafstatetest.py` compresses cached keys in a foreign-backed space and reads
+them via `MGET` and a Luau cursor, checking the decompressed values. Passes under
+ASan+UBSan alongside `cursortest.py` and `mgetcompressedtest.py`.
+
+## 1120. `COMPRESS` and `DECOMPRESS` skipped plain keys in unordered spaces [26-12-2026]
+TODO 1176. `compress_one()` in `src/keys_api.cpp` returned early on `if (cl->is_hashed())`
+and always re-inserted with `t->tree_insert()`. Since DONE 1076, plain keys in unordered
+spaces carry `is_hashed()`, while container hash fields live in the ART tree. As a result,
+`COMPRESS` did nothing in unordered spaces, and `DECOMPRESS` could not decompress keys
+compressed by `run_compress_cold_keys()`.
+
+`compress_one()` now skips only container, meta, and function keys (checking the lead type
+byte), sets `options.set_keep_ttl(false)` with the leaf's current expiry, and replaces
+through `t->hash_insert()` when `cl->is_hashed()` and `t->tree_insert()` otherwise.
+
+Test: `test/leafstatetest.py` runs `COMPRESS` and `DECOMPRESS` in unordered, hybrid, and
+ordered spaces and checks `compressed_bytes`, values, and TTLs. Passes under ASan+UBSan
+alongside `crossspacestatetest.py` and `shardhashedtest.py`.
+
+## 1121. `defrag_page()` dropped tomb TTLs and miscounted stats on hashed keys [26-12-2026]
+TODO 1177. `defrag_page()` in `src/shard.cpp` re-inserted tombs with empty `key_options{}`
+instead of carrying `l->expiry_ms()` and `l->is_volatile()`, stripping TTLs from cached
+foreign misses during defragmentation. It also skipped `--statistics::insert_ops` and
+`--statistics::new_keys_added` on hashed tombs and hashed live leaves.
+
+`defrag_page()` now builds fresh `key_options` per leaf with `set_keep_ttl(false)`, carries
+`expiry_ms()` and `is_volatile()` into `insert_tomb()`, and decrements both counters on
+the hashed tomb and hashed live-leaf branches too.
+
+Test: `test/leafstatetest.py` places an expiring `FOREIGN_MISS` tomb on a fragmented page,
+forces defragmentation (`pages_popped > 0`), and confirms the tomb still expires on time
+and stays hidden until then. Passes under ASan+UBSan alongside `keysdefragtest.py` and
+`savedefragtest.py`.
+
+## 1122. `insert_cached_miss()` with `ttl_ms == 0` kept an old expiry on an existing tomb [26-12-2026]
+TODO 1178. In `shard::insert_cached_miss()` (`src/shard.cpp`), `if (valid_tomb && !ttl_ms)`
+returned early even when `existing.cl()->is_expiry()` was true. Calling `FOREIGN_MISS k`
+(no TTL) over an expiring tomb left the old expiry attached, so the miss vanished early.
+
+The fast return now requires `!existing.cl()->is_expiry()`, so a no-TTL miss replaces an
+expiring tomb with a permanent tomb.
+
+Test: `test/leafstatetest.py` sets `FOREIGN_MISS k EX 1`, overwrites it with `FOREIGN_MISS k`
+(no TTL), waits past 1 s, and confirms the cached miss still suppresses source calls.
+Passes under ASan+UBSan alongside `tombreloadtest.py` and `mgettombtest.py`.
+
+## 1123. `sharded_store::search_leaf()` skipped `route_moved()` and checked bloom unlocked [26-12-2026]
+TODO 1179. On a range-sharded space (`spc->routes_move()`), `sharded_store::search_leaf()`
+in `src/sharded_store.cpp` (used by RESP pipelined `GET` in `src/rpc/asio_resp_session.h`)
+checked `owned->is_bloom(key)` before taking `read_lock` and never re-checked
+`route_moved(key, owned)` under the lock. A rebalance between routing and locking could
+send a pipelined `GET` to the old shard and return `nil` for a live key.
+
+`search_leaf()` now routes through `route_locked<read_lock>()` and checks the bloom filter
+only after the route is settled under the lock, matching `search()`, `exists()`, and
+`state_routed()`.
+
+Test: `test/rangeshardaudittest.py` runs pipelined `GET` concurrently with inserts that
+rebalance a 4-shard range-sharded space with `static_bloom_filter=on`, reporting 0 false
+misses. Passes under ASan+UBSan.
+
+## 1124. `shard::tree_insert()` skipped `add_bloom(key)` on range moves [26-12-2026]
+TODO 1180. `shard::tree_insert()` in `src/shard.cpp` had `//add_bloom(key);` commented
+out. `range_index::sweep()`, `repartition()`, and `fit()` move keys and tombs into target
+shards through `tree_insert()` and `tree_insert_tomb()`, leaving moved entries absent from
+the target shard's static bloom filter so reads returned `nil`/`0`.
+
+`tree_insert()` now calls `add_bloom(key)`.
+
+Test: `test/rangeshardaudittest.py` enables `static_bloom_filter=on`, rebalances 400 keys
+and boundary tombs across 4 shards, and verifies every `GET`, `EXISTS`, and cached-miss
+tomb lookup succeeds. Passes under ASan+UBSan.
+
+## 1125. Rebalance moves deleted from `from` before inserting into `to` [26-12-2026]
+TODO 1181. In `src/range_index.cpp`, `apply_move()` removed a key from `from` before
+calling `to->tree_insert()`. `move_keys(..., from_top = true)` removed up to 64 keys
+(8 MB) from `from` before inserting any into `to`. An OOM throw dropped removed keys and
+skipped `refresh(shards, lo, hi)`. `moved_key` also left `keep_ttl` at its default `true`.
+Testing also uncovered that `range_index::fit()` called `publish(t)` before moving keys,
+so an OOM mid-fit left `rindex.get() == source->routes().get()` and made retries skip the
+remaining keys.
+
+`apply_move()` now inserts into `to` before removing from `from`. `move_keys()` gathers
+descending keys via `art::raw_iterator::last()` and `previous()` without mutating `from`,
+then calls `apply_move()` in ascending order. `sweep()` runs `refresh(shards, lo, hi)` via
+a scope guard if any keys moved before unwinding. `moved_key` clears `keep_ttl`, and
+`fit()` publishes `t` only after every shard has been fitted.
+
+Test: `test/rangeshardaudittest.py` sweeps `heap_fail` across `KSPACE DEPENDS` (`fit()` /
+`apply_move()`), confirming 0 lost keys, valid TTLs, and complete recovery on retry.
+Passes under ASan+UBSan alongside `rangelocktest.py` and `rangesizetest.py`.
+
+## 1126. Cached-miss tombs stalled `sweep()` and broke `repartition()` [26-12-2026]
+TODO 1182. A foreign-backed range-sharded space has `sources() == nullptr` and holds
+cached-miss tombs. `move_keys()` stopped on `l->is_tomb()`, stalling rebalancing whenever
+a tomb sat at a shard boundary. `repartition()` skipped tombs (`if (!l || l->is_tomb())
+continue;`), stranding them in old hash shards so `rebuild()` -> `partitioned()` failed.
+
+Both `move_keys()` and `repartition()` now move tombs through `apply_move()` ->
+`to->tree_insert_tomb()`.
+
+Test: `test/rangeshardaudittest.py` verifies `sweep()` rebalances past boundary tombs and
+`repartition()` converts a hash-sharded foreign space with 80 keys and 20 cached-miss
+tombs cleanly with 0 repartition errors and 0 leaked foreign queries. Passes under
+ASan+UBSan with `BARCH_TEST_CHECK_TOMBS=1`.
+
+## 1127. Foreign range-sharded spaces hung waiters and leaked flights across rebalances [26-12-2026]
+TODO 1183. `park_or_wait()`, `start_or_join()`, `kick()`, `finish_fetch()`,
+`reply_after_wait()`, and `release_join()` in `src/foreign/foreign.cpp` re-routed the key
+on every step. When rebalancing moved a key to another shard mid-fetch, `kick()` missed
+the flight, `finish_fetch()` wrote the value on the new shard without erasing the flight
+or waking the RESP waiter parked on the origin shard, and timeouts leaked `flights` and
+`foreign_waiters`.
+
+Each flight and waiter callback now retains its `origin` shard (`block_data::shard_index`
+passed into `foreign::kick()` from `src/rpc/asio_resp_session.h`). Cleanup and `kick()`
+operate on `origin`, and `finish_fetch()` erases the flight and calls `call_unblock()` on
+`origin` as well as the current shard.
+
+Test: `test/rangeshardaudittest.py` runs a 300 ms foreign fetch on a range-sharded space
+while flooding 400 keys to trigger rebalancing mid-fetch, confirming the parked `GET`
+wakes with the fetched value and `foreign_waiters` returns to 0. Passes under ASan+UBSan.
+
+## 1128. `RETRIEVE` loaded and installed the dictionary before `refit_routes()` [26-12-2026]
+TODO 1184. Unlike `LOAD`, `RETRIEVE` in `src/repl_api.cpp` called
+`dictionary::load_holding_lock(ks)` (and `install_holding_lock()`) before
+`ks->refit_routes(store.shards())`. On a range-sharded replica whose route table was empty
+or stale, `shard_for()` routed the dictionary meta key to the wrong shard and missed the
+source's dictionary.
+
+`RETRIEVE` now calls `ks->refit_routes(store.shards())` before loading or installing the
+dictionary.
+
+Test: `test/rangeshardaudittest.py` trains a dictionary, rebalances 300 keys across 4
+shards, compresses 30 keys across those shards, `SAVE`s, and `RETRIEVE`s into an empty
+range-sharded replica, verifying all 300 keys read back and `DECOMPRESS` succeeds via the
+loaded dictionary. Passes under ASan+UBSan alongside `retrievetest.py`.
+
+## 1129. Cluster `logical_copy()` misrouted range-sharded exports and skipped `refit_routes()` [26-12-2026]
+TODO 1185. `runtime_impl::logical_copy()` in `src/cluster/cluster.cpp` applied every
+exported record via `repl::apply_one()`, which for range-sharded spaces routed through
+the receiver's local (often empty) `rindex` instead of the exported shard `shard`, and
+never called `ks->refit_routes()`.
+
+For range-sharded spaces, `logical_copy()` now inserts each exported `set` record into
+`ks->get(shard)` under that shard's write lock, updates function state if needed, and
+calls `ks->refit_routes(store.shards())` under the space write lock once all shards finish.
+
+Test: `test/rangeshardaudittest.py` splits a 4-shard range-sharded Raft space into two
+groups, writes 60 keys, joins a third node (forcing `logical_copy()` for both shard
+ranges), and verifies identical `CLUSTER DIGEST` across all three nodes with no
+repartition errors. Passes under ASan+UBSan.
+
+## 1130. `set_space_ordered(spc, false)` allowed turning `ORDERED` off on range-sharded spaces [26-12-2026]
+TODO 1186. `set_space_ordered()` in `src/key_space.cpp` only checked whether the space was
+empty, allowing `KSPACE OPTION SET ORDERED OFF`, `KSOPTIONS SET UNORDERED`, and
+`CONFIG SET ordered_keys off` to turn `opt_ordered_keys` off while `opt_range_sharded`
+remained `true`.
+
+`set_space_ordered()` now returns `false` when `!on && spc->is_range_sharded()`, and
+`src/keyspace_api.cpp` and `src/configuration.cpp` report `"range sharding needs ordered
+keys"`.
+
+Test: `test/rangeshardaudittest.py` confirms both `KSPACE OPTION SET ORDERED OFF` and
+`KSOPTIONS SET UNORDERED` are refused on an empty range-sharded space and `RANGE` keeps
+working. Passes under ASan+UBSan alongside `rangeroutingtest.py`.
+
+## 1131. `KSPACE MERGE` default path skipped locks and two-arg path raced `depends()` [26-12-2026]
+TODO 1187. In `src/keyspace_api.cpp`, `KSPACE MERGE` with no arguments (`is_merge_default`)
+called `call.kspace()->merge(opts)` with no shard locks, no rebalance hold, and no
+`depends(nullptr)` detach (and was also blocked by `argv.size() < 3` before the parser
+ran). In the two-argument form, `holding` did not call `routes().settle()` before
+`from->depends(nullptr)`, so an in-flight shed could publish a new table and make
+`from->depends(to)` run `rindex.fit()` under a shared lock on `from`.
+
+`KSPACE` now allows 2-argument `KSPACE MERGE`, routes `is_merge_default` through the same
+locked path as two-argument `MERGE`, calls `routes().settle()` in `holding`, takes
+`ks_mode::unique` on `from` when re-attaching `old`, and restores `depends(old)` via a
+RAII guard.
+
+Test: `test/rangeshardaudittest.py` exercises both `KSPACE MERGE` (no-arg) and
+`KSPACE MERGE dep INTO src` on a 4-shard range-sharded `DEPENDS` pair, checking merged
+writes, deleted tombs, and preserved dependencies. Passes under ASan+UBSan alongside
+`rangedependstest.py` and `mergeroutetest.py`.
+
+## 1132. `clear_space()` kept stale `rindex` boundaries and `refit_routes()` ignored failure [26-12-2026]
+TODO 1188. `sharded_store::clear_space()` in `src/sharded_store.cpp` cleared every shard
+without calling `space()->refit_routes(shards())`, leaving stale boundaries in `rindex` on
+an unshared range-sharded space. `key_space::refit_routes()` in `src/key_space.cpp` also
+ignored the `bool` return of `rindex.rebuild(with)` instead of repartitioning when shards
+were out of order.
+
+`clear_space()` now calls `space()->refit_routes(shards())` under its space write lock
+(clearing boundaries when unshared and keeping them when shared). `refit_routes()` now
+repartitions and rebuilds when `!shared` and `rindex.rebuild(with)` returns `false`.
+
+Test: `test/rangeshardaudittest.py` rebalances 300 keys across 4 shards, runs `FLUSHDB`,
+inserts `z9999`, and verifies `INFO SHARD` shows it on shard 0. Passes under ASan+UBSan
+alongside `aofcleartest.py`, `aofrangetest.py`, and `rollbacktest.py`.

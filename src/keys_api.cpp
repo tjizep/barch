@@ -2204,10 +2204,12 @@ static int compress_one(caller& call, const arg_t& argv, bool compress) {
         // stamping it here would tell the background clock a lie. See DONE 297.
         const art::leaf *cl = n.peek_leaf();
         if (!cl->live()) return;
-        // hash values are stored as given - hash_api.cpp:647 - and the read
-        // paths there do not decompress, so they are refused rather than
-        // silently made unreadable
-        if (cl->is_hashed()) return;
+        // container, meta and function leaves are read raw and stay uncompressed;
+        // plain keys in an unordered space have is_hashed() set since DONE 1076 and
+        // are allowed here - TODO 1176
+        if (key.size && (art::is_meta_lead(key.bytes[0]) || art::is_container_lead(key.bytes[0])
+                         || key.bytes[0] == art::tfunction))
+            return;
         if (cl->is_compressed() == compress) return; // already as asked
 
         auto v = cl->get_value();
@@ -2227,14 +2229,18 @@ static int compress_one(caller& call, const arg_t& argv, bool compress) {
         // reserved before the key changes - TODO 1105
         barch::work::need(out.size);
         heap::vector<uint8_t> held(out.bytes, out.bytes + out.size);
+        const bool in_hash = cl->is_hashed();
         art::key_options options;
+        options.set_keep_ttl(false);
         options.set_expiry(cl->expiry_ms());
         options.set_volatile(cl->is_volatile());
         options.set_compressed(compress);
-        // a different length, so this reallocates rather than replacing in
-        // place - is_leaf_direct_replacement only takes the in place path when
-        // the lengths match exactly
-        t->tree_insert(options, key, art::value_type{held.data(), held.size()}, true, fc);
+        // route through hash_insert for unordered plain keys and tree_insert for
+        // tree keys (including hybrid) - TODO 1176
+        if (in_hash)
+            t->hash_insert(options, key, art::value_type{held.data(), held.size()}, true, fc);
+        else
+            t->tree_insert(options, key, art::value_type{held.data(), held.size()}, true, fc);
         --statistics::insert_ops;   // not a user insert
         if (compress)
             statistics::value_bytes_compressed += v.size - held.size();

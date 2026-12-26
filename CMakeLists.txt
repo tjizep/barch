@@ -3431,6 +3431,22 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestDependsTomb PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # leaf state transitions: cold-compress TTL, hybrid tomb overwrite,
+        # KEEPTTL, OOM tomb/update atomicity, unordered COMPRESS, defrag tomb TTL - TODO 1170-1178
+        add_test(NAME TestLeafState
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/leafstatetest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestLeafState PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # range sharding audit: search_leaf route check, bloom on moves, OOM move
+        # safety, tomb rebalance/repartition, foreign mid-fetch rebalance, RETRIEVE
+        # dictionary order, cluster logical_copy, ORDERED OFF refusal, KSPACE MERGE,
+        # FLUSHDB route reset - TODO 1179-1188
+        add_test(NAME TestRangeShardAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/rangeshardaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestRangeShardAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag

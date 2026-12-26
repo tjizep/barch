@@ -3366,12 +3366,34 @@ namespace barch::cluster {
                             return false;
                         }
                         repl::applying applying;
-                        if (!repl::apply_one(r, err))
+                        if (ks->is_range_sharded() && r.type == aof::record_type::set) {
+                            // keep the exported shard's placement: local rindex may be empty
+                            // or stale on a fresh or split member - TODO 1185
+                            auto t = ks->get(shard);
+                            if (!t) {
+                                err = "no shard " + std::to_string(shard) + " in " + space;
+                                return false;
+                            }
+                            const art::value_type key{r.key.data(), (unsigned) r.key.size()};
+                            const art::key_options opts(r.options, (uint64_t) r.expiry_ms);
+                            const art::value_type value{r.value.data(), (unsigned) r.value.size()};
+                            {
+                                storage_release held(t);
+                                t->insert(opts, key, value, true, [](const art::node_ptr&) {});
+                            }
+                            if (barch::functions::is_function_key(key))
+                                barch::functions::function_keys_changed(ks);
+                        } else if (!repl::apply_one(r, err)) {
                             return false;
+                        }
                         ++records;
                     }
                     if (page == 0) break;
                 }
+            }
+            if (ks->is_range_sharded()) {
+                barch::sharded_store::write_guard held = store.lock_space_write();
+                ks->refit_routes(store.shards());
             }
             ++logical_copies;
             barch::log({"cluster: copied", space, "from", from, "key by key -", records, "records"});

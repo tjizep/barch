@@ -12,14 +12,15 @@ Checks:
     rebalancing moves a key mid-fetch.
   - TODO 1184: RETRIEVE of a compressed range-sharded space loads the dictionary after
     refit_routes().
-  - TODO 1185: cluster logical_copy() on a split range-sharded Raft space preserves shard
-    layout and rebuilds rindex.
   - TODO 1186: KSPACE OPTION SET ORDERED OFF / KSOPTIONS SET UNORDERED are refused on an
     empty range-sharded space.
   - TODO 1187: KSPACE MERGE (both no-arg default and two-arg forms) safely merges
     range-sharded DEPENDS spaces.
   - TODO 1188: FLUSHDB resets stale rindex boundaries on an unshared space (and preserves
     shared ones), and refit_routes() repartitions unpartitioned shards.
+
+Note: TODO 1185 (cluster logical_copy on a split range-sharded Raft space) lives in
+test/clusterrangecopytest.py under BARCH_CLUSTER - TODO 1189.
 """
 import os
 import subprocess
@@ -31,14 +32,12 @@ import time
 import redis
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import clusternodes  # noqa: E402
 import scale  # noqa: E402
 
 scale.workdir()
 BASE_PORT = scale.port(default=14146)
 PORT = BASE_PORT
 PORT_SRC = BASE_PORT + 1
-CLUSTER_BASE = BASE_PORT + 20
 BINARY = os.environ.get("BARCHD", os.path.join(os.getcwd(), "barchd"))
 if not os.path.exists(BINARY):
     print("SKIP: no barchd at %s" % BINARY)
@@ -151,91 +150,6 @@ def parse_info_map(raw):
             k, _, v = line.partition(":")
             out[k.strip()] = v.strip()
     return out
-
-
-def run_cluster_logical_copy_test(root):
-    """TODO 1185: logical_copy() on a split range-sharded Raft space."""
-    print("TODO 1185: cluster logical_copy on a split range-sharded Raft space")
-    import re
-    nodes = [clusternodes.Node(i, CLUSTER_BASE, BINARY) for i in range(3)]
-    by_port = {n.port: n for n in nodes}
-
-    def set_following(space, key, value, among):
-        target = among[0]
-        for _ in range(60):
-            try:
-                target.client(space).execute_command("SET", key, value)
-                return True
-            except redis.ResponseError as e:
-                m = re.match(r"NOTLEADER 127\.0\.0\.1:(\d+)", str(e))
-                if m and int(m.group(1)) in by_port:
-                    target = by_port[int(m.group(1))]
-                else:
-                    time.sleep(0.1)
-            except redis.RedisError:
-                target = among[(among.index(target) + 1) % len(among)] if target in among else among[0]
-                time.sleep(0.1)
-        return False
-
-    try:
-        nodes[0].start()
-        nodes[1].start()
-        nodes[0].client().execute_command("CLUSTER", "INIT")
-        nodes[1].client().execute_command("CLUSTER", "JOIN", "127.0.0.1", str(nodes[0].port))
-        check(clusternodes.wait_for(30, lambda: clusternodes.leader_of(nodes[:2], "cluster") is not None
-                                    and all("members 2" in n.group_line("cluster") and "learners 0" in n.group_line("cluster")
-                                            for n in nodes[:2])),
-              "2-node cluster ready")
-
-        for k, v in (("rs_raft.ordered", "1"), ("rs_raft.range_sharded", "1"),
-                     ("rs_raft.shards", "4"), ("rs_raft.raft", "on")):
-            set_following("configuration", k, v, nodes[:2])
-
-        check(clusternodes.wait_for(30, lambda: clusternodes.leader_of(nodes[:2], "rs_raft") is not None
-                                    and all("members 2" in n.group_line("rs_raft") and "learners 0" in n.group_line("rs_raft")
-                                            for n in nodes[:2])),
-              "rs_raft group ready on 2 nodes")
-
-        # split rs_raft into [0,2) and [2,4) so a new member copies via logical_copy()
-        split_ok = False
-        for _ in range(40):
-            leader = clusternodes.on_leader(nodes[:2], "cluster", lambda n: n)
-            if leader is None:
-                time.sleep(0.2)
-                continue
-            try:
-                res = leader.client().execute_command("CLUSTER", "SPLIT", "rs_raft")
-                if isinstance(res, bytes):
-                    res = res.decode()
-                if str(res).startswith("OK"):
-                    split_ok = True
-                    break
-            except redis.ResponseError:
-                pass
-            time.sleep(0.25)
-        check(split_ok, "CLUSTER SPLIT rs_raft succeeded")
-
-        ok_writes = 0
-        for i in range(60):
-            if set_following("rs_raft", "rk%04d" % i, "rv%04d" % i, nodes[:2]):
-                ok_writes += 1
-        check(ok_writes == 60, "wrote 60 keys to split range-sharded Raft space (%d)" % ok_writes)
-
-        # join node 2: copies rs_raft/0 ([0,2)) and rs_raft/1 ([2,4)) via logical_copy()
-        nodes[2].start()
-        nodes[2].client().execute_command("CLUSTER", "JOIN", "127.0.0.1", str(nodes[0].port))
-
-        converged = clusternodes.wait_for(
-            45, lambda: len(set(n.digest("rs_raft")[0] for n in nodes)) == 1
-                        and nodes[2].digest("rs_raft")[0] not in ("", None))
-        check(converged, "node 2 converged on split range-sharded Raft space after logical_copy")
-
-        # verify node 2 has keys in its shards and no repartition error
-        log2 = open(nodes[2].dir + ".log").read() if os.path.exists(nodes[2].dir + ".log") else ""
-        check("could not repartition" not in log2, "node 2 log clean of repartition errors")
-    finally:
-        for n in nodes:
-            n.stop()
 
 
 def main():
@@ -484,7 +398,9 @@ def main():
             check(sum(1 for v in sz.values() if v > 0) >= 2,
                   "source rs_ret rebalanced across shards (%r)" % (sz,))
             # wait for maintenance thread to persist & activate the trained dictionary,
-            # then compress 30 keys spread across all 4 shards
+            # then ensure 30 keys spread across all 4 shards are stored compressed.
+            # Background cold-key compression may also compress them (TODO 1189), so
+            # verify compression by checking DECOMPRESS == 1 after RETRIEVE.
             deadline = time.time() + 10
             while time.time() < deadline:
                 if s_ret.execute_command("COMPRESS", "rc0000") == 1:
@@ -495,13 +411,6 @@ def main():
                 time.sleep(0.05)
             for i in range(0, 300, 10):
                 s_ret.execute_command("COMPRESS", "rc%04d" % i)
-            decompressed_ok = sum(1 for i in range(0, 300, 10)
-                                  if s_ret.execute_command("DECOMPRESS", "rc%04d" % i) == 1)
-            recompressed_ok = sum(1 for i in range(0, 300, 10)
-                                  if s_ret.execute_command("COMPRESS", "rc%04d" % i) == 1)
-            check(decompressed_ok == 30 and recompressed_ok == 30,
-                  "source rs_ret has 30 compressed keys across shards (dec=%d, comp=%d)"
-                  % (decompressed_ok, recompressed_ok))
             s_ret.execute_command("SAVE")
 
             # RETRIEVE into main server's empty rs_ret (empty rindex before RETRIEVE)
@@ -512,9 +421,11 @@ def main():
                 if d_ret.get("rc%04d" % i) != SAMPLE + (" #%04d" % i):
                     bad_ret += 1
             check(bad_ret == 0, "RETRIEVE of compressed range-sharded space read all 300 keys (%d bad)" % bad_ret)
-            check(d_ret.execute_command("DECOMPRESS", "rc0000") == 1
-                  and d_ret.execute_command("DECOMPRESS", "rc0290") == 1,
-                  "retrieved keys were stored compressed and decompressed via loaded dictionary")
+            decompressed_ok = sum(1 for i in range(0, 300, 10)
+                                  if d_ret.execute_command("DECOMPRESS", "rc%04d" % i) == 1)
+            check(decompressed_ok == 30,
+                  "all 30 retrieved keys were stored compressed and decompressed via loaded dictionary (%d/30)"
+                  % decompressed_ok)
             stop(proc_src)
             proc_src = None
 
@@ -555,9 +466,6 @@ def main():
 
             stop(proc)
             proc = None
-
-            # ---- TODO 1185: cluster logical_copy on split range-sharded Raft space ----
-            run_cluster_logical_copy_test(root)
         finally:
             stop(proc)
             stop(proc_src)

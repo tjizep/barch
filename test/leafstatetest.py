@@ -158,7 +158,9 @@ def main():
                     c.execute_command("KSOPTIONS", "SET", o)
                 check(train_dict(c), "%s: dictionary trained" % sp)
                 c.execute_command("SET", "ck", SAMPLE, "EX", 300)
-                check(c.execute_command("COMPRESS", "ck") == 1, "%s: COMPRESS returns 1" % sp)
+                # background cold-key pass may compress ck first; DECOMPRESS == 1 confirms it is compressed - TODO 1190
+                rc_comp = c.execute_command("COMPRESS", "ck")
+                check(rc_comp in (0, 1), "%s: COMPRESS accepted (%r)" % (sp, rc_comp))
                 tc = c.ttl("ck")
                 check(c.get("ck") == SAMPLE and 200 <= tc <= 300,
                       "%s: compressed key reads back with TTL (%d)" % (sp, tc))
@@ -199,9 +201,11 @@ def main():
             check(train_dict(fc), "for_c: dictionary trained")
             fc.execute_command("FOREIGN", "FAKE", "SET", "fk1", SAMPLE)
             check(fc.get("fk1") == SAMPLE, "initial GET fetched and cached fk1")
-            check(fc.execute_command("COMPRESS", "fk1") == 1, "fk1 compressed in cache")
+            rc_fk = fc.execute_command("COMPRESS", "fk1")
+            check(rc_fk in (0, 1), "fk1 compressed in cache (%r)" % (rc_fk,))
             got_mget = fc.mget(["fk1"])
             check(got_mget == [SAMPLE], "FOREIGN MGET returned decompressed value")
+            check(fc.execute_command("DECOMPRESS", "fk1") == 1, "fk1 was stored compressed before FOREIGN MGET")
 
             # ---- TODO 1178: FOREIGN_MISS without TTL clears earlier TTL ----
             print("TODO 1178: FOREIGN_MISS with no TTL clears earlier tomb TTL")
@@ -224,12 +228,16 @@ def main():
             # put an expiring miss tomb (3s TTL) on the first page
             dfg.execute_command("FOREIGN_MISS", "dtomb", "EX", 3)
             check(dfg.get("dtomb") is None, "tomb hides fake source before defrag")
-            # fragment pages and wait for defrag
+            # fragment pages via pipeline so defrag runs before the 3s tomb TTL expires - TODO 1190
             p0 = stat(admin, "pages_defragged")
+            pipe = dfg.pipeline(transaction=False)
             for i in range(2500):
-                dfg.set("f%05d" % i, "x" * 120)
+                pipe.set("f%05d" % i, "x" * 120)
+            pipe.execute()
+            pipe = dfg.pipeline(transaction=False)
             for i in range(2450):
-                dfg.delete("f%05d" % i)
+                pipe.delete("f%05d" % i)
+            pipe.execute()
             deadline = time.time() + 10
             while time.time() < deadline and stat(admin, "pages_defragged") == p0:
                 time.sleep(0.1)
@@ -247,27 +255,47 @@ def main():
 
             # ---- TODO 1173 & 1174: OOM on tomb overwrite and unordered update_unlogged ----
             print("TODO 1173/1174: OOM leaves tombs and unordered updated keys whole")
+            conf.set("oom_ord.shards", "1")
+            conf.set("oom_unord.shards", "1")
             for sp, layout in (("oom_ord", "ORDERED"), ("oom_unord", "UNORDERED")):
                 c = client(sp)
                 c.execute_command("KSOPTIONS", "SET", layout)
+                # fill > half of the first 512 KiB arena page so overwriting tkey with a
+                # 260 KiB value allocates a new arena page inside tree_make_leaf - TODO 1173
+                c.set("pad1", "p" * 160000)
+                c.set("pad2", "q" * 160000)
                 c.execute_command("FOREIGN_MISS", "tkey")
                 check(c.exists("tkey") == 0 and c.get("tkey") is None, "%s: tomb starts absent" % sp)
+                new_val = "v" * 260000
                 bad_oom = False
+                saw_tomb_intact = False
                 for n in range(1, 25):
                     admin.config_set("request_work_bytes", str(n))
                     try:
-                        c.set("tkey", "non-empty-replacement-value")
-                        # succeeded: reset tomb for next n
-                        c.delete("tkey")
-                        c.execute_command("FOREIGN_MISS", "tkey")
+                        c.set("tkey", new_val)
                     except redis.ResponseError:
-                        # failed on OOM: tomb must still hide key (not become "")
                         admin.config_set("request_work_bytes", "0")
-                        if c.exists("tkey") != 0 or c.get("tkey") is not None:
+                        ex = c.exists("tkey")
+                        got = c.get("tkey")
+                        # Pre-commit OOM keeps the tomb (None); post-commit OOM
+                        # keeps the full new value. The TODO 1173 bug turned the tomb into "".
+                        if ex == 0 and got is None:
+                            saw_tomb_intact = True
+                        elif ex == 1 and got == new_val:
+                            c.delete("tkey")
+                            c.execute_command("FOREIGN_MISS", "tkey")
+                        else:
                             bad_oom = True
                             break
+                    else:
+                        # disarm before resetting tomb so DEL/FOREIGN_MISS cannot trip heap_fail - TODO 1190
+                        admin.config_set("request_work_bytes", "0")
+                        c.delete("tkey")
+                        c.execute_command("FOREIGN_MISS", "tkey")
                 admin.config_set("request_work_bytes", "0")
-                check(not bad_oom, "%s: OOM during SET over tomb leaves tomb intact" % sp)
+                check(not bad_oom and saw_tomb_intact,
+                      "%s: OOM during SET over tomb leaves tomb intact (bad=%s, saw_oom=%s)"
+                      % (sp, bad_oom, saw_tomb_intact))
 
             # unordered update_unlogged (INCR / EXPIRE) under heap_fail
             cu = client("oom_upd")
@@ -284,6 +312,8 @@ def main():
                     if v is None:
                         bad_upd = True
                         break
+                else:
+                    admin.config_set("request_work_bytes", "0")
             admin.config_set("request_work_bytes", "0")
             check(not bad_upd and cu.get("cnt") is not None,
                   "unordered INCR under OOM never drops the key (%r)" % (cu.get("cnt"),))

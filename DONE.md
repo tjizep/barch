@@ -53695,3 +53695,73 @@ repartitions and rebuilds when `!shared` and `rindex.rebuild(with)` returns `fal
 Test: `test/rangeshardaudittest.py` rebalances 300 keys across 4 shards, runs `FLUSHDB`,
 inserts `z9999`, and verifies `INFO SHARD` shows it on shard 0. Passes under ASan+UBSan
 alongside `aofcleartest.py`, `aofrangetest.py`, and `rollbacktest.py`.
+
+## 1133. `TestRangeShardAudit` ran `CLUSTER INIT` on non-cluster builds, overflowed its port block, and raced compression [26-12-2026]
+TODO 1189. `TestRangeShardAudit` (`test/rangeshardaudittest.py`) was registered in `CMakeLists.txt`
+outside `if (BARCH_CLUSTER AND TEST_OD)` with `LABELS "short"`, yet its `main()` called
+`run_cluster_logical_copy_test()` and `CLUSTER INIT`. Every non-cluster CI workflow
+(`ubuntu24`, `ubuntu22`, `fedora`, `arch`, `windows`, `ubuntu24-asan`, `ubuntu24-tsan`,
+`ubuntu24-coverage`) builds with `BARCH_CLUSTER=OFF`, so all eight failed there.
+`CLUSTER_BASE = BASE_PORT + 20` also stepped into the next test's 20-port block, and
+`TODO 1184` asserted `COMPRESS == 1` across 30 keys while the background compression pass
+ran every 25 ms.
+
+Split the cluster test into `test/clusterrangecopytest.py` and registered it as
+`TestClusterRangeLogicalCopy` inside `if (BARCH_CLUSTER AND TEST_OD)` with
+`LABELS "short;cluster"` and its own `scale.port(default=14166)` block. Removed
+`clusternodes` and `CLUSTER_BASE` from `test/rangeshardaudittest.py`, and changed
+`TODO 1184` to verify compression via `DECOMPRESS == 1` on all 30 retrieved keys.
+
+Test: `rangeshardaudittest.py` passed under ASan+UBSan in both CI (`BARCH_COMPRESSION=zstd`,
+`BARCH_USE_AFTER_FREE_CHECK=on`, `BARCH_TEST_SCALE=0.05`) and default modes;
+`clusterrangecopytest.py` passed under ASan+UBSan; `win32/run_tests.py` parses both tests
+with the expected labels.
+
+## 1134. `TestLeafState` failed OOM checks under `use_after_free_check=on` and raced background compression [26-12-2026]
+TODO 1190. In `test/leafstatetest.py`, the `heap_fail` loop for `oom_ord` and `oom_unord`
+left `request_work_bytes` armed after `c.set()` succeeded, so `c.delete()` / `FOREIGN_MISS`
+threw `ResponseError` and tripped the `except` check. In `oom_ord`, overwriting a 4-byte
+key with a 29-byte value on an already-mapped page made zero heap allocations inside
+`tree_make_leaf()`, so pre-commit OOM was not exercised until the page filled. In
+`TODO 1175` and `TODO 1176`, background `compression=zstd` could compress `fk1` or `ck`
+before `COMPRESS` ran and make `COMPRESS` return `0`.
+
+Disarmed `request_work_bytes` to `"0"` in `else:` right after `c.set()` and `cu.incr()`
+succeed, configured 1-shard `oom_ord` / `oom_unord` spaces with two 160 KiB filler keys and
+a 260 KiB replacement value so `tree_make_leaf()` allocates a new page and hits pre-commit
+OOM, verified the tomb stays intact (or holds the full new value on post-commit OOM, never
+`""`), accepted `0` or `1` from `COMPRESS` while asserting `DECOMPRESS == 1`, and
+pipelined the `TODO 1177` defrag keys.
+
+Test: `leafstatetest.py` passed under ASan+UBSan in both CI (`BARCH_COMPRESSION=zstd`,
+`BARCH_USE_AFTER_FREE_CHECK=on`, `BARCH_TEST_SCALE=0.05`) and default modes, with
+`saw_oom=True` on both `oom_ord` and `oom_unord`.
+
+## 1135. Cross-shard `maybe_erase()` race in `foreign.cpp` `finish_fetch()` [26-12-2026]
+TODO 1191. When rebalancing moved a key mid-fetch (`origin && origin != t`),
+`finish_fetch()` in `src/foreign/foreign.cpp` still called `maybe_erase(t, kstr, fl)` under
+`t`'s write latch. `maybe_erase()` reads `fl->resp_pending` and `fl->swig_waiters`, which
+waiters mutate under `origin`'s write latch, creating a TSan data race.
+
+Guarded the in-lambda `maybe_erase(t, kstr, fl)` with `if (!origin || origin == t)` so `fl`
+counters are only touched under `origin`'s write latch.
+
+Test: `ci/thread_safety.sh cmake-build-ubsan`, `rangeshardaudittest.py`, and
+`clusterrangecopytest.py` passed under ASan+UBSan.
+
+## 1136. `logical_allocator::free()` and `shrink()` threw `std::bad_alloc` from `erased.insert()` after mutating `allocated` [26-12-2026]
+TODO 1192. Under `BARCH_USE_AFTER_FREE_CHECK=on` (enabled on ASan and TSan CI),
+`logical_allocator::free()` in `src/logical_allocator.h` decremented `allocated` and cleared
+the check byte before calling `erased.insert(at.address())`. When `erased.insert()` threw
+`std::bad_alloc` under `heap_fail`, `t.size` was not decremented and `remember_free()` did
+not run. Subsequent deletes then dropped `allocated` to `0` while keeping the page alive
+with freed blocks in `emancipated`, causing later allocations to throw
+`use after free - no data allocated`. `shrink()` called `erased.insert()` the same way,
+while `remember_free()` and `note_fragmented()` were already `noexcept`.
+
+Added a `noexcept` `note_erased()` helper in `src/logical_allocator.h` that catches
+`std::bad_alloc` and increments `statistics::free_list_drops`, matching `remember_free()`
+and `note_fragmented()`, and used it in both `free()` and `shrink()`.
+
+Test: `leafstatetest.py` and `heapfailtest.py` passed under ASan+UBSan with
+`BARCH_USE_AFTER_FREE_CHECK=on` and `BARCH_COMPRESSION=zstd`.

@@ -144,7 +144,9 @@ static void finish_fetch(key_space_ptr space, std::string kstr, uint64_t generat
             else
                 fl->settle();
             release_inflight(space, *fl);
-            maybe_erase(t, kstr, fl);
+            // only touch flight counters under the shard that owns `fl` - TODO 1191
+            if (!origin || origin == t)
+                maybe_erase(t, kstr, fl);
             wake = t;
         };
         const auto st = fl->look();

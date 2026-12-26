@@ -3440,8 +3440,8 @@ else()
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
         # range sharding audit: search_leaf route check, bloom on moves, OOM move
         # safety, tomb rebalance/repartition, foreign mid-fetch rebalance, RETRIEVE
-        # dictionary order, cluster logical_copy, ORDERED OFF refusal, KSPACE MERGE,
-        # FLUSHDB route reset - TODO 1179-1188
+        # dictionary order, ORDERED OFF refusal, KSPACE MERGE, FLUSHDB route reset -
+        # TODO 1179-1184, 1186-1189
         add_test(NAME TestRangeShardAudit
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/rangeshardaudittest.py
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -4276,6 +4276,13 @@ if (BARCH_CLUSTER AND TEST_OD)
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusteraudittest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(TestClusterAudit PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+    # cluster logical_copy on a split range-sharded Raft space - TODO 1185, 1189
+    add_test(NAME TestClusterRangeLogicalCopy
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterrangecopytest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterRangeLogicalCopy PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
     # the live split's write fence, and SPLIT again after an unknown answer - TODO 617

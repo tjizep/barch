@@ -783,8 +783,7 @@ public:
                 barch::log({"failure for",main.name,at.address(), at.page(), at.offset()});
                 abort_with("memory erased (double free)");
             }
-            erased.insert(at.address());
-            ++statistics::use_after_free_tracked;
+            note_erased(at.address());
         }
         statistics::add_logical(-(int64_t) size);
         if (ap) ap->owned.logical -= (int64_t) size;
@@ -854,6 +853,15 @@ public:
             ++statistics::free_list_drops;
         }
     }
+    // UAF tracking must not throw mid-free after allocated/check-byte changed - TODO 1192
+    void note_erased(uint64_t addr) noexcept {
+        try {
+            erased.insert(addr);
+            ++statistics::use_after_free_tracked;
+        } catch (const std::bad_alloc&) {
+            ++statistics::free_list_drops;
+        }
+    }
 
     /**
      * Give back the tail of an allocation without moving what is left of it.
@@ -918,8 +926,7 @@ public:
          */
         logical_address tail_at{at.page(), at.offset() + new_total, ap};
         if (test_memory == 1 && opt_check_freed) {
-            erased.insert(tail_at.address());
-            ++statistics::use_after_free_tracked;
+            note_erased(tail_at.address());
         }
         remember_free(tail_at, tail);
         t.fragmentation += tail;

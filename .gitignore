@@ -62,6 +62,8 @@ __pycache__/
 # logs and append only files
 *.aof
 *.log
+*.id
+*.raft
 
 # fetched by examples/browser/setup.sh, not checked in
 examples/browser/app/vue.js

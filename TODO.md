@@ -4608,3 +4608,11 @@
 1187. [Done] `KSPACE MERGE` default path skipped locks and two-arg path raced `depends()` [26-12-2026] Nr 1131 eb075d1
 
 1188. [Done] `clear_space()` kept stale `rindex` boundaries and `refit_routes()` ignored failure [26-12-2026] Nr 1132 eb075d1
+
+1189. [Done] `TestRangeShardAudit` ran `CLUSTER INIT` on non-cluster builds, overflowed its port block, and raced compression [26-12-2026] Nr 1133 dc2a1eb
+
+1190. [Done] `TestLeafState` failed OOM checks under `use_after_free_check=on` and raced background compression [26-12-2026] Nr 1134 dc2a1eb
+
+1191. [Done] Cross-shard `maybe_erase()` race in `foreign.cpp` `finish_fetch()` [26-12-2026] Nr 1135 dc2a1eb
+
+1192. [Done] `logical_allocator::free()` and `shrink()` threw `std::bad_alloc` from `erased.insert()` after mutating `allocated` [26-12-2026] Nr 1136 dc2a1eb

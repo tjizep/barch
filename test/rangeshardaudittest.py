@@ -266,22 +266,31 @@ def main():
             odep = client(PORT, "rs_oom_dep")
             for i in range(60):
                 odep.execute_command("SET", "s%04d" % (i * 3), "dv%04d" % i, "EX", 600)
-            # Sweep small request_work_bytes during KSPACE DEPENDS (triggers rindex.fit -> apply_move)
+            # Sweep small request_work_bytes during KSPACE DEPENDS (triggers rindex.fit -> move_routed)
+            dep_keys = ["s%04d" % (i * 3) for i in range(60)]
+            dep_vals = ["dv%04d" % i for i in range(60)]
             hit_oom = False
             lost_keys = False
             for n in range(1, 30):
                 admin.config_set("request_work_bytes", str(n))
                 try:
                     admin.execute_command("KSPACE", "DEPENDS", "rs_oom_dep", "ON", "rs_oom_src")
-                    admin.config_set("request_work_bytes", "0")
-                    admin.execute_command("KSPACE", "RELEASE", "rs_oom_src", "FROM", "rs_oom_dep")
-                    break
                 except redis.ResponseError:
                     hit_oom = True
                     admin.config_set("request_work_bytes", "0")
-                    if odep.dbsize() != 60:
+                    if admin.execute_command("KSPACE", "DEPENDANTS", "rs_oom_dep") == "rs_oom_src":
+                        admin.execute_command("KSPACE", "RELEASE", "rs_oom_src", "FROM", "rs_oom_dep")
+                    # verify every key by GET rather than DBSIZE (which can race maintenance sweep)
+                    if pipe_get(odep, "rs_oom_dep", dep_keys) != dep_vals:
                         lost_keys = True
                         break
+                else:
+                    admin.config_set("request_work_bytes", "0")
+                    admin.execute_command("KSPACE", "RELEASE", "rs_oom_src", "FROM", "rs_oom_dep")
+                    if pipe_get(odep, "rs_oom_dep", dep_keys) != dep_vals:
+                        lost_keys = True
+                        break
+                    break
             admin.config_set("request_work_bytes", "0")
             # Now complete DEPENDS cleanly and verify all 60 keys + TTLs survived
             admin.execute_command("KSPACE", "DEPENDS", "rs_oom_dep", "ON", "rs_oom_src")

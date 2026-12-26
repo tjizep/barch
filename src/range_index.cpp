@@ -15,8 +15,8 @@
 
 #include "art/iterator.h"
 #include "configuration.h"
+#include "leaf_state.h"
 #include "lzr_log.h"
-#include "statistics.h"
 
 namespace barch {
 
@@ -132,99 +132,6 @@ void range_index::refresh(const heap::vector<shard_ptr>& shards, size_t a, size_
 
 // ---- moving keys --------------------------------------------------------------------
 
-/**
- * take the leaf apart into copies that outlive it.
- *
- * The leaf lives in the source shard's storage and the remove that follows frees it, so
- * everything needed to put it back together has to be copied out first.
- */
-struct moved_key {
-    heap::vector<uint8_t> key{};
-    heap::vector<uint8_t> value{};
-    art::key_options options{};
-    // only fit() moves these: a sweep never runs on a shard with a source - TODO 716
-    bool tomb = false;
-
-    explicit moved_key(const art::leaf* l) : tomb(l->is_tomb()) {
-        l->get_key().to_vector(key);
-        l->get_value().to_vector(value);
-        // the same flags the defragmenter carries when it reinserts a leaf into its own
-        // shard; clear keep_ttl so the moved leaf's expiry always wins - TODO 1181
-        options.set_keep_ttl(false);
-        options.set_expiry(l->expiry_ms());
-        options.set_volatile(l->is_volatile());
-        options.set_compressed(l->is_compressed());
-    }
-    [[nodiscard]] art::value_type k() const { return art::value_type(key); }
-    [[nodiscard]] art::value_type v() const { return art::value_type(value); }
-    [[nodiscard]] size_t bytes() const { return key.size() + value.size(); }
-};
-
-static void count_move() {
-    // a rebalance is not user traffic. Left counted it would show up as a delete and an
-    // insert that no client asked for, and the key count would look like it grew
-    --statistics::insert_ops;
-    --statistics::new_keys_added;
-    --statistics::delete_ops;
-    ++statistics::range_shard_keys_moved;
-}
-
-static void apply_move(const shard_ptr& from, const shard_ptr& to, const moved_key& m) {
-    auto fc = [](const art::node_ptr&) -> void {};
-    // insert into `to` before removing from `from`, so OOM leaves the key intact - TODO 1181
-    if (m.tomb)
-        to->tree_insert_tomb(m.options, m.k());
-    else
-        to->tree_insert(m.options, m.k(), m.v(), true, fc);
-    from->tree_remove(m.k(), fc);
-    count_move();
-}
-
-/**
- * move up to `count` keys off one end of `from` into `to`.
- *
- * Both shards must already be write locked by the caller. Taking the extreme key each
- * time is what keeps the partition whole: the top of a shard is the only key that can
- * cross into the shard above without any key overtaking another.
- *
- * Keys going up come off the top largest first. Inserted that way, the shard above
- * lays its new leaves down in descending order, and a read in key order runs about
- * twice as slow over them - TODO 964. So they are gathered backwards without removing
- * from `from` first, then inserted ascending into `to` and removed from `from` one by
- * one after each insert succeeds (TODO 1181). Cached-miss tombs move too (TODO 1182).
- */
-static void move_keys(const shard_ptr& from, const shard_ptr& to, size_t count,
-                      bool from_top, size_t& moved) {
-    if (!from_top) {
-        for (; moved < count; ) {
-            auto n = from->raw_minimum();
-            if (!n.is_leaf) break;
-            const art::leaf* l = n.const_leaf();
-            if (!l) break;
-            apply_move(from, to, moved_key(l));
-            ++moved;
-        }
-        return;
-    }
-    while (moved < count) {
-        heap::vector<moved_key> batch;
-        size_t bytes = 0;
-        art::raw_iterator it(from);
-        if (!it.last()) break;
-        for (; it.ok() && moved + batch.size() < count && bytes < repartition_batch_bytes; it.previous()) {
-            const art::leaf* l = it.l();
-            if (!l) break;
-            batch.emplace_back(l);
-            bytes += batch.back().bytes();
-        }
-        if (batch.empty()) break;
-        for (auto m = batch.rbegin(); m != batch.rend(); ++m) {
-            apply_move(from, to, *m);
-            ++moved;
-        }
-    }
-}
-
 // ---- the sweep ----------------------------------------------------------------------
 
 /**
@@ -330,7 +237,8 @@ range_index::sweep_result range_index::sweep(const heap::vector<shard_ptr>& shar
                         if (moved) self->refresh(shards, lo, hi);
                     }
                 } sync{this, shards, lo, hi, moved};
-                move_keys(shards[cur], shards[other], take, up, moved);
+                leaf_state::move_from_end(shards[cur], shards[other], take, up,
+                                          repartition_batch_bytes, moved);
             }
             // the locks are dropped here on purpose: a sweep with a lot to do would
             // otherwise hold two shards still for all of it
@@ -409,30 +317,9 @@ size_t range_index::repartition(const heap::vector<shard_ptr>& shards) {
     auto t = get();
     size_t moved = 0;
     for (size_t s = 0; s < n; ++s) {
-        // drain in batches: a pass collects what is in the wrong place until it is
-        // holding enough bytes, then applies those moves and starts again. Iterating a
-        // tree while removing from it is not safe, and holding a copy of every misplaced
-        // key at once would be the whole shard
-        for (;;) {
-            heap::vector<moved_key> batch;
-            size_t bytes = 0;
-            auto first = shard_minimum(shards[s]);
-            if (first.empty()) break;
-            for (art::raw_iterator i(shards[s], first); i.ok(); i.next()) {
-                const art::leaf* l = i.l();
-                // move cached-miss tombs too so shards stay partitioned - TODO 1182
-                if (!l) continue;
-                if (route(*t, l->get_key()) == s) continue;
-                batch.emplace_back(l);
-                bytes += batch.back().bytes();
-                if (bytes >= repartition_batch_bytes) break;
-            }
-            if (batch.empty()) break;
-            for (const auto& m : batch) {
-                apply_move(shards[s], shards[route(*t, m.k())], m);
-                ++moved;
-            }
-        }
+        moved += leaf_state::move_routed(shards, s,
+                                         [&t](art::value_type k) { return route(*t, k); },
+                                         repartition_batch_bytes);
     }
     rebuild(shards);
     return moved;
@@ -453,28 +340,9 @@ size_t range_index::fit(const heap::vector<shard_ptr>& shards, const table_ptr& 
     }
     size_t moved = 0;
     for (size_t s = 0; s < n; ++s) {
-        // in batches, as repartition does. Tombstones go too: one left behind in the
-        // wrong shard stops hiding its key, and the source's copy reads through again
-        for (;;) {
-            heap::vector<moved_key> batch;
-            size_t bytes = 0;
-            // from below every stored key - the lowest tag is 1 - rather than from
-            // the shard's minimum, which reads through to its source and could start
-            // the walk above keys only this shard has
-            static const char floor[2] = {1, 0};
-            for (art::raw_iterator i(shards[s], art::value_type{floor, 2}); i.ok(); i.next()) {
-                const art::leaf* l = i.l();
-                if (!l || route(*t, l->get_key()) == s) continue;
-                batch.emplace_back(l);
-                bytes += batch.back().bytes();
-                if (bytes >= repartition_batch_bytes) break;
-            }
-            if (batch.empty()) break;
-            for (const auto& m : batch) {
-                apply_move(shards[s], shards[route(*t, m.k())], m);
-                ++moved;
-            }
-        }
+        moved += leaf_state::move_routed(shards, s,
+                                         [&t](art::value_type k) { return route(*t, k); },
+                                         repartition_batch_bytes);
     }
     // publish only once every shard fits `t`: if a move throws OOM partway, a retry
     // still sees rindex.get() != t and finishes moving the rest - TODO 1181

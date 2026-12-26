@@ -4616,3 +4616,7 @@
 1191. [Done] Cross-shard `maybe_erase()` race in `foreign.cpp` `finish_fetch()` [26-12-2026] Nr 1135 dc2a1eb
 
 1192. [Done] `logical_allocator::free()` and `shrink()` threw `std::bad_alloc` from `erased.insert()` after mutating `allocated` [26-12-2026] Nr 1136 dc2a1eb
+
+1193. [Done] `TestRangeShedOrder` regressed downward steps when `move_keys()` removed ascending [26-12-2026] Nr 1137 86471c6
+
+1194. [Done] Centralize same-space leaf copying and moves in `art::leaf::to_vector()` and `barch::leaf_state` [26-12-2026] Nr 1138 86471c6

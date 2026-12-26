@@ -53765,3 +53765,45 @@ and `note_fragmented()`, and used it in both `free()` and `shrink()`.
 
 Test: `leafstatetest.py` and `heapfailtest.py` passed under ASan+UBSan with
 `BARCH_USE_AFTER_FREE_CHECK=on` and `BARCH_COMPRESSION=zstd`.
+
+## 1137. `TestRangeShedOrder` regressed downward steps when `move_keys()` removed ascending [26-12-2026]
+TODO 1193. After TODO 1181, `move_keys(..., from_top=true)` in `src/range_index.cpp`
+called `apply_move()` in ascending key order. That removed keys from `from` ascending
+instead of descending, reversing `from`'s LIFO free list so the next ascending shed into
+`from` reused higher addresses before lower ones. `TestRangeShedOrder` then stepped down
+on 1370 of 3999 keys (limit 800) and failed on the four non-sanitizer Linux CI builds
+(`Ubuntu 24.04`, `Ubuntu 22.04`, `Fedora`, `Arch`).
+
+Extracted `insert_moved(to, m)` so tomb-vs-live insert logic stays in one helper shared by
+`apply_move()` and `move_keys()`. In `move_keys(..., from_top=true)`, the batch is now
+inserted ascending into `to` first (rolling back `to` if any insert throws so `from` and
+`to` stay whole and partitioned on OOM), then removed from `from` in descending key order.
+
+Test: compiled and ran `test/rangeshedordertest.cpp` against `liblbarch.so` (317 of 3999
+downward steps, 0 wrong, passed) and re-ran `test/rangeshardaudittest.py` under ASan+UBSan
+(passed).
+
+## 1138. Centralize same-space leaf copying and moves in `art::leaf::to_vector()` and `barch::leaf_state` [26-12-2026]
+TODO 1194. `src/range_index.cpp` held its own `moved_key` struct that unpacked `is_tomb()`,
+`expiry_ms()`, `is_volatile()`, and `is_compressed()` outside `src/shard.cpp` using two
+heap vectors per key. `defrag_page()` and `shard::refile_hashed_containers()` in
+`src/shard.cpp` each duplicated the same flag-unpacking and reinsert branches.
+
+Added `copy_to()`, `to_vector()`, `append_to()`, and `from_bytes()` on `art::leaf` in
+`src/art/nodes.h` (single `memcpy` of `byte_size()` bytes, with
+`static_assert(alignof(leaf) == 1)`). Added `barch::leaf_batch` (one flat byte buffer plus
+an offset table per batch) and `barch::leaf_state` (`reinsert`, `move_from_end`,
+`move_routed`) in `src/leaf_state.h`, implemented in `src/shard.cpp`.
+
+Removed `moved_key`, `count_move`, `insert_moved`, `apply_move`, and `move_keys` from
+`src/range_index.cpp` (-161 lines), leaving `range_index.cpp` free of leaf-state flags and
+tree mutation calls. Routed `defrag_page()` and `shard::refile_hashed_containers()` through
+`leaf_state::reinsert()` and `copy_to()`. Added `dst->tree_remove()` rollback if
+`src->tree_remove()` throws OOM during `move_routed()` or bottom `move_from_end()`. Also
+switched `TODO 1181` in `test/rangeshardaudittest.py` from `DBSIZE` (which can race
+maintenance `sweep()` across shards) to pipelined `GET` over all 60 keys.
+
+Test: `TestRangeShedOrder` (`324 of 3999` downward steps, 0 wrong), 5 consecutive runs of
+`rangeshardaudittest.py`, `clusterrangecopytest.py`, `leafstatetest.py`,
+`oldhashedfieldstest.py`, `rangedependstest.py`, `rangeroutingtest.py`, and
+`ci/thread_safety.sh` all passed under ASan+UBSan.

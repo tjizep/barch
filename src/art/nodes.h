@@ -1315,6 +1315,35 @@ namespace art {
             return r;
         }
 
+        // Copy this leaf's raw bytes into `out` (one memcpy, reuses capacity) - TODO 1194.
+        template<class TV>
+        void copy_to(TV& out) const {
+            const size_t n = byte_size();
+            out.resize(n);
+            std::memcpy(out.data(), this, n);
+        }
+
+        // Copy this leaf's raw bytes into a new vector (one alloc, one memcpy) - TODO 1194.
+        [[nodiscard]] heap::vector<uint8_t> to_vector() const {
+            heap::vector<uint8_t> out;
+            copy_to(out);
+            return out;
+        }
+
+        // Append this leaf's raw bytes to a flat batch buffer and return its byte offset - TODO 1194.
+        template<class TV>
+        size_t append_to(TV& buf) const {
+            const size_t off = buf.size();
+            const size_t n = byte_size();
+            buf.resize(off + n);
+            std::memcpy(buf.data() + off, this, n);
+            return off;
+        }
+
+        [[nodiscard]] static const leaf* from_bytes(const uint8_t* p) {
+            return reinterpret_cast<const leaf*>(p);
+        }
+
          operator const art::key_options() const {
             key_options opts;
             opts.set_expiry(this->expiry_ms());
@@ -1324,6 +1353,7 @@ namespace art {
     };
     // pages are byte-copied and loaded from disk, then read as leaves - TODO 885
     static_assert(std::is_trivially_copyable_v<leaf>, "a leaf has to survive a memcpy");
+    static_assert(alignof(leaf) == 1, "leaves sit at arbitrary byte offsets in flat buffers");
 
 
     template<typename T>

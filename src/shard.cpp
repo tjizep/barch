@@ -29,7 +29,9 @@
 #include "save_view_core.h"
 #include "eviction_core.h"
 #include "drop_core.h"
+#include "art/iterator.h"
 #include "plain_value.h"
+#include "leaf_state.h"
 #include "scratch_container.h"
 
 static thread_local std::mt19937 gen{std::random_device{}()};
@@ -4121,33 +4123,147 @@ void barch::shard::load_hash() {
  * stays a tomb. When the tree has the same key too, the tree's copy stays:
  * every write since TODO 1130 goes to the tree, so it is the newer one.
  */
-void barch::shard::refile_hashed_containers(const scratch::set<std::string>& keys) {
+static void count_range_move() {
+    // a rebalance is not user traffic. Left counted it would show up as a delete and an
+    // insert that no client asked for, and the key count would look like it grew
+    --statistics::insert_ops;
+    --statistics::new_keys_added;
+    --statistics::delete_ops;
+    ++statistics::range_shard_keys_moved;
+}
+
+void barch::leaf_state::reinsert(shard& dst, const art::leaf& l, bool keep_hash_placement) {
     auto fc = [](const node_ptr&) {};
+    key_options options;
+    options.set_keep_ttl(false);
+    options.set_expiry(l.expiry_ms());
+    options.set_volatile(l.is_volatile());
+    const bool in_hash = keep_hash_placement && l.is_hashed();
+    if (l.is_tomb()) {
+        dst.insert_tomb(options, l.get_key(), in_hash);
+        return;
+    }
+    options.set_compressed(l.is_compressed());
+    if (in_hash)
+        dst.hash_insert(options, l.get_key(), l.get_value(), true, fc);
+    else
+        dst.tree_insert(options, l.get_key(), l.get_value(), true, fc);
+}
+
+void barch::leaf_state::move_from_end(const shard_ptr& from, const shard_ptr& to,
+                                      size_t count, bool from_top,
+                                      size_t batch_bytes, size_t& moved) {
+    auto* src = static_cast<shard*>(from.get());
+    auto* dst = static_cast<shard*>(to.get());
+    auto fc = [](const node_ptr&) {};
+    if (!from_top) {
+        heap::vector<uint8_t> raw;
+        while (moved < count) {
+            auto n = art::minimum(src);
+            if (!n.is_leaf) break;
+            const leaf* l = n.const_leaf();
+            if (!l) break;
+            l->copy_to(raw);
+            const leaf* copy = leaf::from_bytes(raw.data());
+            reinsert(*dst, *copy, false);
+            try {
+                src->tree_remove(copy->get_key(), fc);
+            } catch (...) {
+                try { dst->tree_remove(copy->get_key(), fc); } catch (...) {}
+                throw;
+            }
+            count_range_move();
+            ++moved;
+        }
+        return;
+    }
+    leaf_batch batch;
+    while (moved < count) {
+        batch.clear();
+        art::raw_iterator it(from);
+        if (!it.last()) break;
+        for (; it.ok() && moved + batch.count() < count && batch.byte_size() < batch_bytes; it.previous()) {
+            const leaf* l = it.l();
+            if (!l) break;
+            batch.push(l);
+        }
+        if (batch.empty()) break;
+        size_t inserted = 0;
+        try {
+            for (size_t i = batch.count(); i-- > 0; ) {
+                reinsert(*dst, *batch.at(i), false);
+                ++inserted;
+            }
+        } catch (...) {
+            for (size_t i = 0; i < inserted; ++i)
+                dst->tree_remove(batch.at(batch.count() - 1 - i)->get_key(), fc);
+            throw;
+        }
+        for (size_t i = 0; i < batch.count(); ++i) {
+            src->tree_remove(batch.at(i)->get_key(), fc);
+            count_range_move();
+            ++moved;
+        }
+    }
+}
+
+size_t barch::leaf_state::move_routed(const heap::vector<shard_ptr>& shards,
+                                      size_t from_index,
+                                      const std::function<size_t(art::value_type)>& dest_of,
+                                      size_t batch_bytes) {
+    auto* src = static_cast<shard*>(shards[from_index].get());
+    auto fc = [](const node_ptr&) {};
+    size_t moved = 0;
+    leaf_batch batch;
+    heap::vector<size_t> dests;
+    for (;;) {
+        batch.clear();
+        dests.clear();
+        // src's own minimum (ignoring pull sources) so DEPENDS dependants walk all own leaves
+        auto first = art::minimum(src);
+        if (!first.is_leaf) break;
+        for (art::raw_iterator i(shards[from_index], first.cl()->get_key()); i.ok(); i.next()) {
+            const leaf* l = i.l();
+            if (!l) continue;
+            const size_t dst_idx = dest_of(l->get_key());
+            if (dst_idx == from_index) continue;
+            batch.push(l);
+            dests.push_back(dst_idx);
+            if (batch.byte_size() >= batch_bytes) break;
+        }
+        if (batch.empty()) break;
+        for (size_t k = 0; k < batch.count(); ++k) {
+            const leaf* copy = batch.at(k);
+            auto* dst = static_cast<shard*>(shards[dests[k]].get());
+            reinsert(*dst, *copy, false);
+            try {
+                src->tree_remove(copy->get_key(), fc);
+            } catch (...) {
+                try { dst->tree_remove(copy->get_key(), fc); } catch (...) {}
+                throw;
+            }
+            count_range_move();
+            ++moved;
+        }
+    }
+    return moved;
+}
+
+void barch::shard::refile_hashed_containers(const scratch::set<std::string>& keys) {
     size_t moved = 0, dropped = 0;
-    std::string value;
+    heap::vector<uint8_t> raw;
     for (const auto& k : keys) {
         const value_type key{k};
         auto i = h.find(key_query{key});
         if (i == h.end()) continue;
         const leaf* l = i->node(this).cl();
-        const bool tomb = l->is_tomb();
-        key_options options;
-        options.set_keep_ttl(false);
-        options.set_expiry(l->expiry_ms());
-        options.set_volatile(l->is_volatile());
-        options.set_compressed(l->is_compressed());
-        const auto v = l->get_value();
-        value.assign(v.chars(), v.size);
+        l->copy_to(raw);
         evict(l);       // takes it off the hash and the tomb count, and frees it
         if (!art::find(this, key).null()) {
             ++dropped;
             continue;
         }
-        if (tomb) {
-            tree_insert_tomb(options, key);
-        } else {
-            tree_insert(options, key, value_type{value}, true, fc);
-        }
+        leaf_state::reinsert(*this, *leaf::from_bytes(raw.data()), false);
         // a move, not a write
         --statistics::insert_ops;
         --statistics::new_keys_added;
@@ -4185,37 +4301,12 @@ static void erase_page(const barch::shard_ptr& shard, const std::pair<heap::buff
 }
 // the concrete shard, not the interface: a tombstone's count lives on the tree - TODO 364
 static void defrag_page(barch::shard* shard, const std::pair<heap::buffer<uint8_t>, size_t>& page) {
-    auto fc = [](const node_ptr & unused(n)) -> void {
-    };
-    page_iterator(page.first, page.second, [&fc,shard](const leaf *l, uint32_t ) {
-        // preserve expiry and volatile flags for tombs too (cached misses carry a TTL) - TODO 1177
-        key_options options;
-        options.set_keep_ttl(false);
-        options.set_expiry(l->expiry_ms());
-        options.set_volatile(l->is_volatile());
-        if (l->is_tomb()) {
-            const bool in_hash = l->is_hashed();
-            size_t c1 = shard->get_tree_size();
-            shard->insert_tomb(options, l->get_key(), in_hash);
-            if (!in_hash && c1 + 1 != shard->get_tree_size())
-                abort_with("tombstone not added");
-            --statistics::insert_ops;
-            --statistics::new_keys_added;
-            return true;
-        }
-        options.set_compressed(l->is_compressed());
-        if (l->is_hashed()) {
-            shard->hash_insert(options, l->get_key(), l->get_value(), true, fc);
-            --statistics::insert_ops;
-            --statistics::new_keys_added;
-            return true;
-        }
-        size_t c1 = shard->get_tree_size();
-        auto v = l->get_value();
-        // TODO: one day add compression here
-        shard->tree_insert(options, l->get_key(), v, true, fc);
-        if (c1 + 1 != shard->get_tree_size()) {
-            abort_with("key not added");
+    page_iterator(page.first, page.second, [shard](const leaf *l, uint32_t ) {
+        const bool expect_tree = !l->is_hashed();
+        const size_t c1 = shard->get_tree_size();
+        barch::leaf_state::reinsert(*shard, *l, true);
+        if (expect_tree && c1 + 1 != shard->get_tree_size()) {
+            abort_with(l->is_tomb() ? "tombstone not added" : "key not added");
         }
         --statistics::insert_ops;
         --statistics::new_keys_added;

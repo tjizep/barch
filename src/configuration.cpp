@@ -155,7 +155,6 @@ struct config_state {
     heap::string raft_shards{"128"};
     heap::string raft_tls{"off"};
     heap::string server_binding{};
-    heap::string static_bloom_filter{};
     heap::vector<std::string> valid_evictions = {
         "volatile-lru", "allkeys-lru", "volatile-lfu", "allkeys-lfu", "volatile-random", "allkeys-random",
         "volatile-ttl", "none", "no", "nil", "null"
@@ -1290,46 +1289,6 @@ static int SetExternalHost(const char *unused_arg, ValkeyModuleString *val, void
 static int ApplyExternalHost(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModuleString **unused_arg) {
     return VALKEYMODULE_OK;
 }
-// ===========================================================================================================
-static ValkeyModuleString *GetStaticBloomFilter(const char *unused_arg, void *unused_arg) {
-    std::lock_guard lock(state().config_mutex);
-    return ValkeyModule_CreateString(nullptr, state().static_bloom_filter.c_str(), state().static_bloom_filter.length());
-}
-
-static int SetStaticBloomFilter(const std::string& valu) {
-    std::lock_guard lock(state().config_mutex);
-    if (valu.empty()) {
-        return VALKEYMODULE_ERR;
-    }
-    std::string val = valu;
-    std::transform(val.begin(), val.end(), val.begin(),::tolower);
-
-    if (!check_type(val, state().valid_on_off)) {
-        return VALKEYMODULE_ERR;
-    }
-
-    state().static_bloom_filter = val;
-    cfg().static_bloom_filter = is_on(state().static_bloom_filter.c_str());
-
-    return VALKEYMODULE_OK;
-}
-static int SetStaticBloomFilter(const char *unused_arg, ValkeyModuleString *val, void *unused_arg,
-                          ValkeyModuleString **unused_arg) {
-    std::string s = ValkeyModule_StringPtrLen(val, nullptr);
-    return SetStaticBloomFilter(s);
-}
-
-static int ApplyStaticBloomFilter(ValkeyModuleCtx *unused_arg, void *unused_arg, ValkeyModuleString **unused_arg) {
-    barch::all_shards([](auto& shard) {
-        storage_release l(shard);
-        // not published until load_bloom has put every key in: a reader that asks the
-        // filter without the latch must not be told an existing key is absent - TODO 581
-        shard->create_bloom(cfg().static_bloom_filter, false);
-        shard->load_bloom();
-    });
-    return VALKEYMODULE_OK;
-}
-
 // ===========================================================================================================
 static ValkeyModuleString *GetListenPort(const char *unused_arg, void *unused_arg) {
     std::lock_guard lock(state().config_mutex);
@@ -2738,11 +2697,6 @@ int barch::register_valkey_configuration(ValkeyModuleCtx *ctx) {
                                              GetUseAfterFreeCheck, SetUseAfterFreeCheck,
                                              ApplyUseAfterFreeCheck, nullptr);
 
-
-    ret |= ValkeyModule_RegisterStringConfig(ctx, "static_bloom_filter", "no", VALKEYMODULE_CONFIG_DEFAULT,
-                                         GetStaticBloomFilter, SetStaticBloomFilter,
-                                         ApplyStaticBloomFilter, nullptr);
-
     ret |= ValkeyModule_RegisterStringConfig(ctx, "listen_port", "12145", VALKEYMODULE_CONFIG_DEFAULT,
                                              GetListenPort, SetListenPort,
                                              ApplyListenPort, nullptr);
@@ -3219,12 +3173,6 @@ int barch::set_configuration_value(const std::string& name, const std::string &v
         return SetMaxModificationsBeforeSave(val);
     } else if (name == "external_host") {
         return SetExternalHost(val);
-    } else if (name == "static_bloom_filter") {
-        auto r = SetStaticBloomFilter(val);
-        if ( VALKEYMODULE_OK == r) {
-            return ApplyStaticBloomFilter(nullptr, nullptr, nullptr);
-        }
-        return r;
     } else if (name == "rpc_max_buffer") {
         return SetRPCMaxBuffer(val);
     } else if (name == "rpc_query_buffer_limit") {
@@ -3574,11 +3522,6 @@ std::string barch::get_eviction_policy() {
     //std::lock_guard lock(state().config_mutex);
     return state().eviction_type.c_str();
 }
-
-bool barch::get_static_bloom_filter() {
-    return cfg().static_bloom_filter;
-}
-
 
 bool barch::get_use_minimum_threads() {
     return cfg().use_minimum_threads;
@@ -4096,7 +4039,7 @@ const std::vector<std::string>& barch::configuration_names() {
         "functions_dir", "functions_sync_ms", "functions_git_pull", "functions_git_branch",
         "functions_git_commit", "functions_git_ssh_key", "checkpoint_key",
         "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file", "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "rpc_timeout_s", "save_interval",
-        "server_binding", "server_port", "static_bloom_filter",
+        "server_binding", "server_port",
         "tls_pem_certificate_chain_file", "tls_private_key_file", "tls_tmp_dh_file",
         "traffic_capture", "traffic_file", "traffic_headers", "traffic_max_bytes",
         "use_after_free_check"
@@ -4187,7 +4130,6 @@ static bool get_native_configuration_value(const std::string& name, std::string&
     else if (name == "cluster_secret")              value = c.cluster_secret.empty() ? "off" : "(set)";
     else if (name == "raft_tls")                    value = cfg_bool(c.raft_tls);
     else if (name == "raft_tls_ca_file")            value = c.raft_tls_ca_file;
-    else if (name == "static_bloom_filter")         value = cfg_bool(c.static_bloom_filter);
     else if (name == "tls_pem_certificate_chain_file") value = c.tls_pem_certificate_chain_file;
     else if (name == "tls_private_key_file")        value = c.tls_private_key_file;
     else if (name == "tls_tmp_dh_file")             value = c.tls_tmp_dh_file;

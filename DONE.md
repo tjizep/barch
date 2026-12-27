@@ -53924,3 +53924,26 @@ and unordered spaces. `leafstatetest.py`, `rangeshardaudittest.py`, `heapfailtes
 `oldhashedfieldstest.py`, `clustertxreadtest.py`, `clustertxwalktest.py`,
 `clusterrangecopytest.py`, `clusteraudittest.py`, `clustersplitlivetest.py`,
 `TestRangeShedOrder` (`318 of 3999` downward steps), and `ci/thread_safety.sh` all passed.
+
+## 1143. Remove the per-shard static bloom filter (`static_bloom_filter`) [27-12-2026]
+TODO 1199. The per-shard static bloom filter was off by default, allocated 512 KiB per
+shard when enabled, never cleared bits on delete, added little over in-memory hash and ART
+misses, and had caused repeated routing and concurrency bugs (seqlock races, `DEPENDS`
+bypass, moving-route checks, and missing `add_bloom()` on range moves).
+
+Removed `static_bloom_size` (`src/constants.h`), the bloom bitset and seqlock helpers
+(`src/abstract_shard.h`), `load_bloom()` and all `add_bloom()` / `create_bloom()` calls
+(`src/shard.h`, `src/shard.cpp`), all six hot-path `is_bloom()` checks
+(`src/sharded_store.h`, `src/sharded_store.cpp`), the `static_bloom_filter` config
+variable (`src/configuration.h`, `src/configuration.cpp`), and the listener startup call
+(`src/rpc/server.cpp`).
+
+Removed `test/bloomtoggletest.py` and its `TestBloomToggle` entries in `CMakeLists.txt`.
+Updated `test/configtest.py`, `test/barchdtest.py` (switched its listener-start log count
+from `"setting static_bloom_filter"` to `"starting session collector thread"`),
+`test/foreigntest.py`, and `test/rangeshardaudittest.py`.
+
+Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `test/barchdtest.py`,
+`test/rangeshardaudittest.py`, `test/leafstatetest.py`, `test/heapfailtest.py`,
+`CONFIG GET *` check against `test/configtest.py`, foreign cached-miss check, and
+`win32/run_tests.py --list` all passed.

@@ -111,7 +111,6 @@ namespace barch {
         uint64_t min_compressed_size {64};
         bool ordered_keys{true};
         bool hybrid_keys{true};
-        bool static_bloom_filter{false};
         bool active_defrag{true};
         bool evict_volatile_lru{false};
         bool evict_allkeys_lru{false};
@@ -324,7 +323,6 @@ namespace barch {
 
     bool get_hybrid_keys();
 
-    bool get_static_bloom_filter();
     /**
      * Where an arena maps its pages from. Empty is anonymous memory, which is what
      * it was before there was a choice - see TODO 239.

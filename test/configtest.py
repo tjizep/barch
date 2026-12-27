@@ -40,7 +40,7 @@ EXPECTED = {
     "functions_git_commit", "functions_git_ssh_key", "checkpoint_key",
     "pre_evict_thresh", "raft_port", "raft_shards", "raft_snapshot_entries", "raft_tls", "raft_tls_ca_file",
     "rpc_client_max_wait_ms", "rpc_max_buffer", "rpc_query_buffer_limit", "rpc_timeout_s", "save_interval",
-    "server_binding", "server_port", "static_bloom_filter",
+    "server_binding", "server_port",
     "tls_pem_certificate_chain_file", "tls_private_key_file", "tls_tmp_dh_file",
     "traffic_capture", "traffic_file", "traffic_headers", "traffic_max_bytes",
     "use_after_free_check",
@@ -181,7 +181,6 @@ NEW_VALUE = {
     # read/connect timeout on an idle RPC stream - TODO 1063
     "rpc_timeout_s": "45",
     "save_interval": "600000",
-    "static_bloom_filter": "off",
     "tls_pem_certificate_chain_file": "other.crt",
     "tls_private_key_file": "other.key",
     "tls_tmp_dh_file": "other.dh",

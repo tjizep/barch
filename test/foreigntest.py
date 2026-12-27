@@ -340,16 +340,15 @@ assert r.get("ghost") is None
 assert r.exists("ghost") == 0
 assert r.ttl("ghost") == -2
 
-# --- bloom on: second GET of a cached miss still does not query ------------------
-r.execute_command("CONFIG", "SET", "static_bloom_filter", "yes")
-conf.set("fx_bloom.foreign", "fake")
+# --- second GET of a cached miss still does not query ----------------------------
+conf.set("fx_miss2.foreign", "fake")
 conf.save()
-option(r, "fx_bloom", "FOREIGN")
+option(r, "fx_miss2", "FOREIGN")
 fake(r, "RESET")
 assert r.get("miss") is None
 assert fake(r, "QUERIES") == 1
 assert r.get("miss") is None
-assert fake(r, "QUERIES") == 1, "cached miss with bloom on must not query again"
+assert fake(r, "QUERIES") == 1, "cached miss must not query again"
 
 # --- DEL during a delayed fetch discards the fill --------------------------------
 conf.set("fx_del.foreign", "fake")

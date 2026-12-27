@@ -2220,13 +2220,6 @@ else()
         set_tests_properties(TestBarchdSocket PROPERTIES ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
-        # the static bloom filter turned on and off under readers - TODO 581
-        add_test(NAME TestBloomToggle
-                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/bloomtoggletest.py
-                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-        set_tests_properties(TestBloomToggle PROPERTIES ENVIRONMENT
-                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
-
         # package.luau: a repository that says how it is installed - TODO 582
         add_test(NAME TestPackage
                 COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/packagetest.py
@@ -3438,7 +3431,7 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestLeafState PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
-        # range sharding audit: search_leaf route check, bloom on moves, OOM move
+        # range sharding audit: search_leaf route check, OOM move
         # safety, tomb rebalance/repartition, foreign mid-fetch rebalance, RETRIEVE
         # dictionary order, ORDERED OFF refusal, KSPACE MERGE, FLUSHDB route reset -
         # TODO 1179-1184, 1186-1189
@@ -4058,8 +4051,6 @@ else()
                 TestVecBits
                 # a slice that ends inside a script's own coroutine - TODO 875
                 TestLuauCoroSlice
-                # the bloom filter toggled under readers - TODO 581
-                TestBloomToggle
                 # package.luau applied by the function sync - TODO 582
                 TestPackage
                 # the poller's interval, and syncs one at a time - TODO 583

@@ -4629,4 +4629,7 @@
 
 1198. [Done] Centralize remaining leaf-state queries, decoded reads, expiry/compress transitions, and record/hash encoding in `barch::leaf_state` and rename `leaf::get_value()` to `raw_value()` [27-12-2026] Nr 1142 334cbe8
 
+1199. [Done] Remove the per-shard static bloom filter (`static_bloom_filter`) [27-12-2026] Nr 1143 ac4fbf0
+
+
 

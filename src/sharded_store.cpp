@@ -48,9 +48,9 @@ static shard_ptr route_locked(const sharded_store& store, art::value_type key,
                               std::optional<Lock>& held, shard_ptr first = {}) {
     for (;;) {
         // through shard_for rather than the key space, because that is the routing
-        // primitive the class is meant to be specialised on. A read that already
-        // looked the shard up for its bloom check hands it in, so the key is
-        // routed once and not twice - TODO 848. route_moved below still checks it
+        // primitive the class is meant to be specialised on. A caller that already
+        // looked up the shard hands it in so the key is routed once - TODO 848.
+        // route_moved below still checks it.
         auto t = first ? std::move(first) : store.shard_for(key);
         if (!t) return t;
         // a script's explicit lock is already holding this shard, so taking it again
@@ -394,26 +394,10 @@ bool sharded_store::search(art::value_type key, const node_cb& cb) const {
 }
 
 bool sharded_store::search(art::value_type key, uint64_t kh, shard_ptr t, const node_cb& cb) const {
-    // a shard with sources cannot answer from its own bloom filter alone, because the
-    // key may only exist upstream
-    auto ruled_out = [&key](const shard_ptr& t) {
-        return !t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key);
-    };
     if (!t) return false;
-
-    const bool moves = spc->routes_move();
-    // where routing cannot move a key the filter is worth reading before taking the
-    // lock, because a miss saves the lock entirely. Where it can, a filter read off the
-    // shard that used to own the key says nothing, so it waits until the route is settled
-    if (!moves && ruled_out(t)) {
-        return false;
-    }
     std::optional<read_lock> release;
     t = route_locked<read_lock>(*this, key, release, std::move(t));
     if (!t) return false;
-    if (moves && ruled_out(t)) {
-        return false;
-    }
     auto r = t->search(key, kh);
     if (!leaf_state::is_live(r)) {
         return false;
@@ -427,8 +411,6 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
     // a moving route is checked again under the lock, and that path owns its shard
     if (spc->routes_move())
         return search(key, kh, shard_for(key, kh), cb);
-    if (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key))
-        return false;
     std::optional<ref_read_lock> release;
     if (!shard_already_held(spc.get(), t))
         release.emplace(t);
@@ -443,20 +425,15 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
 bool sharded_store::search_leaf(art::value_type key, uint64_t kh, shard_ref t, leaf_node_fn cb, void* ctx) const {
     if (!t) return false;
     if (spc->routes_move()) {
-        // settle the route under the read lock before consulting the bloom filter
-        // or searching, matching search() and exists() - TODO 1179
+        // settle the route under the read lock before searching - TODO 1179
         std::optional<read_lock> release;
         auto owned = route_locked<read_lock>(*this, key, release, shard_for(key, kh));
         if (!owned) return false;
-        if (!owned->sources() && owned->has_static_bloom_filter() && !owned->is_bloom(key))
-            return false;
         auto r = owned->search(key, kh);
         if (!leaf_state::is_live(r)) return false;
         cb(ctx, r.const_leaf(), r);
         return true;
     }
-    if (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key))
-        return false;
     std::optional<ref_read_lock> release;
     if (!shard_already_held(spc.get(), t))
         release.emplace(t);
@@ -524,21 +501,11 @@ template<typename Here>
 static sharded_store::read_state state_routed(const sharded_store& store, art::value_type key,
                                               const Here& here) {
     using read_state = sharded_store::read_state;
-    auto ruled_out = [&key](const shard_ptr& t) {
-        return !t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key);
-    };
-    auto moves = store.space()->opt_range_sharded;
     auto t = store.shard_for(key);
     if (!t) return read_state::absent;
-    if (!moves && ruled_out(t)) {
-        return read_state::absent;
-    }
     std::optional<read_lock> release;
     t = route_locked<read_lock>(store, key, release, std::move(t));
     if (!t) return read_state::absent;
-    if (moves && ruled_out(t)) {
-        return read_state::absent;
-    }
     return here(t);
 }
 
@@ -609,7 +576,7 @@ void sharded_store::search_states(const art::value_type* keys, size_t n,
         // with_keys_read passes over a key that has no shard
         for (; next < i; ++next) cb(next, read_state::absent, nullptr);
         next = i + 1;
-        if (!t || (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(keys[i]))) {
+        if (!t) {
             cb(i, read_state::absent, nullptr);
             return;
         }
@@ -625,21 +592,11 @@ void sharded_store::search_states(const art::value_type* keys, size_t n,
 }
 
 bool sharded_store::exists(art::value_type key) const {
-    auto ruled_out = [&key](const shard_ptr& t) {
-        return !t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key);
-    };
     auto t = shard_for(key);
     if (!t) return false;
-    const bool moves = spc->routes_move();
-    if (!moves && ruled_out(t)) {
-        return false;
-    }
     std::optional<read_lock> release;
     t = route_locked<read_lock>(*this, key, release, std::move(t));
     if (!t) return false;
-    if (moves && ruled_out(t)) {
-        return false;
-    }
     return !t->search(key).null();
 }
 

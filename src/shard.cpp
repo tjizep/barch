@@ -1765,8 +1765,7 @@ void barch::shard::rollback_holding_lock() {
     // them gone now, and it can't be put back the way the arenas can - it is
     // rebuilt from the leaves instead. An unordered shard keeps every key there,
     // not only a hybrid one: rebuilding just the hybrid part left those pointing
-    // at leaves the rollback took away - TODO 679. The bloom filter keeps keys
-    // the transaction added, which costs a false positive, never a wrong answer
+    // at leaves the rollback took away - TODO 679.
     if (hybrid_active() || !opt_ordered_keys || h.size() > 0)
         rebuild_hash_index();
     check_tomb_count("a rollback");
@@ -2082,7 +2081,6 @@ bool barch::shard::stream_load(const char* data, size_t len, uint64_t shard_no,
     page_modifications::inc_all_tickers();
     load_hash();
     check_tomb_count("a stream load");
-    load_bloom();
     // the stream is the state now, so the shard may be saved over its files
     load_failed.store(false, std::memory_order_release);
     said_load_failed.store(false, std::memory_order_relaxed);
@@ -2107,18 +2105,6 @@ bool barch::shard::each_page(bool nodes,
     return true;
 }
 
-void barch::shard::load_bloom() {
-    if (!has_static_bloom_filter()) return;
-    auto &lc = get_leaves();
-    lc.iterate_pages([this](size_t s, size_t unused(page), auto& data) {
-        page_iterator(data, s, [this](const leaf *l, uint32_t unused(pos)) {
-            if (l->deleted() || l->is_tomb()) return true;
-            add_bloom(l->get_key());
-            return true;
-        });
-    });
-    publish_bloom();
-}
 void barch::shard::_clear() {
     // not a write a snapshot's layers can keep: any open one conflicts - TODO 701
     if (auto* versions = versions_at.load(std::memory_order_acquire))
@@ -2147,7 +2133,6 @@ void barch::shard::_clear() {
     // cleared them, and a pop parked before it never saw the push after - TODO 926
     mods.store(0, std::memory_order_relaxed);
     queue_size = 0;
-    create_bloom(has_static_bloom_filter()); // resets the bloom
     get_leaves().clear();
     get_nodes().clear();
     h.clear();
@@ -2185,7 +2170,6 @@ bool barch::shard::insert(const key_options& options, value_type unfiltered_key,
 }
 bool barch::shard::tree_insert(const art::key_options &options, art::value_type key, art::value_type value, bool update, const art::NodeResult &fc) {
     ++inserts;
-    add_bloom(key);   // range moves and repartitions insert here - TODO 1180
     const bool hybrid = hybrid_active();
     node_ptr prev_indexed{};
     if (hybrid) {
@@ -3009,7 +2993,6 @@ bool barch::shard::insert_unlogged(const key_options& options, value_type unfilt
 
     std::string tk;
     value_type key = s_filter_key(tk,unfiltered_key);
-    add_bloom(key);
     cancel_flight(key);
 
     // tree size when ordered (hybrid included), hash size when unordered.
@@ -3789,7 +3772,6 @@ barch::abstract_shard::incr_result barch::shard::incrIntAt(value_type unfiltered
 void barch::shard::insert_cached_miss(value_type unfiltered_key, uint64_t ttl_ms) {
     std::string kbuf;
     value_type key = s_filter_key(kbuf, unfiltered_key);
-    add_bloom(key);
     // read under the latch, not by the caller before it - TODO 1130
     const bool hashed = hash_only(key);
 
@@ -4100,8 +4082,6 @@ void barch::shard::load_hash() {
 
             if (l->is_tomb()) {
                 count_loaded_tomb(l);
-            }else {
-                add_bloom(l->get_key());
             }
             // a loaded leaf never went through make_leaf - TODO 843, 1127
             if (l->is_expiry())

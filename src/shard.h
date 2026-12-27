@@ -362,8 +362,6 @@ namespace barch {
             abstract_shard::opt_evict_all_keys_lru = get_evict_allkeys_lru();
             abstract_shard::opt_evict_volatile_keys_lru = get_evict_volatile_lru();
             shard::apply_lru_options();
-            if (has_static_bloom_filter())
-                create_bloom(true);
             start_maintain();
 
         }
@@ -372,8 +370,6 @@ namespace barch {
         shard(const std::string& name, uint64_t size, size_t shard_number) :
         tree{name, shard_number, nullptr, size}{
             shard::apply_lru_options();
-            if (has_static_bloom_filter())
-                create_bloom(true);
             start_maintain();
 
         }
@@ -613,7 +609,6 @@ namespace barch {
         bool reload_holding_lock() final;
         void fail_load(bool holding_lock) final;
 
-        void load_bloom() final;
 
 
         void begin() final;

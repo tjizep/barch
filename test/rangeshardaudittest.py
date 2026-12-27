@@ -4,7 +4,6 @@ Regression tests for range sharding audit fixes - TODOs 1179-1188.
 
 Checks:
   - TODO 1179: pipelined GET (search_leaf) stays accurate under concurrent rebalancing.
-  - TODO 1180: static_bloom_filter finds keys and tombs moved by rebalancing.
   - TODO 1181: OOM during range moves (fit / apply_move) loses zero keys and keeps TTLs.
   - TODO 1182: cached-miss tombs move during sweep() and repartition() instead of stalling
     or breaking partitioned().
@@ -168,14 +167,14 @@ def main():
         proc = None
         proc_src = None
         try:
-            proc = start(PORT, cwd, log, extra_args=("-c", "static_bloom_filter=on"),
+            proc = start(PORT, cwd, log,
                          extra_env={"BARCH_TEST_FAULT": "heap_fail"})
             admin = client(PORT)
             conf = client(PORT, "configuration")
 
             # Configure all test spaces up front
             for sp, extra in (
-                ("rs_bloom", {}),
+                ("rs_pipe", {}),
                 ("rs_ord", {}),
                 ("rs_flush", {}),
                 ("rs_src", {}),
@@ -217,31 +216,31 @@ def main():
             check(ro.execute_command("RANGE", "a", "z") == ["a"],
                   "range space still serves RANGE after refused ORDERED OFF")
 
-            # ---- TODO 1179 & 1180: static_bloom_filter + pipelined GET under rebalance ----
-            print("TODO 1179/1180: static_bloom_filter + pipelined GET under rebalance")
-            rb = client(PORT, "rs_bloom")
-            pipe_set(rb, "rs_bloom", [("k%04d" % i, "val%04d" % i) for i in range(400)])
+            # ---- TODO 1179: pipelined GET under rebalance ----
+            print("TODO 1179: pipelined GET under rebalance")
+            rb = client(PORT, "rs_pipe")
+            pipe_set(rb, "rs_pipe", [("k%04d" % i, "val%04d" % i) for i in range(400)])
             sz = wait_rebalanced(rb, expected=400)
             check(sum(1 for v in sz.values() if v > 0) >= 2 and sum(sz.values()) == 400,
-                  "rs_bloom rebalanced with static_bloom_filter=on (%r)" % (sz,))
+                  "rs_pipe rebalanced (%r)" % (sz,))
 
             # pipelined GET (hits search_leaf fast path) + EXISTS on all 400 keys
-            vals = pipe_get(rb, "rs_bloom", ["k%04d" % i for i in range(400)])
+            vals = pipe_get(rb, "rs_pipe", ["k%04d" % i for i in range(400)])
             missing_get = sum(1 for i, v in enumerate(vals) if v != "val%04d" % i)
-            check(missing_get == 0, "pipelined GET found all 400 rebalanced keys under bloom (%d bad)" % missing_get)
+            check(missing_get == 0, "pipelined GET found all 400 rebalanced keys (%d bad)" % missing_get)
 
             missing_ex = sum(1 for i in range(400) if rb.exists("k%04d" % i) != 1)
-            check(missing_ex == 0, "EXISTS found all 400 rebalanced keys under bloom (%d bad)" % missing_ex)
+            check(missing_ex == 0, "EXISTS found all 400 rebalanced keys (%d bad)" % missing_ex)
 
             # concurrent pipelined GETs while another thread inserts 800 more keys triggering rebalances
             stop_read = threading.Event()
             read_errors = []
 
             def reader():
-                rc = client(PORT, "rs_bloom")
+                rc = client(PORT, "rs_pipe")
                 keys = ["k%04d" % i for i in range(0, 400, 5)]
                 while not stop_read.is_set():
-                    got = pipe_get(rc, "rs_bloom", keys)
+                    got = pipe_get(rc, "rs_pipe", keys)
                     for k, v in zip(keys, got):
                         if v != "val" + k[1:]:
                             read_errors.append((k, v))
@@ -250,7 +249,7 @@ def main():
             t_read = threading.Thread(target=reader)
             t_read.start()
             for batch in range(0, 800, 40):
-                pipe_set(rb, "rs_bloom", [("m%04d" % i, "mv%04d" % i) for i in range(batch, batch + 40)])
+                pipe_set(rb, "rs_pipe", [("m%04d" % i, "mv%04d" % i) for i in range(batch, batch + 40)])
                 time.sleep(0.02)
             time.sleep(0.25)
             stop_read.set()
@@ -316,7 +315,7 @@ def main():
             q_before = ft.execute_command("FOREIGN", "FAKE", "QUERIES")
             check(ft.get("a000") is None and ft.get("z999") is None
                   and ft.execute_command("FOREIGN", "FAKE", "QUERIES") == q_before,
-                  "moved boundary tombs still suppress foreign queries (even under bloom)")
+                  "moved boundary tombs still suppress foreign queries")
             check(ft.get("b0000") == "bv0000" and ft.get("b0299") == "bv0299",
                   "live keys intact beside moved tombs")
 
@@ -452,7 +451,7 @@ def main():
             stop(proc)
             proc = None
 
-            proc = start(PORT, cwd, log, extra_args=("-c", "static_bloom_filter=on"),
+            proc = start(PORT, cwd, log,
                          extra_env={"BARCH_TEST_FAULT": "heap_fail"})
             rp = client(PORT, "rs_repart")
             bad_rp = sum(1 for i in range(80) if rp.get("rp%04d" % i) != "rv%04d" % i)

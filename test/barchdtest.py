@@ -296,7 +296,7 @@ try:
 
     finally:
         log_so_far = stop(proc)
-    starts = log_so_far.count("setting static_bloom_filter")
+    starts = log_so_far.count("starting session collector thread")
     assert starts == 1, "the listener was started %d times:\n%s" % (starts, log_so_far[-800:])
 
     print("CONFIG SET still moves a running listener", flush=True)

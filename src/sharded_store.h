@@ -204,8 +204,7 @@ namespace barch {
 
         /**
          * find key and hand the leaf to cb under a read lock on its shard. cb is not
-         * called if the key is absent, is a tombstone, or the shard's bloom filter
-         * rules it out.
+         * called if the key is absent or is a tombstone.
          * @return true if cb was called
          */
         bool search(art::value_type key, const node_cb& cb) const;

@@ -64,6 +64,7 @@ __pycache__/
 *.log
 *.id
 *.raft
+*.strace
 
 # fetched by examples/browser/setup.sh, not checked in
 examples/browser/app/vue.js

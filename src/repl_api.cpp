@@ -99,11 +99,8 @@ int LOAD(caller& call, const arg_t& argv) {
             if (run.takes(shard->get_shard_number()) && !shard->load_holding_lock())
                 ++errors;
         });
-        // the space write lock holds every shard's - TODO 904
-        barch::key_space::fail_space_on_failed_load(store.shards(), true,
-            [run](size_t n) { return run.takes(n); });
-        ks->refit_routes(store.shards());
-        dictionary::load_holding_lock(ks);
+        // the space write lock holds every shard's - TODO 904, 1214
+        barch::key_space::finish_load(ks, true, [run](size_t n) { return run.takes(n); });
     }
     /*
      * Not after a shard failed: what it holds now isn't its file, so the
@@ -332,12 +329,38 @@ namespace {
         std::string held_said{};            // the last HOLD reason logged
     };
 
+    // Serializes REPLAPPLY batches without holding repl_seen_lock across network
+    // RPCs (REPLRAFT) - TODO 1217. Always acquired before repl_seen_lock.
+    barch::mutex repl_apply_lock;
     barch::mutex repl_seen_lock;
     std::map<std::string, position> repl_seen BARCH_GUARDED_BY(repl_seen_lock);       // node -> what's known of it
     bool positions_read BARCH_GUARDED_BY(repl_seen_lock){false};
     // spaces a RETRIEVE is copying right now: batches that touch one are held,
     // so nothing lands in a space the copy is about to replace - TODO 505
     std::map<std::string, int> copying BARCH_GUARDED_BY(repl_seen_lock);
+
+    bool parse_u64_strict(const std::string& s, uint64_t& out) {
+        if (s.empty())
+            return false;
+        uint64_t v = 0;
+        for (unsigned char c : s) {
+            if (c < '0' || c > '9')
+                return false;
+            const uint64_t d = (uint64_t) (c - '0');
+            if (v > (UINT64_MAX - d) / 10)
+                return false;
+            v = v * 10 + d;
+        }
+        out = v;
+        return true;
+    }
+
+    int hex_digit(unsigned char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    }
 
     // the file keeps an empty set as "-", so it's still a field
     std::string join(const std::set<std::string>& names) {
@@ -730,9 +753,11 @@ namespace barch::repl {
             const std::string item = field.substr(at, comma - at);
             const size_t mark = item.find('@');
             const auto names = decode_spaces(item.substr(0, mark));
-            const uint64_t seq = mark == std::string::npos ? 0 : std::stoull(item.substr(mark + 1));
-            for (const auto& n : names)
-                out[n] = seq;
+            uint64_t seq = 0;
+            if (mark == std::string::npos || parse_u64_strict(item.substr(mark + 1), seq)) {
+                for (const auto& n : names)
+                    out[n] = seq;
+            }
             at = comma + 1;
         }
         return out;
@@ -744,10 +769,21 @@ namespace barch::repl {
         size_t at = 0;
         while (at <= field.size()) {
             const size_t comma = std::min(field.find(',', at), field.size());
-            std::string name;
-            for (size_t i = at + 1; i + 2 <= comma; i += 2)
-                name += (char) std::stoi(field.substr(i, 2), nullptr, 16);
-            out.insert(name);
+            if (at < comma && field[at] == 'x' && ((comma - (at + 1)) % 2 == 0)) {
+                std::string name;
+                bool ok = true;
+                for (size_t i = at + 1; i + 2 <= comma; i += 2) {
+                    const int hi = hex_digit((unsigned char) field[i]);
+                    const int lo = hex_digit((unsigned char) field[i + 1]);
+                    if (hi < 0 || lo < 0) {
+                        ok = false;
+                        break;
+                    }
+                    name += (char) ((hi << 4) | lo);
+                }
+                if (ok)
+                    out.insert(std::move(name));
+            }
             at = comma + 1;
         }
         return out;
@@ -884,7 +920,8 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
             size_t at = 5;
             if (fresh && at < rest.size() && rest[at] == '@') {
                 const size_t colon = std::min(rest.find(':', at), rest.size());
-                unpublished_at = std::stoull(rest.substr(at + 1, colon - at - 1));
+                if (!parse_u64_strict(rest.substr(at + 1, colon - at - 1), unpublished_at))
+                    return call.push_error("REPLAPPLY bad origin unpublished count");
                 says_unpublished = true;
                 at = colon;
             }
@@ -894,10 +931,10 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
         }
     }
 
-    // one origin's batches arrive in order on one connection, but two origins, or a
-    // reconnect racing the old session, can overlap - so the check and the apply
-    // are one step
-    barch::lock_guard l(repl_seen_lock);
+    // Serialize overlapping REPLAPPLY sessions via repl_apply_lock, while allowing
+    // repl_seen_lock to be released across REPLRAFT network RPCs - TODO 1217.
+    barch::lock_guard apply_guard(repl_apply_lock);
+    barch::unique_lock l(repl_seen_lock);
     read_positions_locked();
     // a space a RETRIEVE is copying takes nothing until the copy is in - TODO 505
     if (!copying.empty()) {
@@ -1069,15 +1106,29 @@ int REPLAPPLY(caller& call, const arg_t& argv) {
     barch::key_space_ptr run_space;
     uint64_t run_first = 0, run_last = 0;
     std::string run_err;
-    const auto flush = [&]() {
+    const auto flush = [&]() BARCH_NO_THREAD_SAFETY_ANALYSIS {
         if (run.empty())
             return true;
         const auto count = (int64_t) run.size();
-        if (!commit_to_log(run_space, run, true, run_err))
+        auto target = run_space;
+        std::vector<raft_record> batch;
+        batch.swap(run);
+        const uint64_t end_seq = run_last;
+        // Do not hold repl_seen_lock across Raft / REPLRAFT network RPCs - TODO 1217.
+        l.unlock();
+        bool ok = false;
+        try {
+            ok = commit_to_log(target, batch, true, run_err);
+        } catch (const std::exception& e) {
+            run_err = e.what();
+            ok = false;
+        }
+        l.lock();
+        if (!ok)
             return false;
-        last = run_last;
+        if (auto cur = repl_seen.find(node); cur != repl_seen.end() && cur->second.last < end_seq)
+            cur->second.last = end_seq;
         applied += count;
-        run.clear();
         return true;
     };
     const auto flush_failed = [&]() BARCH_REQUIRES(repl_seen_lock) {
@@ -1410,17 +1461,11 @@ int RETRIEVE(caller& call, const arg_t& argv) {
             }
         });
         /*
-         * Rebuild routes before reading the dictionary meta key, which routes
-         * through rindex - TODO 1184. Matches LOAD.
+         * Post-load invariants shared with LOAD: empty every shard if any failed
+         * to install, rebuild routes before reading the dictionary meta key, then
+         * load the dictionary under the space write lock - TODO 1184, 1214.
          */
-        ks->refit_routes(store.shards());
-        /*
-         * Read before the lock drops, so nothing reads the new files with the old
-         * dictionary - TODO 521. A source from before TODO 527 has no key in its
-         * files and sends the dictionary beside them instead, so that one goes in
-         * as the key.
-         */
-        dictionary::load_holding_lock(ks);
+        barch::key_space::finish_load(ks, true, [run](size_t n) { return run.takes(n); });
         dictionary_compressor::buffer_type have;
         if (!cli.dictionary.empty() && !dictionary::get(ks->get_name(), have)) {
             std::string e;

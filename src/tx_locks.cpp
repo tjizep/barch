@@ -103,9 +103,17 @@ namespace barch {
             if (w == waits.end())
                 return false;
             std::vector<std::string> in_the_way;
-            const auto e = held.find(w->second.key);
-            if (e != held.end())
-                in_the_way = all_in_way(e->second, o, w->second.exclusive);
+            if (w->second.span) {
+                // Follow every exclusive holder in the span, not only the first - TODO 1205.
+                for (auto at = held.lower_bound(w->second.range.lo);
+                     at != held.end() && w->second.range.covers(at->first); ++at)
+                    if (!at->second.exclusive.empty() && at->second.exclusive != o)
+                        in_the_way.push_back(at->second.exclusive);
+            } else {
+                const auto e = held.find(w->second.key);
+                if (e != held.end())
+                    in_the_way = all_in_way(e->second, o, w->second.exclusive);
+            }
             // a key's reader waits behind its waiting writers - TODO 869
             if (!w->second.exclusive && !w->second.span)
                 for (auto& b : writers_waiting(w->second.key, o))
@@ -182,6 +190,7 @@ namespace barch {
     tx_locks::taken tx_locks::take_span(const std::string& owner, const span& s,
                                         std::chrono::steady_clock::time_point until) {
         barch::unique_lock l(m);
+        const bool parks = until <= std::chrono::steady_clock::now();
         for (;;) {
             auto [key, other] = span_blocker(s, owner);
             if (other.empty()) {
@@ -200,8 +209,8 @@ namespace barch {
                 waits.erase(owner);
                 return {true, {}};
             }
-            // waiting for the one key in the way, as a shared lock on it would
-            waits[owner] = wait{key, false, true};
+            // waiting for the keys in the way, recording parked state and full bounds - TODO 1205
+            waits[owner] = wait{key, false, true, parks, s};
             auto ring = ring_through(owner);
             if (!ring.empty()) {
                 waits.erase(owner);
@@ -283,6 +292,14 @@ namespace barch {
             return {};
         barch::lock_guard l(m);
         return blocker(key, owner, true);
+    }
+
+    std::pair<std::string, std::string> tx_locks::span_held_by_other(const std::string& owner,
+                                                                     const span& s) const {
+        if (!any())
+            return {};
+        barch::lock_guard l(m);
+        return span_blocker(s, owner);
     }
 
     std::string tx_locks::wait_free(const std::string& owner, const std::set<std::string>& keys,

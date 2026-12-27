@@ -917,6 +917,8 @@ namespace barch::cluster {
                 uint64_t closed_ms{0};
             };
             mutable barch::mutex x_lock;
+            std::condition_variable x_cv;
+            std::atomic<bool> has_tx_intents{false};
             std::map<std::string, xbatch_info> xbatches BARCH_GUARDED_BY(x_lock);  // by id
             // a snapshot being received brings the sender's, for apply_snapshot
             std::string received_xstate BARCH_GUARDED_BY(copy_lock);
@@ -946,6 +948,7 @@ namespace barch::cluster {
                 std::vector<std::string> records;   // this group's, while pending
                 std::vector<std::string> reads;     // the keys it read, as tx_read_word - TODO 695
                 std::chrono::steady_clock::time_point seen{};
+                std::chrono::steady_clock::time_point closed_at{};
                 uint64_t closed_ms{0};
             };
             std::map<std::string, tx_info> txs;                 // by id, under x_lock
@@ -965,6 +968,68 @@ namespace barch::cluster {
             std::map<std::string, std::vector<range_read>> range_intents;
             /** under x_lock */
             void drop_read_intents(const std::string& id, const std::vector<std::string>& reads);
+            /** under x_lock: refresh fast-path flag for pending transaction intents */
+            void note_tx_intents_locked() {
+                has_tx_intents.store(!intents.empty() || !read_intents.empty() || !range_intents.empty(),
+                                     std::memory_order_release);
+            }
+            /** under x_lock: drop closed transaction records past xbatch_keep_ms */
+            void prune_closed_txs_locked() {
+                const auto now = std::chrono::steady_clock::now();
+                const auto keep = std::chrono::milliseconds(xbatch_keep_ms);
+                for (auto j = txs.begin(); j != txs.end();) {
+                    if (j->second.state != "PENDING"
+                        && j->second.closed_at != std::chrono::steady_clock::time_point{}
+                        && now - j->second.closed_at > keep)
+                        j = txs.erase(j);
+                    else
+                        ++j;
+                }
+            }
+            /** under x_lock: true when a plain write collides with a pending tx's intents - TODO 1200 */
+            bool tx_intent_blocks_locked(const std::vector<aof::record>& recs, std::string& holder) const {
+                for (const auto& r : recs) {
+                    if (r.type == aof::record_type::clear) {
+                        const auto sp = barch::ks_undecorate(r.space);
+                        for (const auto& [tid, t] : txs) {
+                            if (t.state == "PENDING" && (t.space.empty() || t.space == sp)) {
+                                holder = tid;
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    const std::string key = r.space + std::string(1, '\0') + r.key;
+                    if (auto i = intents.find(key); i != intents.end()) {
+                        holder = i->second;
+                        return true;
+                    }
+                    if (auto i = read_intents.find(key); i != read_intents.end() && !i->second.empty()) {
+                        holder = *i->second.begin();
+                        return true;
+                    }
+                    for (const auto& [other, walked] : range_intents) {
+                        for (const auto& rr : walked) {
+                            if (rr.holds(r.space, r.key)) {
+                                holder = other;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            /** under x_lock: true when `space` has any pending transaction - TODO 1200 */
+            bool tx_space_pending_locked(const std::string& space, std::string& holder) const {
+                const auto sp = barch::ks_undecorate(space);
+                for (const auto& [tid, t] : txs) {
+                    if (t.state == "PENDING" && (t.space.empty() || t.space == sp)) {
+                        holder = tid;
+                        return true;
+                    }
+                }
+                return false;
+            }
             /** the answer for the writer: empty when done */
             bool apply_tx(uint8_t version, const std::vector<std::string>& words, uint64_t idx,
                           std::string& answer, std::string& why);
@@ -2420,6 +2485,8 @@ namespace barch::cluster {
                 t.records = std::move(i->second.words);
                 t.closed_ms = i->second.closed_ms;
                 t.seen = std::chrono::steady_clock::now();
+                if (t.state != "PENDING")
+                    t.closed_at = t.seen;
                 const std::string id = i->first.substr(3);
                 if (t.state == "PENDING") {
                     std::set<std::string> written;
@@ -2460,12 +2527,16 @@ namespace barch::cluster {
             for (const auto& [id, t] : tx_got)
                 note_spread(id, t.space, t.groups, number,
                             t.state == "COMMITTED" ? 'C' : t.state == "ABORTED" ? 'A' : 'P');
-            barch::lock_guard l(x_lock);
-            xbatches = std::move(got);
-            txs = std::move(tx_got);
-            intents = std::move(held);
-            read_intents = std::move(shared);
-            range_intents = std::move(ranged);
+            {
+                barch::lock_guard l(x_lock);
+                xbatches = std::move(got);
+                txs = std::move(tx_got);
+                intents = std::move(held);
+                read_intents = std::move(shared);
+                range_intents = std::move(ranged);
+                note_tx_intents_locked();
+            }
+            x_cv.notify_all();
         }
 
         std::string group_rt::x_status(const std::string& id) const {
@@ -2757,12 +2828,14 @@ namespace barch::cluster {
                 }
                 note_spread(id, t.space, t.groups, number, 'P');
                 txs[id] = std::move(t);
+                note_tx_intents_locked();
                 answer = changed;
                 return true;
             }
             std::vector<std::string> records, reads;
             std::vector<uint32_t> groups;
             std::string space;
+            bool aborted_here = false;
             {
                 barch::lock_guard l(x_lock);
                 auto i = txs.find(id);
@@ -2779,8 +2852,10 @@ namespace barch::cluster {
                     tx_info t;
                     t.index = idx;
                     t.state = "ABORTED";
+                    t.closed_at = std::chrono::steady_clock::now();
                     t.closed_ms = now_ms();
                     txs[id] = std::move(t);
+                    prune_closed_txs_locked();
                     return true;
                 }
                 if (i->second.state != "PENDING") {
@@ -2801,14 +2876,22 @@ namespace barch::cluster {
                     i->second.state = "ABORTED";
                     std::vector<std::string>().swap(i->second.records);
                     std::vector<std::string>().swap(i->second.reads);
+                    i->second.closed_at = std::chrono::steady_clock::now();
                     i->second.closed_ms = now_ms();
                     note_spread(id, i->second.space, i->second.groups, number, 'A');
-                    return true;
+                    note_tx_intents_locked();
+                    prune_closed_txs_locked();
+                    aborted_here = true;
+                } else {
+                    records = i->second.records;
+                    reads = i->second.reads;
+                    groups = i->second.groups;
+                    space = i->second.space;
                 }
-                records = i->second.records;
-                reads = i->second.reads;
-                groups = i->second.groups;
-                space = i->second.space;
+            }
+            if (aborted_here) {
+                x_cv.notify_all();
+                return true;
             }
             // commit: this group's records in, under each space's tx_gate, so a read command
             // sees all of them or none; and in a split space, waits for the other groups'
@@ -2838,27 +2921,26 @@ namespace barch::cluster {
             // still holding the gates: a read sees this group's part and the count together
             note_spread(id, space, groups, number, 'C');
             gates.clear();
-            barch::lock_guard l(x_lock);
-            auto i = txs.find(id);
-            for (const auto& r : decoded) {
-                auto held = intents.find(r.space + std::string(1, '\0') + r.key);
-                if (held != intents.end() && held->second == id)
-                    intents.erase(held);
+            {
+                barch::lock_guard l(x_lock);
+                auto i = txs.find(id);
+                for (const auto& r : decoded) {
+                    auto held = intents.find(r.space + std::string(1, '\0') + r.key);
+                    if (held != intents.end() && held->second == id)
+                        intents.erase(held);
+                }
+                drop_read_intents(id, reads);
+                if (i != txs.end()) {
+                    i->second.state = "COMMITTED";
+                    std::vector<std::string>().swap(i->second.records);
+                    std::vector<std::string>().swap(i->second.reads);
+                    i->second.closed_at = std::chrono::steady_clock::now();
+                    i->second.closed_ms = now_ms();
+                }
+                note_tx_intents_locked();
+                prune_closed_txs_locked();
             }
-            drop_read_intents(id, reads);
-            if (i != txs.end()) {
-                i->second.state = "COMMITTED";
-                std::vector<std::string>().swap(i->second.records);
-                std::vector<std::string>().swap(i->second.reads);
-                i->second.closed_ms = now_ms();
-            }
-            const uint64_t now = now_ms();
-            for (auto j = txs.begin(); j != txs.end();) {
-                if (j->second.state != "PENDING" && now - j->second.closed_ms > xbatch_keep_ms)
-                    j = txs.erase(j);
-                else
-                    ++j;
-            }
+            x_cv.notify_all();
             return true;
         }
 
@@ -2942,94 +3024,171 @@ namespace barch::cluster {
                 why = not_leader();
                 return binding::result::refused;
             }
-            // from the fence check until the entry is committed, so no write for a
-            // shard being handed off lands in the log after the hand-off - TODO 616
-            barch::shared_lock appending(append_lock);
-            for (const auto shard : shards) {
-                if (shard >= fence_from.load()) {
-                    why = "TRYAGAIN this shard is moving to another raft group";
+            /*
+             * Plain writes and log commands must not slip past a prepared transaction's
+             * intents - TODO 1200. Prepare holds append_lock alone so in-flight plain
+             * appends finish before its read check and no new plain append starts before
+             * its intents are visible. Plain writes check intents before taking
+             * append_lock (waiting briefly when they do not hold a shard latch) and
+             * re-check once append_lock is held shared.
+             */
+            const bool plain_write = version == entry_version || version == entry_version_unapplied
+                                     || version == entry_version_batch || version == entry_version_batch_applied;
+            const bool is_command = version == entry_version_command || version == entry_version_command_timed;
+            const bool is_prepare = version == entry_version_txprepare;
+            std::vector<aof::record> decoded;
+            bool decoded_ready = false;
+            auto ensure_decoded = [&]() {
+                if (decoded_ready)
+                    return;
+                decoded_ready = true;
+                decoded.reserve(records.size());
+                for (const auto* w : records) {
+                    aof::record r;
+                    if (aof::decode((const uint8_t*) w->data(), (uint32_t) w->size(), r) == aof::decoded::ok)
+                        decoded.push_back(std::move(r));
+                }
+            };
+            auto do_append = [&]() -> binding::result {
+                for (const auto shard : shards) {
+                    if (shard >= fence_from.load()) {
+                        why = "TRYAGAIN this shard is moving to another raft group";
+                        return binding::result::refused;
+                    }
+                }
+                // test knob, TODO 617: hold writes between the fence check and the log
+                // long enough for a hand-off to land among them
+                static const long delay_ms = [] {
+                    const char* v = std::getenv("BARCH_TEST_COMMIT_DELAY_MS");
+                    return v ? std::atol(v) : 0L;
+                }();
+                if (delay_ms > 0 && number != 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                const bool batch = version == entry_version_batch || version == entry_version_batch_applied
+                                   || version == entry_version_command || version == entry_version_command_timed
+                                   || version == entry_version_xbatch || version == entry_version_xclose
+                                   || version == entry_version_txprepare || version == entry_version_txcommit
+                                   || version == entry_version_txabort;
+                size_t size = 9 + (batch ? 4 : 0);
+                for (const auto* r : records)
+                    size += r->size() + (batch ? 4 : 0);
+                if (batch && (records.size() > UINT32_MAX || size > UINT32_MAX)) {
+                    why = "ERR the batch is too large for one raft entry";
                     return binding::result::refused;
                 }
-            }
-            // test knob, TODO 617: hold writes between the fence check and the log
-            // long enough for a hand-off to land among them
-            static const long delay_ms = [] {
-                const char* v = std::getenv("BARCH_TEST_COMMIT_DELAY_MS");
-                return v ? std::atol(v) : 0L;
-            }();
-            if (delay_ms > 0 && number != 0)
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-            const bool batch = version == entry_version_batch || version == entry_version_batch_applied
-                               || version == entry_version_command || version == entry_version_command_timed
-                               || version == entry_version_xbatch || version == entry_version_xclose
-                               || version == entry_version_txprepare || version == entry_version_txcommit
-                               || version == entry_version_txabort;
-            size_t size = 9 + (batch ? 4 : 0);
-            for (const auto* r : records)
-                size += r->size() + (batch ? 4 : 0);
-            if (batch && (records.size() > UINT32_MAX || size > UINT32_MAX)) {
-                why = "ERR the batch is too large for one raft entry";
-                return binding::result::refused;
-            }
-            auto buf = nuraft::buffer::alloc(size);
-            auto* p = buf->data_begin();
-            p[0] = version;
-            const uint64_t inc = incarnation.load();
-            for (int i = 0; i < 8; ++i) p[1 + i] = (uint8_t) ((inc >> (8 * i)) & 0xff);
-            size_t at = 9;
-            if (batch) {
-                put_u32(p + at, (uint32_t) records.size());
-                at += 4;
-            }
-            for (const auto* r : records) {
+                auto buf = nuraft::buffer::alloc(size);
+                auto* p = buf->data_begin();
+                p[0] = version;
+                const uint64_t inc = incarnation.load();
+                for (int i = 0; i < 8; ++i) p[1 + i] = (uint8_t) ((inc >> (8 * i)) & 0xff);
+                size_t at = 9;
                 if (batch) {
-                    put_u32(p + at, (uint32_t) r->size());
+                    put_u32(p + at, (uint32_t) records.size());
                     at += 4;
                 }
-                std::memcpy(p + at, r->data(), r->size());
-                at += r->size();
-            }
-            uint64_t idx = 0;
-            std::string w;
-            auto raft = rg();
-            if (!raft) {
-                why = not_leader();
-                return binding::result::refused;
-            }
-            auto appended = raft_group::outcome::refused;
-            try {
-                appended = raft->append(buf, idx, w);
-            } catch (...) {
-                // it may be in the log, so the copy is untrusted, as for unknown
-                if (writer_applied)
-                    needs_rebuild = true;
-                throw;
-            }
-            switch (appended) {
-                case raft_group::outcome::committed:
-                    if (index)
-                        *index = idx;
-                    // for the session whose command this is - TODO 613, by group - TODO 615
-                    note_committed(label, idx);
-                    if (!split())
-                        for (const auto& sp : spaces)
-                            if (sp != label) note_committed(sp, idx);
-                    return binding::result::committed;
-                case raft_group::outcome::refused:
-                    why = raft->is_leader() && w != "not the leader" ? "ERR the write was refused: " + w
-                                                                      : not_leader();
+                for (const auto* r : records) {
+                    if (batch) {
+                        put_u32(p + at, (uint32_t) r->size());
+                        at += 4;
+                    }
+                    std::memcpy(p + at, r->data(), r->size());
+                    at += r->size();
+                }
+                uint64_t idx = 0;
+                std::string w;
+                auto raft = rg();
+                if (!raft) {
+                    why = not_leader();
                     return binding::result::refused;
-                case raft_group::outcome::unknown:
-                    // it may commit yet. A copy that already has it rebuilds from the
-                    // group rather than guess; one whose writer took it back out
-                    // (TODO 632) gets it from the log, if it commits, like everyone
+                }
+                auto appended = raft_group::outcome::refused;
+                try {
+                    appended = raft->append(buf, idx, w);
+                } catch (...) {
+                    // it may be in the log, so the copy is untrusted, as for unknown
                     if (writer_applied)
                         needs_rebuild = true;
-                    why = "UNKNOWN leadership changed before the write was known to commit (" + w
-                          + ") - it may or may not have happened";
-                    return binding::result::unknown;
+                    throw;
+                }
+                switch (appended) {
+                    case raft_group::outcome::committed:
+                        if (index)
+                            *index = idx;
+                        // for the session whose command this is - TODO 613, by group - TODO 615
+                        note_committed(label, idx);
+                        if (!split())
+                            for (const auto& sp : spaces)
+                                if (sp != label) note_committed(sp, idx);
+                        return binding::result::committed;
+                    case raft_group::outcome::refused:
+                        why = raft->is_leader() && w != "not the leader" ? "ERR the write was refused: " + w
+                                                                          : not_leader();
+                        return binding::result::refused;
+                    case raft_group::outcome::unknown:
+                        // it may commit yet. A copy that already has it rebuilds from the
+                        // group rather than guess; one whose writer took it back out
+                        // (TODO 632) gets it from the log, if it commits, like everyone
+                        if (writer_applied)
+                            needs_rebuild = true;
+                        why = "UNKNOWN leadership changed before the write was known to commit (" + w
+                              + ") - it may or may not have happened";
+                        return binding::result::unknown;
+                }
+                return binding::result::refused;
+            };
+            if (is_prepare) {
+                barch::lock_guard appending(append_lock);
+                return do_append();
             }
-            return binding::result::refused;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            for (;;) {
+                if ((plain_write || (is_command && !records.empty()))
+                    && has_tx_intents.load(std::memory_order_acquire)) {
+                    if (plain_write)
+                        ensure_decoded();
+                    barch::unique_lock xl(x_lock);
+                    std::string holder;
+                    auto blocked = [&]() -> bool {
+                        return plain_write ? tx_intent_blocks_locked(decoded, holder)
+                                           : tx_space_pending_locked(*records[0], holder);
+                    };
+                    if (blocked()) {
+                        // A writer_applied caller holds a shard write latch; waiting here
+                        // would deadlock a tx_commit that needs the same shard.
+                        if (writer_applied) {
+                            why = "TRYAGAIN a key in the write is held by committing transaction " + holder;
+                            return binding::result::refused;
+                        }
+                        while (blocked()) {
+                            if (x_cv.wait_until(xl.std_lock(), until) == std::cv_status::timeout)
+                                break;
+                        }
+                        if (blocked()) {
+                            why = "TRYAGAIN a key in the write is held by committing transaction " + holder;
+                            return binding::result::refused;
+                        }
+                    }
+                }
+                // from the fence check until the entry is committed, so no write for a
+                // shard being handed off lands in the log after the hand-off - TODO 616
+                barch::shared_lock appending(append_lock);
+                if ((plain_write || (is_command && !records.empty()))
+                    && has_tx_intents.load(std::memory_order_acquire)) {
+                    if (plain_write)
+                        ensure_decoded();
+                    barch::lock_guard xl(x_lock);
+                    std::string holder;
+                    const bool blocked = plain_write ? tx_intent_blocks_locked(decoded, holder)
+                                                     : tx_space_pending_locked(*records[0], holder);
+                    if (blocked) {
+                        if (!writer_applied && std::chrono::steady_clock::now() < until)
+                            continue;
+                        why = "TRYAGAIN a key in the write is held by committing transaction " + holder;
+                        return binding::result::refused;
+                    }
+                }
+                return do_append();
+            }
         }
 
         // ---- runtime_impl -----------------------------------------------------------

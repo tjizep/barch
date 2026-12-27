@@ -95,19 +95,15 @@ bool staged::commit(std::string& err) {
         before.push_back(std::move(s));
     }
 
-    // a shard's own rollback undoes writes on this node only, so a space replicated
-    // with Raft puts each value back with a write instead - TODO 663
-    const bool one_shard = space->get_shard_count() == 1 && !space->has_raft();
-    barch::sharded_store store(space);
-    if (one_shard)
-        store.each_shard([](const barch::shard_ptr& t) { t->begin(); });
+    // Roll back only the entries that were actually written, in reverse order - TODO 1216.
+    // A 1-shard non-Raft space used to open an unlocked shard::begin() here, which
+    // folded concurrent writes into its rollback and leaked transacted=true on throw.
+    heap::vector<size_t> applied_idx;
+    applied_idx.reserve(ops.size());
 
     auto put_back = [&]() {
-        if (one_shard) {
-            store.each_shard([](const barch::shard_ptr& t) { t->rollback(); });
-            return;
-        }
-        for (const auto& s : before) {
+        for (size_t k = applied_idx.size(); k-- > 0;) {
+            const auto& s = before[applied_idx[k]];
             std::string e;
             bool ok;
             if (s.fn)
@@ -136,16 +132,17 @@ bool staged::commit(std::string& err) {
      * are, since the store won't have them until the batch commits.
      */
     auto apply_all = [&](barch::functions::gathered_sources* sources) -> bool {
-        heap::vector<const op*> left;
+        heap::vector<size_t> left;
         left.reserve(ops.size());
-        for (const auto& o : ops)
-            left.push_back(&o);
+        for (size_t i = 0; i < ops.size(); ++i)
+            left.push_back(i);
 
         std::string last;
         while (!left.empty()) {
-            heap::vector<const op*> again;
+            heap::vector<size_t> again;
             size_t progress = 0;
-            for (const auto* o : left) {
+            for (const size_t idx : left) {
+                const op* o = &ops[idx];
                 std::string e;
                 bool ok = true;
                 switch (o->what) {
@@ -163,12 +160,13 @@ bool staged::commit(std::string& err) {
                     case kind::meta_remove: barch::meta::remove(space, o->name); break;
                 }
                 if (ok) {
+                    applied_idx.push_back(idx);
                     ++progress;
                     continue;
                 }
                 last = (e.empty() ? "could not write " + o->name : o->name + ": " + e);
                 if (o->what == kind::fn_set) {
-                    again.push_back(o);
+                    again.push_back(idx);
                     continue;
                 }
                 err = last;
@@ -189,12 +187,18 @@ bool staged::commit(std::string& err) {
     if (space->has_raft())
         return commit_replicated(apply_all, put_back, err);
 
-    if (!apply_all(nullptr)) {
-        put_back();
+    bool committed = false;
+    struct unwind_rollback {
+        const decltype(put_back)& undo;
+        bool& done;
+        ~unwind_rollback() {
+            if (!done)
+                undo();
+        }
+    } guard{put_back, committed};
+    if (!apply_all(nullptr))
         return false;
-    }
-    if (one_shard)
-        store.each_shard([](const barch::shard_ptr& t) { t->commit(); });
+    committed = true;
     return true;
 }
 

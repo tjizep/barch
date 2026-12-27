@@ -791,6 +791,7 @@ bool barch::shard::write_pair(const std::function<bool()>& leaves_wal,
     // one this process or an earlier one didn't finish
     arena::recover_pair(leaves_file, nodes_file);
     if (!leaves_wal()) {
+        drop_wals();
         return false;
     }
     if (!arena::sync_dir_of(leaves_file)
@@ -864,9 +865,15 @@ bool barch::shard::_save(bool stats) const {
      * read here is one its files can be said to hold - TODO 740. Read before
      * write_extra reads it again, so it's never past what the file says.
      */
+    auto note_saved_mark = [&](uint64_t m) {
+        uint64_t was = log_saved_through.load(std::memory_order_relaxed);
+        while (m > was && !log_saved_through.compare_exchange_weak(was, m, std::memory_order_relaxed)) {
+        }
+        files_log_mark.store(m, std::memory_order_relaxed);
+    };
     const uint64_t mark_now = change_log ? change_log->mark() : 0;
     if ((nodes.get_main().get_bytes_allocated()+leaves.get_main().get_bytes_allocated())==0) {
-        files_log_mark.store(mark_now, std::memory_order_relaxed);
+        note_saved_mark(mark_now);
         return true;
     }
     bool saved = false;
@@ -876,20 +883,7 @@ bool barch::shard::_save(bool stats) const {
         if (!saved) {
             abort_with("synch error");
         }
-        uint32_t w_stats = 0;
-        if (stats) {
-            w_stats = 1;
-        }
-        writep(of, w_stats);
-        if (w_stats == 1) {
-            stats_to_stream(of, t->owned);
-        }
-        auto root = logical_address(troot.logical);
-        writep(of, root);
-        writep(of, troot.is_leaf);
-        writep(of, tsize);
-        write_extra(of);
-
+        write_shard_meta(of, stats, troot, tsize);
     };
 
 
@@ -914,7 +908,7 @@ bool barch::shard::_save(bool stats) const {
             });
         // BEGIN's mark, not the one now: what was written since isn't in these
         if (ok)
-            files_log_mark.store(begin_log_mark, std::memory_order_relaxed);
+            note_saved_mark(begin_log_mark);
         return ok;
     }
     //transaction tx(this); // stabilize main while saving
@@ -931,7 +925,7 @@ bool barch::shard::_save(bool stats) const {
             return false;
         }
     }
-    files_log_mark.store(mark_now, std::memory_order_relaxed);
+    note_saved_mark(mark_now);
     return true;
 }
 /**
@@ -959,13 +953,7 @@ bool barch::shard::save_snapshot() {
     node_ptr troot = t->root;
     size_t tsize = t->size.load(std::memory_order_relaxed);
     auto save_stats_and_root = [&](std::ostream &of) {
-        uint32_t w_stats = 0;
-        writep(of, w_stats);
-        auto root = logical_address(troot.logical);
-        writep(of, root);
-        writep(of, troot.is_leaf);
-        writep(of, tsize);
-        write_extra(of);
+        write_shard_meta(of, false, troot, tsize);
     };
     /*
      * Only when both arenas are mapped - TODO 510. With `arena_map` picking one,
@@ -1043,14 +1031,7 @@ barch::abstract_shard::save_freeze barch::shard::freeze_for_save_holding_lock(bo
         // file gets to it
         std::ostringstream ls, ns;
         get_leaves().write_state(ls);
-        uint32_t w_stats = stats ? 1 : 0;
-        writep(ls, w_stats);
-        if (w_stats)
-            stats_to_stream(ls, owned);
-        writep(ls, logical_address(root.logical));
-        writep(ls, root.is_leaf);
-        writep(ls, (size_t) size.load(std::memory_order_relaxed));
-        write_extra(ls);
+        write_shard_meta(ls, stats, root, size.load(std::memory_order_relaxed));
         get_nodes().write_state(ns);
         v->leaves_state = ls.str();
         v->nodes_state = ns.str();
@@ -1099,6 +1080,33 @@ bool barch::shard::write_frozen() {
         after_save_take_for_test();
     if (!v)
         return false;
+    /*
+     * This call claimed the view, so it must always end it even if write_pair()
+     * throws - TODO 1212 (matches send_frozen() / TODO 953). Declared before
+     * save_load_mutex so the mutex unwinds before ~ends_view takes this->latch.
+     */
+    const int64_t frozen_ns = v->frozen_ns;
+    const uint64_t frozen_mods = v->mods;
+    const uint64_t log_mark = v->log_mark;
+    struct ends_view {
+        shard* s;
+        std::shared_ptr<save_view>& held;
+        ~ends_view() {
+            auto* claimed = held.get();
+            // drop borrowed arena views before commit() may move pages
+            held.reset();
+            unique_latch hold(s->latch);
+            if (save_view_core::ends_view(s->saving_view.get(), claimed))
+                s->end_save_view_holding_lock(true);
+        }
+    } ends{this, v};
+    // Not into a data directory another process holds - TODO 571, 1212.
+    if (std::string why; !barch::data_dir_held(why)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            barch::err({"not saving anything:", why});
+        return false;
+    }
     // test knob, TODO 644: hold the view, latch let go, before writing from it
     static const long hold_ms = [] {
         const char* e = std::getenv("BARCH_TEST_SAVE_WRITE_DELAY_MS");
@@ -1120,7 +1128,11 @@ bool barch::shard::write_frozen() {
         // freeze expects every shard to freeze - TODO 501
         if (save_view_core::may_write(generation, save_view_generation, log_first,
                                       refuse_save_after_failed_load())) {
-            saving = true;
+            struct clear_saving {
+                bool& flag;
+                explicit clear_saving(bool& f) : flag(f) { flag = true; }
+                ~clear_saving() { flag = false; }
+            } mark_saving(saving);
             success = v->empty || write_pair(
                 [&]() {
                     return v->leaves->write_wal(get_leaves().file_name(EXT), [&](std::ostream& of) {
@@ -1132,19 +1144,8 @@ bool barch::shard::write_frozen() {
                         of.write(v->nodes_state.data(), (std::streamsize) v->nodes_state.size());
                     });
                 });
-            saving = false;
         }
     }
-    {
-        unique_latch hold(this->latch);
-        // a clear since the freeze has already dropped it, and the CoW pages
-        if (save_view_core::ends_view(saving_view.get(), v.get()))
-            end_save_view_holding_lock(true);
-    }
-    const int64_t frozen_ns = v->frozen_ns;
-    const uint64_t frozen_mods = v->mods;
-    const uint64_t log_mark = v->log_mark;
-    v.reset();
     if (!success)
         return false;
     // the files are on disk now, so they can be said to hold it - TODO 484.
@@ -1499,20 +1500,7 @@ barch::shard::load_result barch::shard::_load(bool) {
     bool is_leaf = false;
     // save stats in the leaf storage
     auto load_stats_and_root = [&](std::istream &in) {
-        uint32_t w_stats = 0;
-        readp(in, w_stats);
-        if (w_stats != 0) {
-            stream_to_stats(in, t->owned);
-        }
-        readp(in, root);
-        readp(in, is_leaf);
-        {
-            uint64_t sz = 0;
-            readp(in, sz);
-            t->size.store(sz, std::memory_order_relaxed);
-        }
-        read_extra(in);
-
+        read_shard_meta(in, root, is_leaf);
     };
     auto st = std::chrono::high_resolution_clock::now();
     // failed until it's shown otherwise, so a load that throws partway counts
@@ -1687,13 +1675,7 @@ void barch::shard::begin_holding_lock() {
         // and the state a save writes after the pages, the way a freeze takes it
         std::ostringstream ls, ns;
         get_leaves().write_state(ls);
-        uint32_t w_stats = 1;
-        writep(ls, w_stats);
-        stats_to_stream(ls, owned);
-        writep(ls, logical_address(root.logical));
-        writep(ls, root.is_leaf);
-        writep(ls, (size_t) size.load(std::memory_order_relaxed));
-        write_extra(ls);
+        write_shard_meta(ls, true, root, size.load(std::memory_order_relaxed));
         get_nodes().write_state(ns);
         begin_leaves_state = ls.str();
         begin_nodes_state = ns.str();
@@ -1865,16 +1847,35 @@ void barch::shard::tx_state(bool& in_tx, uint64_t& generation) {
     generation = tx_generation;
 }
 
-/** the block _save writes after the leaf arena's state, stats included */
-void barch::shard::write_stats_block(std::ostream& of, const node_ptr& r, uint64_t sz) const {
-    uint32_t w_stats = 1;
+/** shared shard header block written by save, snapshot, freeze, and begin - TODO 1219 */
+void barch::shard::write_shard_meta(std::ostream& of, bool stats, const node_ptr& r, uint64_t sz) const {
+    const uint32_t w_stats = stats ? 1 : 0;
     writep(of, w_stats);
-    stats_to_stream(of, owned);
-    auto at = logical_address(r.logical);
+    if (w_stats)
+        stats_to_stream(of, owned);
+    const auto at = logical_address(r.logical);
     writep(of, at);
     writep(of, r.is_leaf);
     writep(of, sz);
     write_extra(of);
+}
+
+void barch::shard::read_shard_meta(std::istream& in, logical_address& out_root, bool& out_is_leaf) {
+    uint32_t w_stats = 0;
+    readp(in, w_stats);
+    if (w_stats != 0)
+        stream_to_stats(in, owned);
+    readp(in, out_root);
+    readp(in, out_is_leaf);
+    uint64_t sz = 0;
+    readp(in, sz);
+    size.store(sz, std::memory_order_relaxed);
+    read_extra(in);
+}
+
+/** the block _save writes after the leaf arena's state, stats included */
+void barch::shard::write_stats_block(std::ostream& of, const node_ptr& r, uint64_t sz) const {
+    write_shard_meta(of, true, r, sz);
 }
 
 void barch::shard::free_list_bytes(bool nodes, std::string& out, bool& in_tx, uint64_t& generation) {
@@ -2049,20 +2050,10 @@ bool barch::shard::stream_load(const char* data, size_t len, uint64_t shard_no,
     _clear();
     memory_in buf(data + stream_header_size, len - stream_header_size - sizeof(tail));
     std::istream in(&buf);
-    auto* t = this;
     logical_address at_root{nullptr};
     bool is_leaf = false;
     auto load_stats_and_root = [&](std::istream& i) {
-        uint32_t w_stats = 0;
-        readp(i, w_stats);
-        if (w_stats != 0)
-            stream_to_stats(i, t->owned);
-        readp(i, at_root);
-        readp(i, is_leaf);
-        uint64_t sz = 0;
-        readp(i, sz);
-        t->size.store(sz, std::memory_order_relaxed);
-        read_extra(i);
+        read_shard_meta(i, at_root, is_leaf);
     };
     bool ok = get_leaves().stream_load(in, load_stats_and_root) &&
               get_nodes().stream_load(in, [](std::istream&) {});

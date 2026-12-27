@@ -375,8 +375,13 @@ namespace barch {
                 const auto key = l.get_key();
                 k.assign(key.chars(), key.size);
                 uint64_t hash = 0;
-                if (!hash_of(k, hash))
-                    hash = leaf_state::tx_hash_of(l, sh->space_name());
+                if (!hash_of(k, hash)) {
+                    // Unmodified read-through leaf: keep the read-time hash even if the
+                    // leaf expired after being read - TODO 1202.
+                    hash = l.is_tomb()
+                               ? tx_hash(false, {}, 0)
+                               : tx_hash(true, leaf_state::value(&l, sh->space_name()), (int64_t) l.expiry_ms());
+                }
                 f(k, (uint32_t) i, hash);
                 return true;
             });
@@ -499,6 +504,48 @@ namespace barch {
             return out;
         }
 
+        /*
+         * Keys written by a plain command outside a transaction, so tx_plain_wait waits
+         * or parks for a pessimistic lock instead of hitting TXLOCKED at the shard - TODO 1209.
+         */
+        std::vector<size_t> plain_write_args(const std::string& name, size_t argc) {
+            std::vector<size_t> out;
+            if (argc < 2)
+                return out;
+            for (const auto& [i, exclusive] : lock_args(name, argc))
+                if (exclusive)
+                    out.push_back(i);
+            if (!out.empty())
+                return out;
+            if (name == "EXPIRE" || name == "PEXPIRE" || name == "EXPIREAT" || name == "PEXPIREAT"
+                || name == "PERSIST" || name == "GETEX" || name == "GETDEL" || name == "REM"
+                || name == "SETRANGE" || name == "INCRBYFLOAT") {
+                out.push_back(1);
+            } else if (name == "UNLINK") {
+                for (size_t i = 1; i < argc; ++i)
+                    out.push_back(i);
+            } else if (name == "MSETNX") {
+                for (size_t i = 1; i < argc; i += 2)
+                    out.push_back(i);
+            } else if (name == "RENAME" || name == "RENAMENX") {
+                out.push_back(1);
+                if (argc >= 3)
+                    out.push_back(2);
+            } else if (name == "COPY") {
+                if (argc >= 3)
+                    out.push_back(2);
+            } else if (name == "HSET" || name == "HDEL" || name == "HINCRBY" || name == "HINCRBYFLOAT"
+                       || name == "HMSET" || name == "HSETNX" || name == "HGETEX"
+                       || name == "LPUSH" || name == "RPUSH" || name == "LPOP" || name == "RPOP"
+                       || name == "LSET" || name == "LTRIM" || name == "LREM" || name == "LINSERT"
+                       || name == "ZADD" || name == "ZREM" || name == "ZINCRBY"
+                       || name == "ZPOPMIN" || name == "ZPOPMAX"
+                       || name == "ZREMRANGEBYRANK" || name == "ZREMRANGEBYSCORE" || name == "ZREMRANGEBYLEX") {
+                out.push_back(1);
+            }
+            return out;
+        }
+
         std::string lock_key(const key_space_ptr& ks, const std::string& arg) {
             const auto encoded = ks->encode_key(art::value_type(arg.data(), arg.size()));
             const auto v = encoded.get_value();
@@ -548,6 +595,14 @@ namespace barch {
         std::string lock_stored(tx_session& t, const std::string& key, const std::string& arg, bool exclusive,
                                 std::chrono::steady_clock::time_point until, tx_lock_busy* busy, bool listed) {
             const bool had = t.locked.count(key) > 0;
+            // Pre-allocate the set node before taking the lock so recording it cannot
+            // throw bad_alloc and leak the lock in tx_locks - TODO 1206.
+            std::set<std::string>::node_type slot;
+            if (!had) {
+                std::set<std::string> staged;
+                staged.insert(key);
+                slot = staged.extract(staged.begin());
+            }
             tx_locks::taken got;
             if (busy) {
                 got = t.locks->take(t.id, key, exclusive, until);
@@ -569,7 +624,7 @@ namespace barch {
             }
             if (had)
                 return {};
-            t.locked.insert(key);
+            t.locked.insert(std::move(slot));
             if (t.status && listed) {
                 barch::lock_guard l(t.status->m);
                 ++t.status->holds;
@@ -612,10 +667,14 @@ namespace barch {
         // one span's lock, as lock_one takes a key's
         std::string lock_span(tx_session& t, const tx_locks::span& sp, const std::string& said,
                               std::chrono::steady_clock::time_point until, tx_lock_busy* busy) {
-            // tried first, then waited for, shown with the one in the way - TODO 720
-            auto got = t.locks->take_span(t.id, sp, busy ? until : std::chrono::steady_clock::now());
-            if (!busy && !got.ok && !got.deadlock) {
-                tx_waiting_scope waiting(t.status.get(), "a lock on " + said, got.holder);
+            tx_locks::taken got;
+            if (busy) {
+                got = t.locks->take_span(t.id, sp, until);
+            } else {
+                // Peek without inserting into waits first so a throw cannot leak waits - TODO 1205.
+                const auto [k, holder] = t.locks->span_held_by_other(t.id, sp);
+                (void) k;
+                tx_waiting_scope waiting(holder.empty() ? nullptr : t.status.get(), "a lock on " + said, holder);
                 got = t.locks->take_span(t.id, sp, until);
             }
             if (got.deadlock)
@@ -760,10 +819,8 @@ namespace barch {
             return {};
         }
         if (busy) {
-            // one look at each, no wait - TODO 721
-            for (const auto& [i, exclusive] : lock_args(name, args.size())) {
-                if (!exclusive)
-                    continue;
+            // one look at each, no wait - TODO 721, 1209
+            for (const size_t i : plain_write_args(name, args.size())) {
                 const auto key = lock_key(ks, args[i]);
                 auto other = locks->held_by_other(tx_locks::owner_now(), key);
                 if (!other.empty()) {
@@ -776,9 +833,8 @@ namespace barch {
         std::set<std::string> keys;
         if (graph_write)
             keys.insert(graph_lock_key());
-        for (const auto& [i, exclusive] : lock_args(name, args.size()))
-            if (exclusive)
-                keys.insert(lock_key(ks, args[i]));
+        for (const size_t i : plain_write_args(name, args.size()))
+            keys.insert(lock_key(ks, args[i]));
         if (keys.empty())
             return {};
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(get_tx_lock_wait_ms());

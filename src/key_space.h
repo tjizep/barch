@@ -596,6 +596,12 @@ namespace barch {
          */
         static bool fail_space_on_failed_load(const heap::vector<shard_ptr>& shards, bool holding_lock,
                                               const std::function<bool(size_t)>& takes = {});
+        /**
+         * Post-load space invariants shared by LOAD and RETRIEVE - TODO 1214:
+         * empty every shard if any failed, refit range routes, and reload dictionary.
+         */
+        static bool finish_load(const key_space_ptr& ks, bool holding_lock,
+                                const std::function<bool(size_t)>& takes = {});
         bool buffer_insert(const std::string& key, const std::string& value);
         size_t hash_buf_size() const ;
     };

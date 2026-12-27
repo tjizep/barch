@@ -173,6 +173,9 @@ namespace barch {
         bool remove_from_unordered_set(value_type key);
         void write_extra(std::ostream& of) const ;
         void read_extra(std::istream& of);
+        /** shard header framing shared by save, snapshot, freeze, begin, and load - TODO 1219 */
+        void write_shard_meta(std::ostream& of, bool stats, const node_ptr& r, uint64_t sz) const;
+        void read_shard_meta(std::istream& in, logical_address& out_root, bool& out_is_leaf);
         // hash is an index of ART leaves. never set_hashed, never free through it.
         void hash_add_leaf(const node_ptr& leaf);
         void hash_unindex(value_type key);

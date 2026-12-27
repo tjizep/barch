@@ -53947,3 +53947,305 @@ Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `test/barchdtest.p
 `test/rangeshardaudittest.py`, `test/leafstatetest.py`, `test/heapfailtest.py`,
 `CONFIG GET *` check against `test/configtest.py`, foreign cached-miss check, and
 `win32/run_tests.py --list` all passed.
+
+## 1144. Plain Raft writes bypassed pending transaction intents, `read_intents`, and `range_intents` [27-12-2026]
+TODO 1200. In `src/cluster/cluster.cpp`, `COMMITTX` writes `entry_version_txprepare` and
+`entry_version_txcommit` as two separate Raft log entries, even in a single group. Plain
+Raft writes (`entry_version`, `entry_version_unapplied`, `entry_version_batch`,
+`entry_version_batch_applied`) and log commands (`entry_version_command*`) never checked
+`intents`, `read_intents`, or `range_intents`, so a plain write could land between prepare
+and commit and cause lost updates or write skew.
+
+In `group_rt::commit_entry()`, `entry_version_txprepare` now takes `append_lock`
+exclusively so in-flight plain appends finish before prepare's read check and no new plain
+append starts before intents are recorded. Added `has_tx_intents` (fast-path atomic flag),
+`x_cv`, `tx_intent_blocks_locked()`, and `tx_space_pending_locked()`. Plain writes check
+intents before taking `append_lock` shared (waiting up to 50 ms on `x_cv` when not holding
+a shard latch, or refusing immediately with `TRYAGAIN` when `writer_applied` holds a shard
+latch to avoid deadlock with `tx_commit`), then re-check after taking `append_lock` shared.
+`apply_tx()` and `load_xstate()` refresh `has_tx_intents` and notify `x_cv`.
+
+Test: added `test/clustertxaudittest.py` (`TestClusterTxAudit`), verifying plain `SET` /
+`INCR` against write, read, and range intents returns `TRYAGAIN` while unrelated keys
+succeed and all three cluster members end with matching digests; `clustertxtest.py`,
+`clustertxreadtest.py`, `clustertxwalktest.py`, `clustertxwaittest.py`,
+`clustertxsplittest.py`, `clustertxlosttest.py`, and `ci/thread_safety.sh` all passed.
+
+## 1145. `COMMITTX` tore down locks, status, and `tx_live` before checking arity or handling early throws [27-12-2026]
+TODO 1201. `COMMITTX` in `src/cluster_api.cpp` moved `tx->status`, `tx->locks`, and
+`tx->locked` out, cleared `tx->pessimistic`, and decremented `statistics::tx_live` before
+`commit_counted()` validated `argv.size() == 1` or closed `tx->open`. Sending
+`COMMITTX extra_arg` on an open transaction released all pessimistic locks, unlisted it
+from `INFO transactions`, left `tx->open == true`, and underflowed `tx_live` on the next
+`COMMITTX` or `ABORTTX`. An early throw in `commit_counted()` had the same counter bug.
+
+Validated `argv.size() == 1` at the top of `COMMITTX` before touching `tx`. In the `catch`
+path, if `tx->open` is still true, `tx->abort_open()` cleans up the transaction and counts
+the abort once rather than double-decrementing `tx_live`.
+
+Test: verified in `test/txaudittest.py` section 1 (`TestTxAudit`).
+
+## 1146. `overlay_writes()` skipped expired overlay leaves and `tx_overlay_reads::each()` mis-hashed expired read-through leaves [27-12-2026]
+TODO 1202. `overlay_writes()` in `src/cluster_api.cpp` skipped `l.expired()`, so a
+`SET k val PX <short>` over a pre-existing key that expired before `COMMITTX` emitted
+nothing and silently kept the base space's old value. In `src/tx_api.cpp`,
+`tx_overlay_reads::each()` called `leaf_state::tx_hash_of()` on unmodified read-through
+leaves, hashing a key that expired after being read as absent (`0`) instead of its
+read-time value and expiry.
+
+Stopped skipping `l.expired()` in `overlay_writes()` so `leaf_state::fill_record()` emits
+an `erase` record for written leaves that expired while still skipping unmodified reads and
+newly created keys that expired before commit. Updated `tx_overlay_reads::each()` to hash
+unmodified non-tomb overlay leaves by their stored value and expiry regardless of whether
+the leaf expired after being read.
+
+Test: verified in `test/txaudittest.py` section 2 (`TestTxAudit`).
+
+## 1147. `prior_record()` routed by key instead of shard and read through `DEPENDS` sources [27-12-2026]
+TODO 1203. `prior_record()` in `src/cluster_api.cpp` searched via
+`sharded_store(space).search(r.key, ...)`, which routes by `r.key` (wrong shard for
+container keys) and follows `DEPENDS` sources (materializing source keys on rollback).
+
+`prior_record()` now resolves the target shard with `space->place(r, how)` and inspects
+only that shard's local `raw_leaf()`. When a `DEPENDS` space has no local leaf for the key,
+the rollback entry is tagged `'E'` so `commit_here()`'s rollback calls `sh->evict()` rather
+than `remove()`, avoiding a spurious tombstone hiding the source space.
+
+Test: verified in `test/txaudittest.py` section 3 with `BARCH_TEST_TX_FAIL_AT=1`
+(`TestTxAudit`) and `txlocaltest.py`.
+
+## 1148. `overlay_writes()` hardcoded `routing_hash` on range-sharded spaces [27-12-2026]
+TODO 1204. `overlay_writes()` in `src/cluster_api.cpp` stamped every record with
+`barch::aof::routing_hash` even when `space->is_range_sharded()` was true.
+
+Set `r.routing` from `space->is_range_sharded() ? barch::aof::routing_range : barch::aof::routing_hash`.
+
+Test: verified with `txrangedtest.py` and `txlocaltest.py`.
+
+## 1149. Parked pessimistic lock wakes dropped on shared reads/errors/timeouts, unload leaked `waits`, and span cycles checked only the first key [27-12-2026]
+TODO 1205. `shard::call_unblock()` wakes only the first parked waiter, expecting it to pass
+the wake on. `rpc_caller::lock_woken()` returned without waking the next waiter on `p->key`
+after acquiring a shared lock, completing a plain write, or failing on error/timeout.
+`call_blocks()` abandoned `block_retry` on unloaded spaces without calling `stop_waiting()`
+or clearing `tx_lock_waiting()`. In `src/tx_locks.cpp`, `take_span()` hardcoded
+`parked = false`, `ring_through()` followed only the first exclusive key in a blocked span,
+and `lock_span()` called `take_span()` twice on the blocking path.
+
+Passed `tx_lock_wake(p->space, {p->key})` in `lock_woken()` whenever a woken command does
+not retain an exclusive lock on `p->key` (plain writes, shared reads, errors, or timeouts
+after passing `p->key` / behind a parked writer). Added `stop_waiting()` and
+`tx_lock_waiting(..., nullptr)` cleanup in `call_blocks()` on unload refusal. Stored the
+full `span` bounds and `parked` flag in `tx_locks::wait`, walked every exclusive holder in
+the span in `ring_through()`, and added read-only `span_held_by_other()` for `lock_span()`.
+
+Test: added multi-key span cycle test in `test/txlockstest.cpp` and parked dual-reader /
+drop-while-parked checks in `test/txaudittest.py` section 4; `txpessimistictest.py`,
+`txlockparktest.py`, `txdeadlocktest.py`, and `txrangelocktest.py` all passed.
+
+## 1150. `lock_stored()` leaked a key lock permanently on `std::bad_alloc` in `t.locked.insert()` [27-12-2026]
+TODO 1206. `lock_stored()` in `src/tx_api.cpp` acquired the lock in `t.locks->take()`
+before calling `t.locked.insert(key)`. If allocating the `std::set` node threw, the key
+stayed locked in `tx_locks` permanently because `release_locks()` only releases keys in
+`t.locked`.
+
+Pre-allocated the `std::set<std::string>::node_type` before calling `t.locks->take()` and
+inserted it via zero-allocation `t.locked.insert(std::move(slot))`.
+
+Test: verified with `txpessimistictest.py`, `txlockparktest.py`, and `txdeadlocktest.py`.
+
+## 1151. `exec_as_transaction()` leaked an open transaction if `run_queued()` threw [27-12-2026]
+TODO 1207. `exec_as_transaction()` in `src/rpc_caller.h` opened an internal `BEGINTX` on
+`tx_state`, and `finish_call_buffer()`'s cleanup guard did not abort `tx_state` if
+`run_queued()` threw while building `buffered_results`.
+
+Added an RAII `abort_uncommitted` guard inside `exec_as_transaction()` that aborts
+`tx_state` if the scope unwinds while the internally opened transaction is still open.
+
+Test: verified with `txexectest.py`.
+
+## 1152. Raft spaces took `tx_gate` shared for `INFO`, `PING`, `CLIENT`, and read-only `CALLF` [27-12-2026]
+TODO 1208. The non-Raft path in `src/rpc_caller.h` excluded `stats` (`INFO`), `connection`
+(`PING`, `CLIENT`), and `CALLF` / stored functions from `gate_reads` (TODO 705, 720), but
+the Raft path set `gate_reads = true` for all `!is_write()` commands and read-only stored
+functions.
+
+Applied the same exclusions on the Raft path so `INFO transactions` and `PING` stay
+responsive during commits and stored functions do not hold `tx_gate` across their calls.
+
+Test: verified in `test/clustertxaudittest.py` (`TestClusterTxAudit`) and `txgatestest.py`.
+
+## 1153. Non-string plain write commands skipped `tx_plain_wait()` and immediately threw `TXLOCKED` [27-12-2026]
+TODO 1209. `tx_plain_wait()` in `src/tx_api.cpp` extracted keys only via `lock_args()`
+(the 18 commands in `tx_takes`) plus `GRAPH`, so other plain writes (`EXPIRE`, `PEXPIRE`,
+`EXPIREAT`, `PEXPIREAT`, `PERSIST`, `GETEX`, `GETDEL`, `REM`, `SETRANGE`, `INCRBYFLOAT`,
+`MSETNX`, `RENAME`, `RENAMENX`, `COPY`, `UNLINK`, and container writes) skipped waiting and
+failed immediately at `shard::lock_check()` with `TXLOCKED`.
+
+Added `plain_write_args()` in `src/tx_api.cpp` covering those commands and wired
+`tx_plain_wait()` through it for both parked and blocking waits.
+
+Test: verified `EXPIRE`, `SETRANGE`, `INCRBYFLOAT`, `RENAME`, and `MSETNX` waiting cleanly
+in `test/txaudittest.py` section 5 (`TestTxAudit`).
+
+## 1154. Transaction/MVCC lifecycle cleanups [27-12-2026]
+TODO 1210. Fixed four transaction and MVCC lifecycle edge cases:
+- `emptied_locked()` and `emptied()` in `src/key_space.cpp` only checked `art::each_leaf()`
+  and `get_tree_size()`, pooling non-empty unordered scratch spaces with leftover hashed
+  keys. Now counts `get_hash_size()` and drains via `raw_leaves()` when hashed keys exist.
+- Raft `txs` pruning in `src/cluster/cluster.cpp` used wall-clock `now_ms()` (unsigned
+  underflow on backward clock step) and did not run on `entry_version_txabort`. Added
+  monotonic `closed_at` (`steady_clock`) and `prune_closed_txs_locked()` on both commit and
+  abort.
+- Raft `COMMITTX` in `src/cluster_api.cpp` now re-checks `clears_now() != clears_at` after
+  computing shard range hashes so a concurrent clear/load cannot bypass the clear check.
+- Cleared `tx->by_run = false` in `commit_counted()` and `BEGINTX`'s `tx_partial` timeout
+  path in `src/cluster_api.cpp`.
+
+Test: verified unordered `barch.art()` scratch reuse in `test/txaudittest.py` section 6
+(`TestTxAudit`), plus full local and cluster transaction suites (`txlocaltest.py`,
+`txpessimistictest.py`, `txlockparktest.py`, `txdeadlocktest.py`, `txrangelocktest.py`,
+`txexectest.py`, `txsnapshottest.py`, `txrangedtest.py`, `txstatstest.py`, `txgatestest.py`,
+`txspacerollbacktest.py`, `txreusetest.py`, `txforupdatetest.py`, `txlimitstest.py`,
+`txlisttest.py`, `txluautest.py`, `txscripttest.py`, `txgraphtest.py`, `txevictsnaptest.py`,
+`txstoretest.py`, `txaudittest.py`, `clustertxtest.py`, `clustertxreadtest.py`,
+`clustertxwalktest.py`, `clustertxwaittest.py`, `clustertxsplittest.py`,
+`clustertxlosttest.py`, `clustertxaudittest.py`, `txlockstest`, and `ci/thread_safety.sh`).
+
+
+## 1155. `aof::log::append_tx_commit()` left `shard_count = 0` in `last_by_count`, blocking `checkpoint_saved()` permanently [27-12-2026]
+TODO 1211. `append_tx_commit()` writes a `tx_commit` marker with `shard = 0` and
+`shard_count = 0`. `log::note_locked()` in `src/aof_log.cpp` recorded that marker in
+`last_by_count[0]` and `last_by_shard[0]`. In `checkpoint_saved()`, the check
+`for (auto& [count, seq] : last_by_count) if (count != marks.size()) return false` then
+failed forever after a single local `COMMITTX`, so interval shard saves could never
+checkpoint or trim the space's AOF file.
+
+`log::note_locked()` now checks `is_tx_commit(r)` first, advances `last_data` only, and
+returns without touching `last_by_count` or `last_by_shard`.
+
+Test: added a unit test in `test/aoflogtest.cpp` (`checkpoint_saved` + trim after
+`append_tx_commit`) and an end-to-end interval save AOF trim test after `COMMITTX` in
+`test/persistenceaudittest.py` section 3 (`TestPersistenceAudit`). `aoflogtest` and
+`persistenceaudittest.py` both passed.
+
+## 1156. `shard::write_frozen()` leaked `saving` and `saving_view` on exception and skipped `data_dir_held()` [27-12-2026]
+TODO 1212. `shard::write_frozen()` in `src/shard.cpp` set `saving = true` and called
+`end_save_view_holding_lock(true)` without RAII guards. An exception from `write_pair()`
+or `sync_log_first()` left `saving == true` and `saving_view` installed forever, wedging
+later saves and `BEGIN`. It also wrote shard files without checking `barch::data_dir_held()`,
+unlike `_save()`.
+
+Added an `ends_view` RAII guard (declared before `save_load_mutex`, resetting `v` before
+taking the write latch and calling `end_save_view_holding_lock(true)`), a `clear_saving`
+RAII guard around `saving = true`, and a `barch::data_dir_held()` check before writing.
+
+Test: built `barchd` and `saveviewtest` under ASan+UBSan; `saveviewtest`,
+`savecowtest.py`, `savefreezetest.py`, `savepairtest.py`, and `ci/thread_safety.sh`
+passed.
+
+## 1157. `aof::log::checkpoint_locked()` advanced `covered` before sync and `trim_to_last_checkpoint()` dropped `ident` without usability/held checks [27-12-2026]
+TODO 1213. `log::checkpoint_locked()` in `src/aof_log.cpp` mutated `covered` before
+checking `queue->broken()`, calling `append_locked()`, and syncing. A partial checkpoint
+refused on a broken queue, or a failed append/sync, left in-memory `covered` ahead of
+what was on disk. In `trim_to_last_checkpoint()`, the compact branch also dropped the
+identity-bearing checkpoint via `queue->remove(drop + 1)` without checking
+`queue->held_bytes()` or `queue->usable()`.
+
+`checkpoint_locked()` now computes `next_covered` into a local variable and commits
+`covered = next_covered` only after the broken check, append, and sync succeed.
+`trim_to_last_checkpoint()` skips the empty-and-rewrite path while `queue->held_bytes() > 0`
+and refuses to remove the last checkpoint when `!queue->usable()`.
+
+Test: added a broken-queue checkpoint test in `test/aoflogtest.cpp`; `aoflogtest`,
+`aoffailtest.py`, `aofintervaltest.py`, `aofsavetest.py`, `aoftorntest.py`,
+`aofcleartest.py`, `aofloadtest.py`, and `aofaheadtest.py` all passed.
+
+## 1158. `RETRIEVE` and `stream_load_space()` omitted `fail_space_on_failed_load()` on partial failure and duplicated post-load finalization [27-12-2026]
+TODO 1214. When `RETRIEVE` in `src/repl_api.cpp` failed partway through installing shards,
+it skipped `key_space::fail_space_on_failed_load()`, leaving earlier shards populated and
+saveable next to failed shards. `stream_load_space()` in `src/stream_backup.cpp` had the
+same gap when a stream ended early (`b == 0` for shard `i`) or threw after loading earlier
+shards. `LOAD`, `RELOAD`, `RETRIEVE`, and `stream_load_space()` also repeated the same
+post-load sequence (`fail_space_on_failed_load()`, `refit_routes()`, dictionary load).
+
+Added `key_space::finish_load()` in `src/key_space.h` and `src/key_space.cpp` and switched
+`LOAD` and `RETRIEVE` in `src/repl_api.cpp` to it. Updated `stream_load_space()` in
+`src/stream_backup.cpp` to track loaded shards and mark the space failed on truncated
+streams (`b == 0`) or mid-load exceptions.
+
+Test: added truncated `barch.store.load` check in `test/persistenceaudittest.py` section 4
+(`TestPersistenceAudit`), verifying the space ends empty and refuses `SAVE`.
+`failedloadsavetest.py`, `retrievetest.py`, `retrievecrashtest.py`,
+`retrievedicttest.py`, and `streambackuptest.py` all passed.
+
+## 1159. `EXPORT` skipped plain keys on unordered spaces and `IMPORT` silently loaded truncated bulk strings [27-12-2026]
+TODO 1215. `names_in()` in `src/export_api.cpp` walked `art::raw_iterator`, which is empty
+on unordered spaces (`opt_ordered_keys == false`), silently dropping all plain keys while
+still exporting hashes and functions. `IMPORT` read bulk strings with `in.read(...)`
+without checking `in.gcount() == len` or stream state, silently importing zero-padded
+garbage from truncated files, and built a fresh `rpc_caller` for every command.
+
+Changed `names_in()` to walk `t->raw_leaves()` so ordered, hybrid, and unordered spaces
+export the same keys. `IMPORT` now checks `len >= 0`, `in.gcount() == len`, and the
+trailing `\r\n`, returning an error on truncated files, and reuses one `rpc_caller` carrying
+the caller's ACL.
+
+Test: verified unordered `EXPORT`/`IMPORT` and truncated `IMPORT` rejection in
+`test/persistenceaudittest.py` sections 1–2 (`TestPersistenceAudit`), plus `exporttest.py`.
+
+## 1160. `staged::commit()` opened an unlocked 1-shard transaction and leaked `transacted` on throw [27-12-2026]
+TODO 1216. On 1-shard non-Raft spaces, `staged::commit()` in `src/staged.cpp` called
+`t->begin()` and `t->rollback()` without holding the shard latch across `apply_all()`.
+Concurrent writes on shard 0 were folded into the transaction and rolled back on failure,
+and an exception out of `apply_all()` skipped `rollback()` and left `transacted == true`.
+
+Removed the unlocked 1-shard `begin()`/`rollback()` path so all non-Raft spaces use the
+same snapshot-based `put_back()` unwind, tracked `applied_idx` so rollback only restores
+actually-applied entries in reverse order, and wrapped `put_back()` in an RAII guard.
+
+Test: verified with `txlocaltest.py` (including mid-commit fault injection) and
+`persistenceaudittest.py`.
+
+## 1161. `repl_api.cpp` had unguarded `stoi`/`stoull` parsing and held `repl_seen_lock` across `REPLRAFT` RPCs [27-12-2026]
+TODO 1217. `decode_spaces()`, `decode_marks()`, and `REPLAPPLY` origin header parsing in
+`src/repl_api.cpp` called `std::stoi` / `std::stoull` without guarding malformed input,
+which could throw uncaught exceptions or accept trailing garbage. `REPLAPPLY` also held
+`repl_seen_lock` while `flush()` called `commit_to_log()` -> `REPLRAFT` network RPCs,
+stalling all other replication streams whenever a follower forwarded to a slow or dead
+leader.
+
+Added `parse_u64_strict()` and `hex_digit()` to validate numeric and hex fields safely.
+Added `repl_apply_lock` (acquired before `repl_seen_lock`) to serialize overlapping
+`REPLAPPLY` batches and changed `REPLAPPLY` to use `barch::unique_lock` on `repl_seen_lock`,
+unlocking it around `commit_to_log()` inside `flush()` and re-looking up the `repl_seen`
+entry after re-locking.
+
+Test: verified with `ci/thread_safety.sh`, `replsynctest.py`, `repltest.py`, and
+`clusterreplapplytest.py`.
+
+## 1162. `shard::_save()` skipped `log_saved_through` and `write_pair()` leaked `.wal` on `leaves_wal()` failure [27-12-2026]
+TODO 1218. `shard::_save()` in `src/shard.cpp` updated `files_log_mark` without advancing
+`log_saved_through`, so a direct save (including inside a transaction) did not move the
+watermark read by interval checkpointing. In `shard::write_pair()`, a failure in
+`leaves_wal()` returned early without calling `drop_wals()`, leaving a partial leaves
+`.wal` file behind.
+
+Made `log_saved_through` mutable in `src/abstract_shard.h` and advanced it monotonically
+beside `files_log_mark` in `_save()`. Called `drop_wals()` before returning false when
+`leaves_wal()` fails in `write_pair()`.
+
+Test: verified with `savepairtest.py`, `txsavemarktest.py`, `aofsavetest.py`, and
+`aofintervaltest.py`.
+
+## 1163. Consolidate duplicate shard persistence metadata framing into `write_shard_meta()` and `read_shard_meta()` [27-12-2026]
+TODO 1219. Five save/freeze/begin paths in `src/shard.cpp` (`_save`, `save_snapshot`,
+`freeze_for_save_holding_lock`, `begin_holding_lock`, `write_stats_block`) wrote the same
+`(w_stats, owned, root, is_leaf, size, write_extra)` block inline, and `_load` and
+`stream_load` read the same header inline.
+
+Extracted `shard::write_shard_meta()` and `shard::read_shard_meta()` in `src/shard.h` and
+`src/shard.cpp` and switched all five writers and both readers to use them.
+
+Test: verified with `savepairtest.py`, `savecowtest.py`, `savefreezetest.py`,
+`streambackuptest.py`, `retrievetest.py`, `retrievecrashtest.py`, `retrievedicttest.py`,
+and `failedloadsavetest.py`.

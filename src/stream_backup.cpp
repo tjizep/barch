@@ -102,6 +102,7 @@ bool stream_load_space(const key_space_ptr& space,
     // once they're in, however far this gets
     dictionary::files_replaced(space->get_name());
     bool ok = true;
+    size_t loaded_any = 0;
     try {
     for (size_t i = 0; ok && i < n; ++i) {
         if (!space->get_shards()[i])
@@ -118,13 +119,26 @@ bool stream_load_space(const key_space_ptr& space,
         if (b == 0) {
             err = "no blocks for shard " + std::to_string(i);
             ok = false;
+            // Truncated stream after earlier shards loaded: mark this shard failed
+            // so fail_space_on_failed_load empties the whole space and blocks saves - TODO 1214.
+            if (loaded_any > 0) {
+                space->get_shards()[i]->fail_load(false);
+                key_space::fail_space_on_failed_load(space->get_shards(), false);
+            }
         } else if (!stream_load_shard(space, i, bytes, err)) {
             ok = false;
+        } else {
+            ++loaded_any;
         }
     }
     } catch (...) {
-        // next() throws to stop, as a script's load does when it raises. The
-        // shards loaded so far still need their dictionary - TODO 877
+        // next() throws to stop, as a script's load does when it raises.
+        // If some shards already loaded, fail the whole space so a half-loaded
+        // space cannot be saved - TODO 1214, 877.
+        if (loaded_any > 0) {
+            for (const auto& s : space->get_shards())
+                if (s) s->fail_load(false);
+        }
         dictionary::load(space);
         throw;
     }

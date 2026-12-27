@@ -1,0 +1,123 @@
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof.tmp>) = 0
+1784  rename("/home/test/barch/t/savepairtest/savepair_logs/sp_.aof.tmp", "/home/test/barch/t/savepairtest/savepair_logs/sp_.aof") = 0
+1784  fdatasync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1869  fdatasync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data/leaves_sp_0.dat.wal>) = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data/nodes_sp_0.dat.wal>) = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1869  rename("/home/test/barch/t/savepairtest/savepair_data/leaves_sp_0.dat.wal", "/home/test/barch/t/savepairtest/savepair_data/leaves_sp_0.dat") = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1869  rename("/home/test/barch/t/savepairtest/savepair_data/nodes_sp_0.dat.wal", "/home/test/barch/t/savepairtest/savepair_data/nodes_sp_0.dat") = 0
+1869  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1784  fdatasync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fdatasync(16</home/test/barch/t/savepairtest/savepair_logs/sp_.aof>) = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data/leaves_auth0.dat.wal>) = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data/nodes_auth0.dat.wal>) = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1784  rename("/home/test/barch/t/savepairtest/savepair_data/leaves_auth0.dat.wal", "/home/test/barch/t/savepairtest/savepair_data/leaves_auth0.dat") = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1784  rename("/home/test/barch/t/savepairtest/savepair_data/nodes_auth0.dat.wal", "/home/test/barch/t/savepairtest/savepair_data/nodes_auth0.dat") = 0
+1784  fsync(17</home/test/barch/t/savepairtest/savepair_data>) = 0
+1867  +++ killed by SIGKILL +++
+1866  +++ killed by SIGKILL +++
+1865  +++ killed by SIGKILL +++
+1864  +++ killed by SIGKILL +++
+1863  +++ killed by SIGKILL +++
+1862  +++ killed by SIGKILL +++
+1861  +++ killed by SIGKILL +++
+1860  +++ killed by SIGKILL +++
+1859  +++ killed by SIGKILL +++
+1858  +++ killed by SIGKILL +++
+1857  +++ killed by SIGKILL +++
+1856  +++ killed by SIGKILL +++
+1855  +++ killed by SIGKILL +++
+1854  +++ killed by SIGKILL +++
+1853  +++ killed by SIGKILL +++
+1852  +++ killed by SIGKILL +++
+1851  +++ killed by SIGKILL +++
+1850  +++ killed by SIGKILL +++
+1849  +++ killed by SIGKILL +++
+1848  +++ killed by SIGKILL +++
+1847  +++ killed by SIGKILL +++
+1846  +++ killed by SIGKILL +++
+1845  +++ killed by SIGKILL +++
+1844  +++ killed by SIGKILL +++
+1843  +++ killed by SIGKILL +++
+1842  +++ killed by SIGKILL +++
+1841  +++ killed by SIGKILL +++
+1840  +++ killed by SIGKILL +++
+1839  +++ killed by SIGKILL +++
+1838  +++ killed by SIGKILL +++
+1837  +++ killed by SIGKILL +++
+1836  +++ killed by SIGKILL +++
+1835  +++ killed by SIGKILL +++
+1834  +++ killed by SIGKILL +++
+1833  +++ killed by SIGKILL +++
+1832  +++ killed by SIGKILL +++
+1831  +++ killed by SIGKILL +++
+1830  +++ killed by SIGKILL +++
+1829  +++ killed by SIGKILL +++
+1828  +++ killed by SIGKILL +++
+1827  +++ killed by SIGKILL +++
+1826  +++ killed by SIGKILL +++
+1825  +++ killed by SIGKILL +++
+1824  +++ killed by SIGKILL +++
+1823  +++ killed by SIGKILL +++
+1822  +++ killed by SIGKILL +++
+1821  +++ killed by SIGKILL +++
+1820  +++ killed by SIGKILL +++
+1819  +++ killed by SIGKILL +++
+1818  +++ killed by SIGKILL +++
+1817  +++ killed by SIGKILL +++
+1816  +++ killed by SIGKILL +++
+1815  +++ killed by SIGKILL +++
+1814  +++ killed by SIGKILL +++
+1813  +++ killed by SIGKILL +++
+1812  +++ killed by SIGKILL +++
+1811  +++ killed by SIGKILL +++
+1810  +++ killed by SIGKILL +++
+1809  +++ killed by SIGKILL +++
+1808  +++ killed by SIGKILL +++
+1807  +++ killed by SIGKILL +++
+1806  +++ killed by SIGKILL +++
+1805  +++ killed by SIGKILL +++
+1804  +++ killed by SIGKILL +++
+1803  +++ killed by SIGKILL +++
+1802  +++ killed by SIGKILL +++
+1801  +++ killed by SIGKILL +++
+1800  +++ killed by SIGKILL +++
+1799  +++ killed by SIGKILL +++
+1798  +++ killed by SIGKILL +++
+1797  +++ killed by SIGKILL +++
+1796  +++ killed by SIGKILL +++
+1795  +++ killed by SIGKILL +++
+1794  +++ killed by SIGKILL +++
+1793  +++ killed by SIGKILL +++
+1792  +++ killed by SIGKILL +++
+1791  +++ killed by SIGKILL +++
+1790  +++ killed by SIGKILL +++
+1789  +++ killed by SIGKILL +++
+1788  +++ killed by SIGKILL +++
+1787  +++ killed by SIGKILL +++
+1786  +++ killed by SIGKILL +++
+1785  +++ killed by SIGKILL +++
+1784  +++ killed by SIGKILL +++
+1783  +++ killed by SIGKILL +++
+1782  +++ killed by SIGKILL +++
+1780  +++ killed by SIGKILL +++
+1779  +++ killed by SIGKILL +++
+1778  +++ killed by SIGKILL +++
+1777  +++ killed by SIGKILL +++
+1759  +++ killed by SIGKILL +++

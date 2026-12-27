@@ -4631,5 +4631,47 @@
 
 1199. [Done] Remove the per-shard static bloom filter (`static_bloom_filter`) [27-12-2026] Nr 1143 ac4fbf0
 
+1200. [Done] Plain Raft writes bypassed pending transaction intents, read_intents, and range_intents [27-12-2026] Nr 1144 73ffb7a
+
+1201. [Done] `COMMITTX` tore down locks, status, and `tx_live` before checking arity or handling early throws [27-12-2026] Nr 1145 73ffb7a
+
+1202. [Done] `overlay_writes()` skipped expired overlay leaves and `tx_overlay_reads::each()` mis-hashed expired read-through leaves [27-12-2026] Nr 1146 73ffb7a
+
+1203. [Done] `prior_record()` routed by key instead of shard and read through `DEPENDS` sources [27-12-2026] Nr 1147 73ffb7a
+
+1204. [Done] `overlay_writes()` hardcoded `routing_hash` on range-sharded spaces [27-12-2026] Nr 1148 73ffb7a
+
+1205. [Done] Parked pessimistic lock wakes dropped on shared reads/errors/timeouts, unload leaked `waits`, and span cycles checked only the first key [27-12-2026] Nr 1149 73ffb7a
+
+1206. [Done] `lock_stored()` leaked a key lock permanently on `std::bad_alloc` in `t.locked.insert()` [27-12-2026] Nr 1150 73ffb7a
+
+1207. [Done] `exec_as_transaction()` leaked an open transaction if `run_queued()` threw [27-12-2026] Nr 1151 73ffb7a
+
+1208. [Done] Raft spaces took `tx_gate` shared for `INFO`, `PING`, `CLIENT`, and read-only `CALLF` [27-12-2026] Nr 1152 73ffb7a
+
+1209. [Done] Non-string plain write commands skipped `tx_plain_wait()` and immediately threw `TXLOCKED` [27-12-2026] Nr 1153 73ffb7a
+
+1210. [Done] Transaction/MVCC lifecycle cleanups (unordered scratch pool, monotonic Raft `txs` pruning, Raft clear re-check, `by_run` reset) [27-12-2026] Nr 1154 73ffb7a
+
+1211. [Done] `aof::log::append_tx_commit()` left `shard_count = 0` in `last_by_count`, blocking `checkpoint_saved()` permanently [27-12-2026] Nr 1155 73ffb7a
+
+1212. [Done] `shard::write_frozen()` leaked `saving` and `saving_view` on exception and skipped `data_dir_held()` [27-12-2026] Nr 1156 73ffb7a
+
+1213. [Done] `aof::log::checkpoint_locked()` advanced `covered` before sync and `trim_to_last_checkpoint()` dropped `ident` without usability/held checks [27-12-2026] Nr 1157 73ffb7a
+
+1214. [Done] `RETRIEVE` and `stream_load_space()` omitted `fail_space_on_failed_load()` on partial failure and duplicated post-load finalization [27-12-2026] Nr 1158 73ffb7a
+
+1215. [Done] `EXPORT` skipped plain keys on unordered spaces and `IMPORT` silently loaded truncated bulk strings [27-12-2026] Nr 1159 73ffb7a
+
+1216. [Done] `staged::commit()` opened an unlocked 1-shard transaction and leaked `transacted` on throw [27-12-2026] Nr 1160 73ffb7a
+
+1217. [Done] `repl_api.cpp` had unguarded `stoi`/`stoull` parsing and held `repl_seen_lock` across `REPLRAFT` RPCs [27-12-2026] Nr 1161 73ffb7a
+
+1218. [Done] `shard::_save()` skipped `log_saved_through` and `write_pair()` leaked `.wal` on `leaves_wal()` failure [27-12-2026] Nr 1162 73ffb7a
+
+1219. [Done] Consolidate duplicate shard persistence metadata framing into `write_shard_meta()` and `read_shard_meta()` [27-12-2026] Nr 1163 73ffb7a
+
+
+
 
 

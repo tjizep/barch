@@ -3440,6 +3440,20 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestRangeShardAudit PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd;BARCH_TEST_CHECK_TOMBS=1")
+        # client transaction and MVCC overlay audit: COMMITTX arity, expired overlay writes,
+        # DEPENDS rollback, parked reader wakes, drop-while-parked, plain write waits,
+        # unordered scratch pool - TODO 1201-1203, 1205, 1209-1210
+        add_test(NAME TestTxAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/txaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestTxAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # persistence, AOF, export/import, and streaming load audit - TODO 1211-1215, 1218
+        add_test(NAME TestPersistenceAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/persistenceaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestPersistenceAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag
@@ -4274,6 +4288,13 @@ if (BARCH_CLUSTER AND TEST_OD)
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clusterrangecopytest.py
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(TestClusterRangeLogicalCopy PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
+    # Raft plain writes vs pending transaction intents and Raft tx_gate exclusions - TODO 1200, 1208
+    add_test(NAME TestClusterTxAudit
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustertxaudittest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestClusterTxAudit PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
     # the live split's write fence, and SPLIT again after an unknown answer - TODO 617

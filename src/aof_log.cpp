@@ -155,6 +155,12 @@ namespace barch::aof {
     }
 
     void log::note_locked(const record& r) {
+        if (is_tx_commit(r)) {
+            // A tx commit marker has no shard or shard_count of its own; recording
+            // shard_count=0 in last_by_count permanently blocked checkpoint_saved() - TODO 1211.
+            last_data = std::max(last_data, r.sequence);
+            return;
+        }
         switch (r.type) {
             case record_type::set:
             case record_type::erase:
@@ -256,8 +262,9 @@ namespace barch::aof {
          * never covers less than the last one: the shard files only move forward,
          * so a SAVE that took its mark before a LOAD and finishes after it would
          * otherwise hand the replay the writes the LOAD threw away - TODO 479.
+         * Keep `covered` unchanged until the checkpoint is written and synced - TODO 1213.
          */
-        covered = std::max(covered, std::min(covers, sequence - 1));
+        const uint64_t next_covered = std::max(covered, std::min(covers, sequence - 1));
         if (queue->broken()) {
             /*
              * The way back from a failed sync - TODO 499. Nothing in the file
@@ -266,7 +273,7 @@ namespace barch::aof {
              * broken: dropping records the shard files don't have would lose
              * them for sure rather than maybe.
              */
-            if (covered < last_added)
+            if (next_covered < last_added)
                 throw std::runtime_error("the change log " + queue->name() + " is broken ("
                                          + queue->why_broken() + ") and this save doesn't cover"
                                          " all of it, so it stays broken");
@@ -275,7 +282,7 @@ namespace barch::aof {
             barch::log({"the change log", queue->name(), "was emptied after a save covered"
                         " everything in it, and takes writes again"});
         }
-        r.value = encode_covers(covered);
+        r.value = encode_covers(next_covered);
         r.key = encode_ident(ident);
         const uint64_t at = append_locked(r);
         /*
@@ -285,6 +292,7 @@ namespace barch::aof {
          * skipping records that are still the only copy of themselves.
          */
         queue->sync();
+        covered = next_covered;
         return at;
     }
 
@@ -474,13 +482,15 @@ namespace barch::aof {
             }
             return false;
         });
-        if (drop && drop + 1 == queue->size() && s.index == drop) {
+        if (drop && drop + 1 == queue->size() && s.index == drop && queue->held_bytes() == 0) {
             /*
              * Nothing left but the checkpoint. The file only gives its space
              * back when it's emptied, so empty it and write the checkpoint again,
              * covering the same and carrying the same id. Keeping it where it was
              * would leave a log that once grew holding that size for good.
+             * Skip when room is reserved (clear won't shrink then) or broken - TODO 1213.
              */
+            queue->usable();
             queue->remove(drop + 1);
             checkpoint_locked(space, covered);
         } else if (drop) {

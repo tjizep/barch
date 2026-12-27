@@ -113,6 +113,10 @@ namespace barch {
          */
         std::string held_by_other(const std::string& owner, const std::string& key) const;
         /**
+         * the first exclusive holder other than `owner` inside `s`, or empty - TODO 1205
+         */
+        std::pair<std::string, std::string> span_held_by_other(const std::string& owner, const span& s) const;
+        /**
          * Wait until no transaction other than `owner` holds any of `keys`, up to
          * `until`, for a plain write. The one still in the way, or empty.
          */
@@ -189,6 +193,7 @@ namespace barch {
             bool exclusive{false};
             bool span{false};       // a span's, which doesn't wait behind writers
             bool parked{false};     // a session parked on it, not a thread waiting in take
+            struct span range{};    // full span bounds when `span` is true - TODO 1205
         };
         std::map<std::string, wait> waits BARCH_GUARDED_BY(m);
         /*

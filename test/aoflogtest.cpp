@@ -692,6 +692,63 @@ int main() {
         check(thrown && after_throw, "an apply that throws ends the replay too");
     }
 
+    std::printf("tx commit marker does not block checkpoint_saved (TODO 1211)\n");
+    {
+        ::unlink(path.c_str());
+        aof::log l(path, sync_policy{sync_when::never});
+        l.ensure_identity("shop");
+        uint64_t s1 = 0, s2 = 0, cm = 0;
+        {
+            aof::log::tx_tag tag(42);
+            s1 = l.append_set("shop", "a", "1", 0, 0, 1, 4);
+            s2 = l.append_set("shop", "b", "2", 0, 0, 2, 4);
+        }
+        cm = l.append_tx_commit("shop", "__tx_commit__", 42);
+        check(s1 > 0 && s2 > s1 && cm > s2, "tx writes and commit marker have ascending sequences");
+        // Shards 1 and 2 saved past s1 and s2; shards 0 and 3 had no writes.
+        // Previously append_tx_commit left shard_count=0 in last_by_count and
+        // checkpoint_saved returned false forever.
+        check(l.checkpoint_saved("shop", {0, cm, cm, 0}),
+              "checkpoint_saved succeeds after local tx commit marker");
+        check(l.covered_through() >= cm, "checkpoint covers tx writes and marker");
+        const auto trimmed = l.trim_to_last_checkpoint();
+        check(trimmed.records >= 3, "trim drops both tx writes and the commit marker");
+        check(l.records() == 1, "only the identity-bearing checkpoint remains");
+    }
+
+    std::printf("checkpoint_locked keeps covered unchanged when broken queue refuses it (TODO 1213)\n");
+    {
+        ::unlink(path.c_str());
+        aof::log l(path, sync_policy{sync_when::never});
+        l.ensure_identity("shop");
+        const uint64_t s1 = l.append_set("shop", "k1", "v1", 0, 0, 0, 1);
+        l.checkpoint("shop", s1);
+        const uint64_t before = l.covered_through();
+        const uint64_t s2 = l.append_set("shop", "k2", "v2", 0, 0, 0, 1);
+        const uint64_t s3 = l.append_set("shop", "k3", "v3", 0, 0, 0, 1);
+        queue_file::failing_syncs_for_test = 1;
+        bool sync_threw = false;
+        try {
+            l.sync();
+        } catch (const std::exception&) {
+            sync_threw = true;
+        }
+        check(sync_threw, "injected sync failure marks log broken");
+        bool cp_threw = false;
+        try {
+            // Partial save covering s2 < s3 (last_added) must be refused without advancing covered.
+            l.checkpoint("shop", s2);
+        } catch (const std::exception&) {
+            cp_threw = true;
+        }
+        check(cp_threw, "partial checkpoint on broken log is refused");
+        check(l.covered_through() == before,
+              "covered_through stays at pre-error value after refused checkpoint");
+        // Full save covering s3 resets and advances covered.
+        l.checkpoint("shop", s3);
+        check(l.covered_through() == s3, "full checkpoint recovers and advances covered_through");
+    }
+
     ::unlink(path.c_str());
     std::printf("\n%s\n", failures == 0 ? "all aof log checks pass" : "FAILURES above");
     return failures == 0 ? 0 : 1;

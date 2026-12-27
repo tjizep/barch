@@ -149,6 +149,27 @@ int main() {
         check(queued && got, "b waited behind a, and got m once a gave up");
     }
 
+    std::printf("span ring search follows every exclusive key in the span, not only the first\n");
+    {
+        barch::tx_locks l;
+        // a holds k1, b holds k2 (both inside [k0, k9)); c holds x.
+        l.take("a", "k1", true, never());
+        l.take("b", "k2", true, never());
+        l.take("c", "x", true, never());
+        // b waits for c's x.
+        auto r = l.take("b", "x", true, past());
+        check(!r.ok && !r.deadlock && r.holder == "c", "b waits for c's x");
+        // c takes span [k0, k9): first blocker is a's k1, but b's k2 is also in the span
+        // and b waits for c, closing the cycle c -> b -> c - TODO 1205.
+        barch::tx_locks::span sp{"k0", "k9", false};
+        const auto peek = l.span_held_by_other("c", sp);
+        check(peek.first == "k1" && peek.second == "a", "span_held_by_other peeks first exclusive holder");
+        r = l.take_span("c", sp, past());
+        check(r.deadlock && !r.ring.empty() && r.ring.front() == "b",
+              "c's span detects cycle through second exclusive key (b's k2)");
+        check(!l.waiting("c"), "deadlocked span wait is not left in waits");
+    }
+
     std::printf("\n%s\n", failures == 0 ? "all key lock checks pass" : "FAILURES above");
     return failures == 0 ? 0 : 1;
 }

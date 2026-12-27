@@ -104,13 +104,14 @@ namespace {
         const uint64_t memory_ceiling = barch::get_max_module_memory();
         store.each_shard_read([&](const barch::shard_ptr& t) {
             if (hit_ceiling) return;
-            art::node_ptr first = t->raw_minimum();
-            if (first.null() || !first.is_leaf) return;
-            for (art::raw_iterator i(t, first.const_leaf()->get_key()); i.ok(); i.next()) {
-                const art::leaf *l = i.l();
-                if (!l || !l->live()) continue;
-                auto k = i.key();
-                if (!k.size) continue;
+            // Walk leaf pages directly so unordered spaces (hashed plain keys) are
+            // exported too, not only ART tree leaves - TODO 1215.
+            t->raw_leaves([&](const art::leaf& leaf) {
+                if (hit_ceiling) return;
+                if (!leaf.live()) return;
+                const art::leaf *l = &leaf;
+                auto k = l->get_key();
+                if (!k.size) return;
                 if (barch::meta::is_meta(k)) {
                     /*
                      * A meta key is the space's own state, not a key anyone wrote -
@@ -128,18 +129,18 @@ namespace {
                         auto v = l->raw_value();
                         metas[mname] = std::string(v.chars(), v.size);
                     }
-                    continue;
+                    return;
                 }
                 unsigned nl = encoded_container_name_len(k);
                 if (nl) {
                     std::string name = component_text(k.sub(2, nl - 2));
-                    if (name.empty()) continue;      // the ordered set's member index
+                    if (name.empty()) return;        // the ordered set's member index
                     barch::container_kind kind = barch::container_kind::none;
                     switch (*k.bytes) {
                         case art::tcomposite_list: kind = barch::container_kind::list; break;
                         case art::tcomposite_hash: kind = barch::container_kind::hash; break;
                         case art::tcomposite_ordered_map: kind = barch::container_kind::ordered_map; break;
-                        default: continue;
+                        default: return;
                     }
                     found[name].kind = kind;
                     // an export that stops early and still says it worked is a backup with
@@ -164,7 +165,7 @@ namespace {
                     // set's member index, whose first component is empty. Falling through
                     // to the plain branch exported it as a string key, and the import then
                     // created a key nobody had ever written
-                    continue;
+                    return;
                 } else {
                     found[encoded_key_as_string(k)].kind = barch::container_kind::none;
                     if (get_total_memory() >= memory_ceiling) {
@@ -172,7 +173,7 @@ namespace {
                         return;
                     }
                 }
-            }
+            });
         });
         return found;
     }
@@ -382,6 +383,11 @@ int IMPORT(caller& call, const arg_t& argv) {
                 return call.push_error(g->not_leader().c_str());
     }
     auto table = functions_by_name();
+    // Reuse one caller across the import with the calling user's ACL - TODO 1215.
+    rpc_caller replay;
+    if (!call.get_acl().empty())
+        replay.set_acl(call.get_user(), call.get_acl());
+    replay.set_kspace(call.kspace());
     long long applied = 0;
     std::string line;
     while (std::getline(in, line)) {
@@ -395,16 +401,32 @@ int IMPORT(caller& call, const arg_t& argv) {
                 complete = false;
                 break;
             }
-            int64_t len = strtoll(line.c_str() + 1, nullptr, 10);
-            std::string arg(len < 0 ? 0 : (size_t) len, '\0');
-            if (len > 0) in.read(arg.data(), len);
+            char* end = nullptr;
+            int64_t len = strtoll(line.c_str() + 1, &end, 10);
+            if (end == line.c_str() + 1 || len < 0) {
+                complete = false;
+                break;
+            }
+            std::string arg((size_t) len, '\0');
+            if (len > 0) {
+                in.read(arg.data(), len);
+                if (in.gcount() != len) {
+                    complete = false;
+                    break;
+                }
+            }
             // the terminator after the payload, which getline would otherwise take as a
             // line of its own
-            in.get();
-            in.get();
-            parts.push_back(arg);
+            if (in.get() == EOF || in.get() == EOF) {
+                complete = false;
+                break;
+            }
+            parts.push_back(std::move(arg));
         }
-        if (!complete) break;
+        if (!complete) {
+            return call.push_error(("IMPORT stopped after " + std::to_string(applied)
+                                    + " commands: truncated export file").c_str());
+        }
         auto f = table->find(parts[0]);
         if (f == table->end()) {
             return call.push_error(("the export names a command this server does not have: "
@@ -413,7 +435,6 @@ int IMPORT(caller& call, const arg_t& argv) {
         // replayed through a caller of its own. Handing them this one would push every
         // reply into the reply we are building, and IMPORT answers with a count
         std::vector<std::string> params(parts.begin(), parts.end());
-        rpc_caller replay;
         replay.set_kspace(call.kspace());
         // in a replicated space a command that failed stops the import, with how far
         // it got - TODO 681: a NOTLEADER partway means the lead moved, and the rest

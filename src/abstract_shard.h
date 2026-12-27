@@ -275,7 +275,7 @@ namespace barch {
          * The space's maintenance thread checkpoints the lowest of these that
          * still holds anything back.
          */
-        std::atomic<uint64_t> log_saved_through{0};
+        mutable std::atomic<uint64_t> log_saved_through{0};
         /**
          * The change log mark the files of this shard's last good save hold, set
          * by every save, frozen or not - TODO 740. A save inside a transaction

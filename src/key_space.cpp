@@ -1371,6 +1371,20 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         /** one shard's keys out, its write lock held; `keys` is room to collect them in */
         bool emptied_locked(barch::shard* sh, heap::vector<std::string>& keys) {
             keys.clear();
+            if (sh->get_hash_size() > 0) {
+                // Unordered/hybrid scratch spaces hold hashed keys outside the ART tree - TODO 1210.
+                sh->raw_leaves([&](const art::leaf& l) {
+                    if (keys.size() <= kept_keys) {
+                        const auto k = l.get_key();
+                        keys.emplace_back(k.chars(), k.size);
+                    }
+                });
+                if (keys.size() > kept_keys)
+                    return false;
+                for (const auto& k : keys)
+                    sh->remove(art::value_type{k.data(), k.size()}, [](art::node_ptr) {});
+                return sh->get_tree_size() == 0 && sh->get_hash_size() == 0 && art::minimum(sh).null();
+            }
             art::each_leaf(sh, [&](const art::leaf& l) -> bool {
                 const auto k = l.get_key();
                 keys.emplace_back(k.chars(), k.size);
@@ -1451,7 +1465,7 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             for (const auto& t : space->get_shards()) {
                 if (!dynamic_cast<barch::shard*>(t.get()))
                     return false;
-                total += t->get_tree_size();
+                total += t->get_tree_size() + t->get_hash_size();
             }
             if (total > kept_keys)
                 return false;
@@ -2876,6 +2890,19 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         barch::err({"a shard failed to load, so every shard of the space is empty and"
                     " refuses saves until a LOAD works - TODO 904"});
         return true;
+    }
+    bool key_space::finish_load(const key_space_ptr& ks, bool holding_lock,
+                                const std::function<bool(size_t)>& takes) {
+        if (!ks)
+            return false;
+        const auto& with = ks->get_shards();
+        const bool failed = fail_space_on_failed_load(with, holding_lock, takes);
+        ks->refit_routes(with);
+        if (holding_lock)
+            dictionary::load_holding_lock(ks);
+        else
+            dictionary::load(ks);
+        return !failed;
     }
     void key_space::refit_routes(const heap::vector<shard_ptr>& with) {
         if (!opt_range_sharded)

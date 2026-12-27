@@ -1115,9 +1115,12 @@ struct rpc_caller : caller {
                 stored = true;
                 how = barch::functions::replication_of(ks, convert(params[1]));
             }
-            const bool stored_writes = stored && how != barch::functions::replication::read_only;
-            gate_reads = stored ? !stored_writes
-                                : (fi != barch::barch_functions->end() && !fi->second.is_write());
+            // Same exclusions as the non-Raft path (TODO 705, 720, 1208): INFO/PING/CLIENT
+            // must not block on a stuck commit gate, and scripts may commit transactions.
+            const auto& cats = get_category_map();
+            gate_reads = !stored && fi != barch::barch_functions->end() && !fi->second.is_write()
+                         && name != "CALLF" && !fi->second.cats[cats.at("stats")]
+                         && !fi->second.cats[cats.at("connection")];
             /*
              * A function that may write, run from the log by every member - TODO 673:
              * it lands whole, in log order, so a read and a write in it can't be split
@@ -1645,6 +1648,12 @@ struct rpc_caller : caller {
         const auto what = barch::block_core::after(block_retry, block_space && block_space->is_unloaded(), any_by_name);
         if (what == barch::block_core::after_wake::refuse) {
             block_retry = false;
+            // A pessimistic tx parked on a key lock must clear its wait entry and
+            // INFO wait status when the space is dropped or unloaded - TODO 1205.
+            if (tx_state && tx_state->open && tx_state->locks) {
+                barch::tx_lock_wake(tx_state->space, tx_state->locks->stop_waiting(tx_state->id));
+                barch::tx_lock_waiting(tx_state->status.get(), "", nullptr);
+            }
             push_error("ERR the space was dropped or unloaded while the client waited");
         }
         /*
@@ -1936,13 +1945,25 @@ struct rpc_caller : caller {
         call(p->args, p->f);
         lock_mode = lock_wait::park;
         set_kspace(was);
-        if (!lock_busy)
+        if (!lock_busy) {
+            // call_unblock wakes one waiter at a time; pass the wake on when this
+            // command did not keep an exclusive lock on p->key (plain write, shared
+            // read, deadlock, or error) so queued readers/waiters do not stall - TODO 1205.
+            if (!timed_out) {
+                const bool shared_read = p->name == "GET" || p->name == "MGET" || p->name == "EXISTS"
+                                         || p->name == "STRLEN" || barch::tx_walks(p->name);
+                if (!p->in_tx || !errors.empty() || !tx_state->open || shared_read)
+                    barch::tx_lock_wake(p->space, {p->key});
+            }
             return;                 // it ran: its answer is in results
+        }
         results.clear();
         errors.clear();
         auto busy = std::move(lock_busy);
         lock_busy = {};
         if (timed_out || std::chrono::steady_clock::now() >= p->until) {
+            if (!timed_out && (busy.key != p->key || busy.behind_parked))
+                barch::tx_lock_wake(p->space, {p->key});
             errors.emplace_back(p->in_tx ? barch::tx_lock_timed_out(*tx_state, busy) + ": ABORTTX or COMMITTX ends it"
                                          : barch::tx_plain_timed_out(busy));
             return;
@@ -2058,6 +2079,15 @@ struct rpc_caller : caller {
         if (begin == barch::barch_functions->end() || commit == barch::barch_functions->end())
             return false;
         const std::vector<std::string> begin_args{"BEGINTX"}, commit_args{"COMMITTX"};
+        // Abort any internally opened transaction if run_queued() or commit throws - TODO 1207.
+        struct abort_uncommitted {
+            std::shared_ptr<barch::tx_session>& tx;
+            bool armed{false};
+            ~abort_uncommitted() {
+                if (armed && tx && tx->open)
+                    tx->abort_open();
+            }
+        } guard{tx_state};
         for (int attempt = 1;; ++attempt) {
             ks = space;
             if (this->call(begin_args, begin->second.call) != 0 || !tx_state->open) {
@@ -2066,10 +2096,14 @@ struct rpc_caller : caller {
                 failed = errors.empty() ? std::string("ERR EXEC could not begin its transaction") : errors[0];
                 return true;
             }
+            guard.armed = true;
             run_queued();
             ks = space;
-            if (this->call(commit_args, commit->second.call) == 0)
+            if (this->call(commit_args, commit->second.call) == 0) {
+                guard.armed = false;
                 return true;
+            }
+            guard.armed = false;
             const std::string why = errors.empty() ? std::string("ERR EXEC could not commit") : errors[0];
             if (why.find("TXCONFLICT") == std::string::npos || attempt >= exec_tries) {
                 failed = attempt >= exec_tries ? why + " (EXEC ran " + std::to_string(attempt) + " times)" : why;

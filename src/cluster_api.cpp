@@ -348,13 +348,14 @@ namespace {
             // on this thread: glob's queue and worker threads were most of what a small
             // commit cost, and its callback isn't safe to run on several at once - TODO 710
             art::each_leaf(sh, [&](const art::leaf& l) -> bool {
-                if (l.deleted() || l.expired())     // as glob skipped them
+                if (l.deleted())
                     return true;
                 const auto key = l.get_key();
                 /*
                  * Kept from a read and never changed since: not a write - TODO 701. One
                  * never written is a copy as it was read (TODO 755); one written back to
-                 * what was read isn't one either.
+                 * what was read isn't one either. A written key that expired before
+                 * COMMITTX is emitted as an erase via fill_record() - TODO 1202.
                  */
                 uint64_t read_hash = 0;
                 if (reads && (!reads->hash_of(std::string(key.chars(), key.size), read_hash)
@@ -365,7 +366,7 @@ namespace {
                 barch::leaf_state::fill_record(l, sh->space_name(), r);
                 r.shard = (uint32_t) i;
                 r.shard_count = (uint32_t) space->get_shard_count();
-                r.routing = barch::aof::routing_hash;
+                r.routing = space->is_range_sharded() ? barch::aof::routing_range : barch::aof::routing_hash;
                 std::vector<uint8_t> encoded;
                 barch::aof::encode(r, encoded);
                 out.add(at++, std::string((const char*) encoded.data(), encoded.size()));
@@ -375,22 +376,40 @@ namespace {
         return true;
     }
 
-    /** the write that puts `r`'s key back as `space` holds it now - TODO 450 */
+    /**
+     * What puts `r`'s key back as `space` holds it locally now - TODO 450, 1203.
+     * Prefix 'R' means apply the encoded aof::record; prefix 'E' means the shard
+     * had no local leaf over a DEPENDS source, so rollback evicts instead of
+     * inserting a tombstone. Caller holds the target shard's write latch.
+     */
     std::string prior_record(const barch::key_space_ptr& space, const barch::aof::record& r) {
         barch::aof::record back = r;
         back.type = barch::aof::record_type::erase;
         back.value.clear();
         back.expiry_ms = 0;
         back.options = 0;
-        barch::sharded_store store(space);
-        store.search(art::value_type(r.key.data(), r.key.size()), [&](const art::node_ptr& n) {
-            if (!barch::leaf_state::is_live(n))
-                return;
-            barch::leaf_state::fill_record(*n.const_leaf(), art::space_of(n), back);
-        });
+        bool evict_only = false;
+        barch::key_space::placed how;
+        const size_t at = space->place(r, how);
+        if (at < space->get_shard_count()) {
+            back.shard = (uint32_t) at;
+            auto t = space->get(at);
+            if (auto* sh = dynamic_cast<barch::shard*>(t.get())) {
+                const auto n = sh->raw_leaf(art::value_type(r.key.data(), (unsigned) r.key.size()));
+                if (barch::leaf_state::is_live(n)) {
+                    barch::leaf_state::fill_record(*n.const_leaf(), sh->space_name(), back);
+                } else if (n.null() && space->source()) {
+                    evict_only = true;
+                }
+            }
+        }
         std::vector<uint8_t> encoded;
         barch::aof::encode(back, encoded);
-        return {(const char*) encoded.data(), encoded.size()};
+        std::string out;
+        out.reserve(1 + encoded.size());
+        out.push_back(evict_only ? 'E' : 'R');
+        out.append((const char*) encoded.data(), encoded.size());
+        return out;
     }
 
     /*
@@ -776,8 +795,18 @@ namespace {
                 before.each([&](uint64_t j, const std::string& back) {
                     if (j >= at)
                         return false;
+                    if (back.size() < 2)
+                        return true;
                     barch::aof::record b;
-                    barch::aof::decode((const uint8_t*) back.data(), (uint32_t) back.size(), b);
+                    barch::aof::decode((const uint8_t*) back.data() + 1, (uint32_t) (back.size() - 1), b);
+                    if (back[0] == 'E') {
+                        if (b.shard < space->get_shard_count()) {
+                            auto t = space->get(b.shard);
+                            if (auto* sh = dynamic_cast<barch::shard*>(t.get()))
+                                sh->evict(art::value_type(b.key.data(), (unsigned) b.key.size()));
+                        }
+                        return true;
+                    }
                     std::string ignored;
                     barch::repl::apply_one(space, b, ignored);
                     return true;
@@ -896,6 +925,7 @@ extern "C" {
             }
             if (space->tx_partial.load() > 0) {
                 tx->open = false;
+                tx->by_run = false;
                 tx->overlay.reset();
                 tx->reads.reset();
                 tx->space.reset();
@@ -989,6 +1019,8 @@ extern "C" {
      * else counts it out.
      */
     int COMMITTX(caller& call, const arg_t& argv) {
+        if (argv.size() != 1)
+            return call.wrong_arity();
         auto* tx = call.transaction();
         const bool was_open = tx && tx->open;
         // listed, as committing, until it's answered - TODO 720
@@ -1035,8 +1067,13 @@ extern "C" {
                 r = commit_counted(call, argv, out, listed.s.get());
             } catch (...) {
                 if (was_open) {
-                    --statistics::tx_live;
-                    ++statistics::tx_aborts;
+                    if (tx && tx->open) {
+                        // commit_counted threw before closing tx: clean it up and count once
+                        tx->abort_open();
+                    } else {
+                        --statistics::tx_live;
+                        ++statistics::tx_aborts;
+                    }
                 }
                 throw;
             }
@@ -1082,6 +1119,7 @@ extern "C" {
             }
         } give_back{overlay, reads, versions, snapshot};
         tx->open = false;
+        tx->by_run = false;
         tx->failed.clear();
         tx->overlay.reset();
         tx->reads.reset();
@@ -1256,6 +1294,10 @@ extern "C" {
             });
             if (lost)
                 return refused(call, out, "ERR a range the transaction walked is in no raft group");
+            // Re-check after range hashing: a concurrent clear/load in between would let
+            // tx_range_hash see the post-clear store - TODO 1210.
+            if (reads && reads->versions && reads->versions->clears_now() != reads->clears_at)
+                return refused(call, out, "ERR TXCONFLICT a key the transaction read has changed since it was read");
         }
         std::string groups;
         for (const auto& [n, part] : parts)

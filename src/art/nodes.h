@@ -1277,7 +1277,9 @@ namespace art {
             return {s(), val_len()};
         }
 
-        [[nodiscard]] value_type get_value() const {
+        // Stored bytes without decompression. Call barch::leaf_state::value()
+        // when reading user values - TODO 1198.
+        [[nodiscard]] value_type raw_value() const {
             return {s(), val_len()};
         }
 

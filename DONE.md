@@ -53889,3 +53889,38 @@ hand-off, while installing a newer post-split snapshot (TODO 1160) still narrows
 Test: 5 consecutive runs of `test/clustersplitlivetest.py`, `test/clusteraudittest.py`
 (including TODO 1160), and `ci/thread_safety.sh cmake-build-ubsan` all passed under
 ASan+UBSan.
+
+## 1142. Centralize remaining leaf-state queries, decoded reads, expiry/compress transitions, and record/hash encoding in `barch::leaf_state` and rename `leaf::get_value()` to `raw_value()` [27-12-2026]
+TODO 1198. Outside `src/art/` and `src/shard.cpp`, 11 files still branched on `is_tomb()`,
+20+ files branched on `is_compressed()` or called `dictionary::decompress()`, 5 expiry
+updaters hand-rolled `art::make_leaf()` with leaf flags (`HGETEX` in `src/hash_api.cpp`
+dropped `is_compressed()`), `compress_one()` in `src/keys_api.cpp` drove hash/tree
+compression transitions directly, and `REM` in `src/keys_api.cpp` called `get_value()`
+without decompressing (returning raw compressed bytes).
+
+Renamed `art::leaf::get_value()` to `art::leaf::raw_value()` in `src/art/nodes.h` so
+callers cannot silently read compressed bytes through `get_value()`. Expanded
+`barch::leaf_state` (`src/leaf_state.h`, implemented in `src/shard.cpp`) with:
+- `is_live()`, `is_tomb()`, `can_pin()`, `try_uncompressed()`
+- `value()` and `carry()` (`src/plain_value.h` now forwards to `leaf_state`)
+- `tx_hash_of()` and `fill_record()`
+- `with_expiry()` and `set_compressed()`
+
+Migrated `src/keys_api.cpp` (also fixing `REM` on compressed keys and moving the foreign
+`is_tomb` checks inside `with_key_read`), `src/hash_api.cpp` (including `HGETEX`),
+`src/sharded_store.cpp`, `src/tx_api.cpp`, `src/cluster_api.cpp`,
+`src/cluster/cluster.cpp`, `src/export_api.cpp`, `src/function_api.cpp`,
+`src/foreign/foreign.cpp`, `src/foreign/luau_bindings.cpp`, `src/key_range.cpp`,
+`src/ordered_api.cpp`, and `src/key_type.h`, plus raw-by-design container/meta/auth/test
+sites to `raw_value()`.
+
+Static check: zero direct `l->is_tomb()`, `l->is_compressed()`, or
+`dictionary::decompress()` calls remain outside `src/art/`, `src/shard.cpp`, `src/shard.h`,
+and `src/leaf_state.h`.
+
+Test: built `barchd` and `liblbarch.so` under ASan+UBSan. Added compressed `REM`,
+`EXPIRE`, and `GETEX PERSIST` checks to `test/leafstatetest.py` across ordered, hybrid,
+and unordered spaces. `leafstatetest.py`, `rangeshardaudittest.py`, `heapfailtest.py`,
+`oldhashedfieldstest.py`, `clustertxreadtest.py`, `clustertxwalktest.py`,
+`clusterrangecopytest.py`, `clusteraudittest.py`, `clustersplitlivetest.py`,
+`TestRangeShedOrder` (`318 of 3999` downward steps), and `ci/thread_safety.sh` all passed.

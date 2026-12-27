@@ -148,7 +148,7 @@ namespace functions {
         auto key = function_key(q, art::value_type{folded.data(), folded.size()});
         barch::sharded_store store(space);
         return store.search(key, [&](const art::node_ptr& n) {
-            auto v = n.const_leaf()->get_value();
+            auto v = n.const_leaf()->raw_value();
             source.assign(v.chars(), v.size);
         });
     }
@@ -853,10 +853,7 @@ namespace functions {
 
     /** A leaf's value from `offset`, decompressed. False when that's past the end */
     static inline bool value_from(const art::node_ptr& n, size_t offset, art::value_type& out) {
-        auto cl = n.const_leaf();
-        auto v = cl->get_value();
-        if (cl->is_compressed())
-            v = dictionary::decompress(art::space_of(n), v);
+        auto v = barch::leaf_state::value(n);
         if (offset > v.size)
             return false;
         out = {v.bytes + offset, v.size - offset};
@@ -1126,14 +1123,8 @@ namespace functions {
             // through search_state rather than search, so a cached source miss is not
             // reported as though nothing had ever been looked for - TODO 148
             auto st = store.search_state(converted.get_value(), [&](const art::node_ptr& n) {
-                auto cl = n.const_leaf();
-                auto v = cl->get_value();
-                if (cl->is_compressed()) {
-                    auto d = dictionary::decompress(art::space_of(n), v);
-                    value.assign(d.chars(), d.size);
-                } else {
-                    value.assign(v.chars(), v.size);
-                }
+                auto v = barch::leaf_state::value(n);
+                value.assign(v.chars(), v.size);
             });
             switch (st) {
                 case barch::sharded_store::read_state::present:
@@ -1423,7 +1414,7 @@ namespace functions {
                 auto node = t->search(key);
                 if (node.null() || !node.is_leaf)
                     return;
-                value_text(kind, n, node.const_leaf()->get_value(), value);
+                value_text(kind, n, node.const_leaf()->raw_value(), value);
                 found = true;
             });
             return found;
@@ -3878,7 +3869,7 @@ int GETF(caller& call, const arg_t& argv) {
     barch::sharded_store store(call.kspace());
     int r = call.ok();
     bool found = store.search(key, [&](const art::node_ptr& n) {
-        r = call.push_bulk(n.const_leaf()->get_value());
+        r = call.push_bulk(n.const_leaf()->raw_value());
     });
     return found ? r : call.push_null();
 }

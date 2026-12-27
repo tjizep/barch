@@ -39,7 +39,7 @@ namespace barch::meta {
         auto k = key(q, name);
         barch::sharded_store store(space);
         return store.search(k, [&](const art::node_ptr& n) {
-            auto v = n.const_leaf()->get_value();
+            auto v = n.const_leaf()->raw_value();
             out.assign(v.chars(), v.size);
         });
     }

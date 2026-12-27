@@ -54,11 +54,7 @@ static void maybe_erase(const shard_ptr& t, const std::string& kstr,
 }
 
 static int push_get_value(caller& call, const art::node_ptr& n) {
-    auto cl = n.const_leaf();
-    auto vt = cl->get_value();
-    if (cl->is_compressed())
-        vt = dictionary::decompress(art::space_of(n), vt);
-    return call.push_vt(vt);
+    return call.push_vt(barch::leaf_state::value(n));
 }
 
 static int reply_after_wait(caller& call, art::value_type key, bool as_exists, bool dec_resp,

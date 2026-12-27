@@ -4627,3 +4627,6 @@
 
 1197. [Done] `group_rt::load_xstate()` widened a split group's shard run from an older local snapshot on restart [26-12-2026] Nr 1141 142979a
 
+1198. [Done] Centralize remaining leaf-state queries, decoded reads, expiry/compress transitions, and record/hash encoding in `barch::leaf_state` and rename `leaf::get_value()` to `raw_value()` [27-12-2026] Nr 1142 334cbe8
+
+

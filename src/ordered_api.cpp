@@ -127,7 +127,7 @@ static void insert_ordered(const barch::shard_ptr& t, composite &score_key, comp
     // looked up rather than learned from insert's callback, which only fires on a
     // replacement - with update false an existing key is kept and it says nothing
     auto was = t->search(sk);
-    const bool existed = !was.null() && was.is_leaf && !was.const_leaf()->is_tomb();
+    const bool existed = barch::leaf_state::is_live(was);
     t->insert(sk, value, update);
     try {
         t->insert(mk, sk, update);
@@ -317,7 +317,7 @@ int ZADD(caller& call, const arg_t &argv) {
     };
     auto fcfk = [&](const art::node_ptr &val) -> void {
         if (val.is_leaf) {
-            t->remove(val.const_leaf()->get_value());
+            t->remove(val.const_leaf()->raw_value());
         }
         --fkadded;
     };
@@ -371,7 +371,7 @@ int ZADD(caller& call, const arg_t &argv) {
         if (!found.null() && found.is_leaf) {
             auto fl = found.const_leaf();
             if (fl->live()) {
-                auto sk = fl->get_value();
+                auto sk = fl->raw_value();
                 if (sk.size >= score_prefix.size + numeric_key_size) {
                     old_score = conversion::enc_bytes_to_dbl(
                         sk.sub(score_prefix.size, numeric_key_size));
@@ -496,7 +496,7 @@ int ZREM(caller& call, const arg_t& argv) {
             auto l = leaf.const_leaf();
             if (l->live()) {
                 const uint32_t mk = keep(wanted);
-                found.emplace_back(mk, keep(l->get_value()));
+                found.emplace_back(mk, keep(l->raw_value()));
             }
         }
         qmember->pop(1);
@@ -1297,7 +1297,7 @@ static bool member_score(barch::sharded_store& kstore, const std::string& set,
         auto l = n.const_leaf();
         if (!l->live()) return;
         // the index holds the score key, and the score is the component after the name
-        auto sk = l->get_value();
+        auto sk = l->raw_value();
         if (sk.size < prefix.size + numeric_key_size) return;
         out = conversion::enc_bytes_to_dbl(sk.sub(prefix.size, numeric_key_size));
         found = true;
@@ -2002,7 +2002,7 @@ int ZSCAN(caller& call, const arg_t& argv) {
             if (!k.starts_with(prefix)) return;
             const art::leaf *l = i.l();
             if (!l || !l->live()) continue;
-            auto sk = l->get_value();
+            auto sk = l->raw_value();
             if (sk.size < score_prefix.size + numeric_key_size) continue;
             const auto member = sk.sub(score_prefix.size + numeric_key_size);
             const auto cost = sizeof(std::string) + member.size + (noscores ? 0 : sizeof(double));

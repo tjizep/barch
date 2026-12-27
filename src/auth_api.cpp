@@ -466,7 +466,7 @@ bool authenticate_user(const std::string& user, const std::string& secret,
     key += u;
     read_lock read(a);
     auto s = a->search(key);
-    if (!s.null() && s.const_leaf()->get_value() == art::value_type{secret}) {
+    if (!s.null() && s.const_leaf()->raw_value() == art::value_type{secret}) {
         acl = cats.empty() ? get_all_acl() : cats2vec(cats);
         return true;
     }
@@ -513,7 +513,7 @@ extern "C"
             key = SECRET_PREFIX;
             key += user.to_string();
             auto s = a->search(key);
-            matched = !s.null() && s.const_leaf()->get_value() == secret;
+            matched = !s.null() && s.const_leaf()->raw_value() == secret;
         }
         /*
          * set_acl after the lock, not under it - TODO 1099. set_acl reads the

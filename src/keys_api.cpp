@@ -998,10 +998,7 @@ int GETEX(caller& call, const arg_t& argv) {
             return;
         }
         auto updater = [&t, persist, when](const art::node_ptr &leaf) -> art::node_ptr {
-            if (leaf.null()) return leaf;
-            auto l = leaf.const_leaf();
-            return art::make_leaf(t->get_ap(), l->get_key(), l->get_value(),
-                                  persist ? 0 : when, l->is_volatile(), l->is_compressed());
+            return barch::leaf_state::with_expiry(t->get_ap(), leaf, persist ? 0 : when);
         };
         t->update(converted.get_value(), updater);
     });
@@ -1502,7 +1499,7 @@ static int move_value(barch::sharded_store& store, art::value_type from,
         }
         auto cl = n.const_leaf();
         // room for the copy below before the destination changes - TODO 1104
-        barch::work::need(barch::work::string_bytes(cl->get_value().size));
+        barch::work::need(barch::work::string_bytes(cl->raw_value().size));
         // the bytes are copied out before anything is written, because writing to the
         // destination can move or free the leaf being read when both are on one shard.
         // leaf::options() set keep_ttl, so a RENAME onto a key with a TTL kept it -
@@ -1950,11 +1947,11 @@ int GET(caller& call, const arg_t& argv) {
         return call.push_null();
     if (call.is_collecting_exec())
         return call.push_error("FOREIGN GET inside MULTI is not supported");
-    art::node_ptr leaf;
+    bool tombed = false;
     store.with_key_read(key, [&](const barch::shard_ptr& t) {
-        leaf = t->raw_leaf(key);
+        tombed = barch::leaf_state::is_tomb(t->raw_leaf(key));
     });
-    if (!leaf.null() && leaf.cl()->is_tomb() && !leaf.cl()->expired()) {
+    if (tombed) {
         ++statistics::foreign_misses;
         return call.push_null();
     }
@@ -2156,10 +2153,7 @@ int PERSIST(caller& call, const arg_t& argv) {
         auto l = n.const_leaf();
         if (!l->is_expiry()) return;
         auto updater = [&t](const art::node_ptr &leaf) -> art::node_ptr {
-            if (leaf.null()) return leaf;
-            auto ol = leaf.const_leaf();
-            return art::make_leaf(t->get_ap(), ol->get_key(), ol->get_value(),
-                                  0, ol->is_volatile(), ol->is_compressed());
+            return barch::leaf_state::with_expiry(t->get_ap(), leaf, 0);
         };
         removed = t->update(converted.get_value(), updater);
     });
@@ -2196,55 +2190,8 @@ static int compress_one(caller& call, const arg_t& argv, bool compress) {
     }
 
     bool changed = false;
-    auto fc = [&](const art::node_ptr &) -> void {};
     store.with_key_write(key, [&](const barch::shard_ptr& t) {
-        auto n = t->raw_leaf(key);
-        if (n.null() || !n.is_leaf) return;
-        // peek_leaf: asking about a key's storage is not reading the key, and
-        // stamping it here would tell the background clock a lie. See DONE 297.
-        const art::leaf *cl = n.peek_leaf();
-        if (!cl->live()) return;
-        // container, meta and function leaves are read raw and stay uncompressed;
-        // plain keys in an unordered space have is_hashed() set since DONE 1076 and
-        // are allowed here - TODO 1176
-        if (key.size && (art::is_meta_lead(key.bytes[0]) || art::is_container_lead(key.bytes[0])
-                         || key.bytes[0] == art::tfunction))
-            return;
-        if (cl->is_compressed() == compress) return; // already as asked
-
-        auto v = cl->get_value();
-        art::value_type out;
-        if (compress) {
-            out = dictionary::compress(art::space_of(n), v);
-            // empty means the dictionary is still training - the call above fed
-            // it a sample - or that it would not have been smaller anyway
-            if (out.empty() || out.size >= v.size) return;
-        } else {
-            out = dictionary::decompress(art::space_of(n), v);
-            if (out.empty()) return;
-        }
-
-        // the compressor hands back a buffer it reuses, and insert runs after
-        // the tree has moved things around, so take a copy first. Its room is
-        // reserved before the key changes - TODO 1105
-        barch::work::need(out.size);
-        heap::vector<uint8_t> held(out.bytes, out.bytes + out.size);
-        const bool in_hash = cl->is_hashed();
-        art::key_options options;
-        options.set_keep_ttl(false);
-        options.set_expiry(cl->expiry_ms());
-        options.set_volatile(cl->is_volatile());
-        options.set_compressed(compress);
-        // route through hash_insert for unordered plain keys and tree_insert for
-        // tree keys (including hybrid) - TODO 1176
-        if (in_hash)
-            t->hash_insert(options, key, art::value_type{held.data(), held.size()}, true, fc);
-        else
-            t->tree_insert(options, key, art::value_type{held.data(), held.size()}, true, fc);
-        --statistics::insert_ops;   // not a user insert
-        if (compress)
-            statistics::value_bytes_compressed += v.size - held.size();
-        changed = true;
+        changed = barch::leaf_state::set_compressed(*t, key, compress);
     });
     return call.push_ll(changed ? 1 : 0);
 }
@@ -2300,11 +2247,11 @@ int EXISTS(caller& call, const arg_t& argv) {
         if (argv.size() == 2 && call.kspace()->has_foreign()) {
             if (call.is_collecting_exec())
                 return call.push_error("FOREIGN EXISTS inside MULTI is not supported");
-            art::node_ptr leaf;
+            bool tombed = false;
             store.with_key_read(key, [&](const barch::shard_ptr& t) {
-                leaf = t->raw_leaf(key);
+                tombed = barch::leaf_state::is_tomb(t->raw_leaf(key));
             });
-            if (!leaf.null() && leaf.cl()->is_tomb() && !leaf.cl()->expired()) {
+            if (tombed) {
                 ++statistics::foreign_misses;
                 return call.push_ll(0);
             }
@@ -2384,15 +2331,8 @@ static int expire_command(caller& call, const arg_t& argv, bool millis, bool abs
         } else if (spec.lt) {
             if (l->is_expiry() && spec.ttl >= l->expiry_ms()) { refuse(); return; }
         }
-        auto updater = [&t,spec](const art::node_ptr &leaf) -> art::node_ptr {
-            if (leaf.null()) {
-                return leaf;
-            }
-            auto l = leaf.const_leaf();
-            return art::make_leaf(t->get_ap(), l->get_key(),
-                l->get_value(),
-                spec.ttl, l->is_volatile(),
-                l->is_compressed());
+        auto updater = [&t, spec](const art::node_ptr &leaf) -> art::node_ptr {
+            return barch::leaf_state::with_expiry(t->get_ap(), leaf, spec.ttl);
         };
         answered = true;
         reply = t->update(l->get_key(), updater) ? call.push_ll(1) : call.push_ll(0);
@@ -2601,7 +2541,7 @@ int REM(caller& call, const arg_t& argv) {
         if (n.null()) {
             r = call.push_null();
         } else {
-            auto vt = n.const_leaf()->get_value();
+            auto vt = barch::leaf_state::value(n);
             r = call.push_vt(vt);
         }
     };

@@ -775,7 +775,7 @@ int art::range(const art::tree *t, art::value_type key, art::value_type key_end,
             const art::leaf *only = lb.peek_leaf();
             if (only && !only->expired() && only->compare(key_end) <= 0) {
                 ++statistics::iter_range_ops;
-                return cb(data, only->get_key(), only->get_value());
+                return cb(data, only->get_key(), only->raw_value());
             }
             return 0;
         }
@@ -789,7 +789,7 @@ int art::range(const art::tree *t, art::value_type key, art::value_type key_end,
                         // upper bound is not
                         if (!leaf->expired()) {
                             ++statistics::iter_range_ops;
-                            int r = cb(data, leaf->get_key(), leaf->get_value());
+                            int r = cb(data, leaf->get_key(), leaf->raw_value());
                             if (r != 0)
                                 return r;
                         } //skip this one if it's expired
@@ -1023,7 +1023,7 @@ bool art::raw_iterator::last() {
 
 art::value_type art::raw_iterator::value() const {
     if (!t) return {};
-    return l()->get_value();
+    return l()->raw_value();
 }
 
 bool art::raw_iterator::remove() const {
@@ -1062,7 +1062,7 @@ bool art::raw_iterator::update(int64_t ttl, bool volat) {
         auto opts = l->options();
         opts.set_volatile(volat);
         opts.set_expiry(ttl);
-        return t->make_leaf(l->get_key(), l->get_value(), opts);
+        return t->make_leaf(l->get_key(), l->raw_value(), opts);
     });
 }
 
@@ -1070,7 +1070,7 @@ bool art::raw_iterator::update(int64_t ttl) {
     return update([&](const art::leaf *l) -> node_ptr {
         auto opts = l->options();
         opts.set_expiry(ttl);
-        return t->make_leaf(l->get_key(), l->get_value(), opts);
+        return t->make_leaf(l->get_key(), l->raw_value(), opts);
     });
 }
 
@@ -1816,7 +1816,7 @@ static int recursive_iter(art::node_ptr n, art::CallBack cb, void *data) {
     if (n.is_leaf) {
         const art::leaf *l = n.const_leaf();
         ++statistics::iter_ops;
-        return cb(data, l->get_key(), l->get_value());
+        return cb(data, l->get_key(), l->raw_value());
     }
 
     int idx, res;
@@ -1930,7 +1930,7 @@ int art::iter_prefix(art::tree *t, art::value_type key, art::CallBack cb, void *
                 // Check if the expanded path matches
                 if (0 == leaf_prefix_compare(n.const_leaf(), key)) {
                     const auto *l = n.const_leaf();
-                    return cb(data, l->get_key(), l->get_value());
+                    return cb(data, l->get_key(), l->raw_value());
                 }
                 return 0;
             }
@@ -2106,7 +2106,7 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
 
                         value_type td;
                         if (value) {
-                            td = l->get_value();
+                            td = l->raw_value();
                             if (l->is_compressed()) {
                                 /*
                                  * This runs on a worker thread from iterate_pages, where
@@ -2204,7 +2204,7 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                             return false;
                         }
 
-                        if (1 == glob::stringmatchlen(pattern, l->get_value(), 0)) {
+                        if (1 == glob::stringmatchlen(pattern, l->raw_value(), 0)) {
                             if (!cb(*l)) {
                                 return false;
                             }

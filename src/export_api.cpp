@@ -20,6 +20,7 @@
 #include "module.h"
 #include "sharded_store.h"
 #include "art/iterator.h"
+#include "leaf_state.h"
 #include "dictionary_compressor.h"
 #include "meta_keys.h"
 #include "rpc_caller.h"
@@ -124,7 +125,7 @@ namespace {
                      */
                     std::string mname;
                     if (barch::meta::name_of(k, mname) && mname != dictionary::meta_name) {
-                        auto v = l->get_value();
+                        auto v = l->raw_value();
                         metas[mname] = std::string(v.chars(), v.size);
                     }
                     continue;
@@ -182,11 +183,7 @@ namespace {
      * Callers take it from the shard or the store they already hold.
      */
     std::string value_of(const std::string& space, const art::leaf *l) {
-        auto v = l->get_value();
-        if (l->is_compressed()) {
-            auto d = dictionary::decompress(space, v);
-            return {d.chars(), d.size};
-        }
+        auto v = barch::leaf_state::value(l, space);
         return {v.chars(), v.size};
     }
 

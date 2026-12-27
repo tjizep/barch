@@ -168,6 +168,15 @@ def main():
                 td = c.ttl("ck")
                 check(c.get("ck") == SAMPLE and 200 <= td <= 300,
                       "%s: decompressed key reads back with TTL (%d)" % (sp, td))
+                # REM, EXPIRE, GETEX, PERSIST on a compressed key - TODO 1198
+                c.execute_command("SET", "rk", SAMPLE, "EX", 300)
+                c.execute_command("COMPRESS", "rk")
+                check(c.execute_command("EXPIRE", "rk", 500) == 1 and 400 <= c.ttl("rk") <= 500,
+                      "%s: EXPIRE preserves compressed key" % sp)
+                check(c.execute_command("GETEX", "rk", "PERSIST") == SAMPLE and c.ttl("rk") == -1,
+                      "%s: GETEX PERSIST returns decompressed value" % sp)
+                check(c.execute_command("REM", "rk") == SAMPLE and c.get("rk") is None,
+                      "%s: REM returns decompressed value and deletes key" % sp)
 
             # ---- TODO 1170: background cold-key compression preserves TTL ----
             print("TODO 1170: background cold-key compression preserves TTL")

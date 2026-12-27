@@ -13,6 +13,7 @@
 #include "queue_service.h"
 #include "auth_api.h"
 #include "tx_session.h"
+#include "leaf_state.h"
 #include "keys.h"
 #include "statistics.h"
 #include "shard.h"
@@ -357,20 +358,11 @@ namespace {
                  */
                 uint64_t read_hash = 0;
                 if (reads && (!reads->hash_of(std::string(key.chars(), key.size), read_hash)
-                    || read_hash == barch::tx_hash(!l.is_tomb(), l.is_tomb() ? art::value_type{} : l.get_value(),
-                                                   l.is_tomb() ? 0 : (int64_t) l.expiry_ms())))
+                    || read_hash == barch::leaf_state::tx_hash_of(l, sh->space_name())))
                     return true;
                 barch::aof::record r;
-                r.type = l.is_tomb() ? barch::aof::record_type::erase : barch::aof::record_type::set;
                 r.space = space->space_name();
-                const auto k = l.get_key();
-                r.key.assign(k.chars(), k.size);
-                if (!l.is_tomb()) {
-                    const auto v = l.get_value();
-                    r.value.assign(v.chars(), v.size);
-                    r.expiry_ms = (int64_t) l.expiry_ms();
-                    r.options = art::key_options(r.expiry_ms, false, l.is_volatile(), l.is_hashed(), false).flags;
-                }
+                barch::leaf_state::fill_record(l, sh->space_name(), r);
                 r.shard = (uint32_t) i;
                 r.shard_count = (uint32_t) space->get_shard_count();
                 r.routing = barch::aof::routing_hash;
@@ -392,16 +384,9 @@ namespace {
         back.options = 0;
         barch::sharded_store store(space);
         store.search(art::value_type(r.key.data(), r.key.size()), [&](const art::node_ptr& n) {
-            auto cl = n.const_leaf();
-            if (cl->expired())
+            if (!barch::leaf_state::is_live(n))
                 return;
-            auto vt = cl->get_value();
-            if (cl->is_compressed())
-                vt = dictionary::decompress(art::space_of(n), vt);
-            back.type = barch::aof::record_type::set;
-            back.value.assign(vt.chars(), vt.size);
-            back.expiry_ms = (int64_t) cl->expiry_ms();
-            back.options = art::key_options(back.expiry_ms, false, cl->is_volatile(), cl->is_hashed(), false).flags;
+            barch::leaf_state::fill_record(*n.const_leaf(), art::space_of(n), back);
         });
         std::vector<uint8_t> encoded;
         barch::aof::encode(back, encoded);

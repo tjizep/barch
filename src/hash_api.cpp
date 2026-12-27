@@ -315,7 +315,7 @@ int INNER_HEXPIRE(caller& call, const arg_t& argv, const std::function<int64_t(i
         }
         if (do_set) {
             r |= call.push_ll(1);
-            return art::make_leaf(t->get_ap(), l->get_key(), l->get_value(), ttl, l->is_volatile(), l->is_compressed());
+            return barch::leaf_state::with_expiry(t->get_ap(), leaf, ttl);
         } else {
             r |= call.push_ll( 0);
         }
@@ -395,10 +395,10 @@ int HGETEX(caller& call, const arg_t &argv) {
                               do_set = true;
                           }
 
-                          r |= call.push_vt(l->get_value());
+                          r |= call.push_vt(l->raw_value());
                           ++responses;
                           if (do_set) {
-                              return art::make_leaf(store.shard_for(argv[1])->get_ap(), l->get_key(), l->get_value(), ttl, l->is_volatile());
+                              return barch::leaf_state::with_expiry(store.shard_for(argv[1])->get_ap(), leaf, ttl);
                           }
                           return nullptr;
                       });
@@ -681,7 +681,7 @@ int HGET(caller& call, const arg_t& argv) {
     if (argv.size() != 3)
         return call.wrong_arity();
     auto reporter = [&](art::node_ptr r) -> void {
-        auto vt = r.const_leaf()->get_value();
+        auto vt = r.const_leaf()->raw_value();
         call.push_vt(vt);
     };
     return HGET_(call, argv, reporter, false);
@@ -692,7 +692,7 @@ int HMGET(caller& call, const arg_t& argv) {
     if (barch::containers_refused(call.kspace()))
         return call.push_error(barch::range_container_message());   // TODO 569
     auto reporter = [&](art::node_ptr r) -> void {
-        auto vt = r.const_leaf()->get_value();
+        auto vt = r.const_leaf()->raw_value();
         call.push_vt(vt);
     };
     return HGET_(call, argv, reporter, true);
@@ -711,7 +711,7 @@ int HSTRLEN(caller& call, const arg_t& argv) {
         return call.push_error(barch::range_container_message());   // TODO 569
     auto reporter = [&](art::node_ptr r) -> void {
         // hash values are stored as given; the compression path is for plain keys
-        call.push_ll((long long) r.const_leaf()->get_value().size);
+        call.push_ll((long long) r.const_leaf()->raw_value().size);
     };
     auto nullreport = [&]() -> void {
         call.push_ll(0);
@@ -1130,7 +1130,7 @@ int HSCAN(caller& call, const arg_t& argv) {
             const art::leaf *l = i.l();
             if (!l || !l->live()) continue;
             const auto field = k.sub(plen);
-            const auto v = novalues ? art::value_type{} : l->get_value();
+            const auto v = novalues ? art::value_type{} : l->raw_value();
             const auto cost = sizeof(std::string) + field.size + (novalues ? 0 : sizeof(std::string) + v.size);
             if (page.at(cost) == barch::scan_page_core::step::resume) {
                 // more to come: remember where to pick up

@@ -88,7 +88,7 @@ int main() {
         auto k = space->encode_key(art::value_type{key.data(), key.size()});
         const char* p = nullptr;
         store.search(k.get_value(), [&](const art::node_ptr& node) {
-            const auto got = node.const_leaf()->get_value();
+            const auto got = node.const_leaf()->raw_value();
             size_t was = 0;
             if (got.size == bytes)
                 std::memcpy(&was, got.chars(), sizeof was);

@@ -7,6 +7,7 @@
 
 #include "rpc/server.h"
 #include "sharded_store.h"
+#include "leaf_state.h"
 #include "dictionary_compressor.h"
 #include "abstract_shard.h"
 
@@ -414,7 +415,7 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ptr t, const 
         return false;
     }
     auto r = t->search(key, kh);
-    if (r.null() || r.cl()->is_tomb()) {
+    if (!leaf_state::is_live(r)) {
         return false;
     }
     cb(r);
@@ -432,7 +433,7 @@ bool sharded_store::search(art::value_type key, uint64_t kh, shard_ref t, const 
     if (!shard_already_held(spc.get(), t))
         release.emplace(t);
     auto r = t->search(key, kh);
-    if (r.null() || r.cl()->is_tomb()) {
+    if (!leaf_state::is_live(r)) {
         return false;
     }
     cb(r);
@@ -450,10 +451,8 @@ bool sharded_store::search_leaf(art::value_type key, uint64_t kh, shard_ref t, l
         if (!owned->sources() && owned->has_static_bloom_filter() && !owned->is_bloom(key))
             return false;
         auto r = owned->search(key, kh);
-        if (r.null()) return false;
-        const art::leaf* cl = r.const_leaf();
-        if (cl->is_tomb()) return false;
-        cb(ctx, cl, r);
+        if (!leaf_state::is_live(r)) return false;
+        cb(ctx, r.const_leaf(), r);
         return true;
     }
     if (!t->sources() && t->has_static_bloom_filter() && !t->is_bloom(key))
@@ -462,10 +461,8 @@ bool sharded_store::search_leaf(art::value_type key, uint64_t kh, shard_ref t, l
     if (!shard_already_held(spc.get(), t))
         release.emplace(t);
     auto r = t->search(key, kh);
-    if (r.null()) return false;
-    const art::leaf* cl = r.const_leaf();
-    if (cl->is_tomb()) return false;
-    cb(ctx, cl, r);
+    if (!leaf_state::is_live(r)) return false;
+    cb(ctx, r.const_leaf(), r);
     return true;
 }
 
@@ -491,8 +488,7 @@ static inline sharded_store::read_state state_here(const shard_ptr& t, art::valu
      */
     if (auto src = t->sources()) {
         if (!r.null()) {
-            auto mine = r.const_leaf();
-            if (mine->is_tomb() || mine->expired())
+            if (!leaf_state::is_live(r))
                 return read_state::absent;
             cb(r);
             return read_state::present;
@@ -501,11 +497,10 @@ static inline sharded_store::read_state state_here(const shard_ptr& t, art::valu
     }
     if (r.null())
         return read_state::absent;
-    auto cl = r.const_leaf();
-    if (cl->expired())
-        return read_state::absent;      // a lapsed tomb is askable again, so unknown
-    if (cl->is_tomb())
+    if (leaf_state::is_tomb(r))
         return read_state::tombed;
+    if (!leaf_state::is_live(r))
+        return read_state::absent;
     cb(r);
     return read_state::present;
 }
@@ -562,18 +557,15 @@ sharded_store::read_state sharded_store::read_through(art::value_type key, const
     // owner is the shard whose latch covers n, or null where nothing may pin it
     auto lend = [&cb, pin](const art::node_ptr& n, const shard_ptr& owner) {
         const auto* l = n.const_leaf();
-        auto v = l->get_value();
         if (pin) {
             pin->clear();
-            if (owner && !l->is_compressed() && !l->expiry_ms() && !l->is_volatile()) {
+            if (owner && leaf_state::can_pin(l)) {
                 pin->shard = owner;
                 pin->epoch = owner->get_latch().epoch();
                 pin->leaf = n.logical;
             }
         }
-        if (l->is_compressed())
-            v = dictionary::decompress(art::space_of(n), v);
-        cb(v);
+        cb(leaf_state::value(l, n));
     };
     /*
      * What shard::through_source would answer, without its copy into the overlay and
@@ -594,10 +586,7 @@ sharded_store::read_state sharded_store::read_through(art::value_type key, const
                 return present ? read_state::present : read_state::absent;
         }
         auto r = src->search(stored);
-        if (r.null() || !r.is_leaf)
-            return read_state::absent;
-        const auto* l = r.const_leaf();
-        if (l->is_tomb() || l->expired())
+        if (!leaf_state::is_live(r))
             return read_state::absent;
         // the read lock took src with t, and a writer to it takes its latch. A source
         // with one of its own may have found it deeper down

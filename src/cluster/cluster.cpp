@@ -7,6 +7,7 @@
 //
 #include "../antithesis_hooks.h"
 #include "../tx_session.h"
+#include "../leaf_state.h"
 #include "auth_api.h"
 #include "cluster_hooks.h"
 #include "perm_index.h"
@@ -3416,24 +3417,11 @@ namespace barch::cluster {
                     return {};
             }
             aof::record r;
-            r.type = aof::record_type::set;
-            r.expiry_ms = (int64_t) l.expiry_ms();
             r.shard = (uint32_t) shard;
             r.shard_count = (uint32_t) t->space_shards.load(std::memory_order_relaxed);
             r.routing = t->space_routing.load(std::memory_order_relaxed);
             r.space = t->space_name();
-            r.key.assign(key.chars(), key.size);
-            auto flags = art::key_options((int64_t) l.expiry_ms(), false, l.is_volatile(), l.is_hashed(),
-                                          l.is_compressed()).flags;
-            const auto v = l.get_value();
-            if (l.is_compressed()) {
-                const auto plain = dictionary::decompress(t->space_name(), v);
-                r.value.assign(plain.chars(), plain.size);
-                flags &= ~art::key_options::flag_is_compressed;
-            } else {
-                r.value.assign(v.chars(), v.size);
-            }
-            r.options = flags;
+            barch::leaf_state::fill_record(l, r.space, r);
             std::vector<uint8_t> encoded;
             aof::encode(r, encoded);
             return to_hex(std::string((const char*) encoded.data(), encoded.size()));
@@ -3542,7 +3530,7 @@ namespace barch::cluster {
                                 if (!buffer.empty()) {
                                     art::page_iterator_ptr(buffer.data(), (unsigned) buffer.size(),
                                         [&](const art::leaf* l, uint32_t) -> bool {
-                                            if (!l->deleted() && !l->is_tomb() && !l->expired()) {
+                                            if (barch::leaf_state::is_live(l)) {
                                                 auto hex = export_leaf(t, shard, *l);
                                                 if (!hex.empty())
                                                     recs.push_back(std::move(hex));

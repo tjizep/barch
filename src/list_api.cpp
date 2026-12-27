@@ -75,7 +75,7 @@ static bool list_has_items(const barch::shard_ptr& t, art::value_type name) {
     auto container = conversion::convert(name);
     auto value = t->search(q.create(art::ts_list, {container}));
     if (value.null()) return false;
-    return list_header{value.const_leaf()->get_value()}.size() != 0;
+    return list_header{value.const_leaf()->raw_value()}.size() != 0;
 }
 
 /*
@@ -177,7 +177,7 @@ static bool take_entries(const barch::shard_ptr& t, art::value_type name,
     auto key = list_query.create(art::ts_list, {container});
     auto value = t->search(key);
     if (value.null()) return false;
-    out.header = list_header{value.const_leaf()->get_value()};
+    out.header = list_header{value.const_leaf()->raw_value()};
     out.start = conversion::dec_bytes_to_int(out.header.start);
     out.end = conversion::dec_bytes_to_int(out.header.end);
     out.t = t;
@@ -193,7 +193,7 @@ static bool take_entries(const barch::shard_ptr& t, art::value_type name,
         li.push(conversion::comparable_key(at_tail ? --out.end : out.start++));
         auto held = t->search(li.create());
         if (!held.null()) {
-            auto vt = held.const_leaf()->get_value();
+            auto vt = held.const_leaf()->raw_value();
             out.values.emplace_back(vt.chars(), vt.size);
         }
         li.pop_back();
@@ -354,7 +354,7 @@ extern "C"{
         if (added) {
         } else {
             const art::leaf *dl = t->raw_last_added().const_leaf();
-            header = dl->get_value();
+            header = dl->raw_value();
         }
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
@@ -393,7 +393,7 @@ extern "C"{
         t->insert(key, header.as_value(), true);
         list_header h;
         const art::leaf *dl = t->raw_last_added().const_leaf();
-        h = dl->get_value();
+        h = dl->raw_value();
         if (at_tail) {
             if (conversion::dec_bytes_to_int(h.end) != end) {
                 abort_with("header not updated");
@@ -472,7 +472,7 @@ extern "C"{
         composite q;
         auto value = t->search(q.create(art::ts_list, {container}));
         if (value.null()) return;
-        list_header header {value.const_leaf()->get_value()};
+        list_header header {value.const_leaf()->raw_value()};
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
         composite li;
@@ -483,7 +483,7 @@ extern "C"{
             auto held = t->search(li.create());
             if (!held.null()) {
                 bytes += sizeof(std::string) +
-                         barch::work::string_bytes(held.const_leaf()->get_value().size);
+                         barch::work::string_bytes(held.const_leaf()->raw_value().size);
             }
             li.pop_back();
         }
@@ -733,7 +733,7 @@ extern "C"{
         list_header header;
         auto existing = t->search(key);
         if (!existing.null()) {
-            header = existing.const_leaf()->get_value();
+            header = existing.const_leaf()->raw_value();
         }
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
@@ -947,7 +947,7 @@ extern "C"{
             return cc.push_ll(0);
 
         }
-        list_header header {value.const_leaf()->get_value()};
+        list_header header {value.const_leaf()->raw_value()};
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
 
@@ -1006,7 +1006,7 @@ extern "C"{
         if (header_node.null()) {
             return cc.push_ll(0);
         }
-        list_header header {header_node.const_leaf()->get_value()};
+        list_header header {header_node.const_leaf()->raw_value()};
         int64_t start = conversion::dec_bytes_to_int(header.start);
         int64_t end = conversion::dec_bytes_to_int(header.end);
         if (start == end) {
@@ -1019,7 +1019,7 @@ extern "C"{
             li.create(art::ts_list, {container, conversion::comparable_key(i)});
             auto e = t->search(li.create());
             if (e.null()) continue;
-            auto v = e.const_leaf()->get_value();
+            auto v = e.const_leaf()->raw_value();
             if (v.size == pivot.size &&
                 (v.size == 0 || std::memcmp(v.bytes, pivot.bytes, v.size) == 0)) {
                 found = i;
@@ -1054,7 +1054,7 @@ extern "C"{
                     probe.create(art::ts_list, {container, conversion::comparable_key(i)});
                     auto e = t->search(probe.create());
                     if (!e.null()) largest = std::max<uint64_t>(largest,
-                        barch::work::string_bytes(e.const_leaf()->get_value().size));
+                        barch::work::string_bytes(e.const_leaf()->raw_value().size));
                 }
                 barch::work::need(largest);
             }
@@ -1064,8 +1064,8 @@ extern "C"{
                 auto e = t->search(from.create());
                 if (e.null()) continue;
                 // copied out before the write: the dest insert can free the leaf
-                std::string moved(e.const_leaf()->get_value().chars(),
-                                  e.const_leaf()->get_value().size);
+                std::string moved(e.const_leaf()->raw_value().chars(),
+                                  e.const_leaf()->raw_value().size);
                 t->remove(from.create());
                 composite to;
                 to.create(art::ts_list, {container, conversion::comparable_key(i + 1)});
@@ -1117,7 +1117,7 @@ extern "C"{
             cc.end_array();
             return cc.ok();
         }
-        list_header header {value.const_leaf()->get_value()};
+        list_header header {value.const_leaf()->raw_value()};
         int64_t first = conversion::dec_bytes_to_int(header.start);
         int64_t last = conversion::dec_bytes_to_int(header.end);
         int64_t len = last - first;
@@ -1133,7 +1133,7 @@ extern "C"{
             li.create(art::ts_list, {container, conversion::comparable_key(first + i)});
             auto e = t->search(li.create());
             if (e.null()) continue;
-            cc.push_vt(e.const_leaf()->get_value());
+            cc.push_vt(e.const_leaf()->raw_value());
         }
         cc.end_array();
         return cc.ok();
@@ -1158,7 +1158,7 @@ extern "C"{
             return cc.push_null();
 
         }
-        list_header header {value.const_leaf()->get_value()};
+        list_header header {value.const_leaf()->raw_value()};
         int64_t end = conversion::dec_bytes_to_int(header.end);
         composite li;
         li.create(art::ts_list, {container,conversion::comparable_key(--end)});
@@ -1166,7 +1166,7 @@ extern "C"{
         if (back.null()) {
             return cc.push_null();
         }
-        return cc.push_vt(back.const_leaf()->get_value());
+        return cc.push_vt(back.const_leaf()->raw_value());
     }
 
     int LFRONT(caller& cc, const arg_t& args) {
@@ -1187,7 +1187,7 @@ extern "C"{
         if (value.null()) {
             return cc.push_null();
         }
-        list_header header {value.const_leaf()->get_value()};
+        list_header header {value.const_leaf()->raw_value()};
         int64_t start = conversion::dec_bytes_to_int(header.start);
         composite li;
         li.create(art::ts_list, {container,conversion::comparable_key(start)});
@@ -1195,7 +1195,7 @@ extern "C"{
         if (front.null()) {
             return cc.push_null();
         }
-        return cc.push_vt(front.const_leaf()->get_value());
+        return cc.push_vt(front.const_leaf()->raw_value());
     }
 }
 

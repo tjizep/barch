@@ -103,7 +103,7 @@ std::string leaf_key_str(const art::leaf* l) {
 }
 
 std::string leaf_val_str(const art::leaf* l) {
-    auto vv = l->get_value();
+    auto vv = l->raw_value();
     return std::string(reinterpret_cast<const char*>(vv.bytes), vv.size);
 }
 struct fuzz_tree : art::tree {

@@ -14,6 +14,7 @@
 #include "conversion.h"
 #include "sharded_store.h"
 #include "art/iterator.h"
+#include "leaf_state.h"
 #include "tx_reads.h"
 
 namespace barch {
@@ -181,7 +182,7 @@ namespace barch {
             for (art::raw_iterator i(t, lb.const_leaf()->get_key()); i.ok(); i.next()) {
                 if (!i.key().starts_with(prefix)) return;
                 const art::leaf *l = i.l();
-                if (l && !l->is_tomb() && !l->deleted()) {
+                if (leaf_state::is_live(l)) {
                     found = true;
                     return;
                 }

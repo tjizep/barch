@@ -1,6 +1,7 @@
 #include "key_range.h"
 
 #include "composite.h"
+#include "leaf_state.h"
 #include "dictionary_compressor.h"
 #include "keys.h"
 #include "sharded_store.h"
@@ -76,11 +77,7 @@ struct found {
 
 /** the value a leaf holds, decompressed the way GET does it - TODO 764 */
 art::value_type value_of(const art::node_ptr& n) {
-    const auto* cl = n.const_leaf();
-    auto v = cl->get_value();
-    if (cl->is_compressed())
-        return dictionary::decompress(art::space_of(n), v);
-    return v;
+    return barch::leaf_state::value(n);
 }
 
 /**

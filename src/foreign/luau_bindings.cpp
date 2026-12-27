@@ -13,6 +13,7 @@
 #include "configuration.h"
 #include "art/nodes.h"
 #include "abstract_shard.h"
+#include "leaf_state.h"
 #include "sastam.h"
 #include "sql.h"
 #include "luacode.h"
@@ -2209,8 +2210,8 @@ static bool cursor_value_read(lua_State* L, int idx, size_t n, void (*f)(void*, 
         if (pin.shard->get_latch().epoch() == pin.epoch) {
             const auto* cl = art::node_ptr(pin.leaf).const_leaf();
             // compressed leaves fall through to cursor_read, which decompresses - TODO 1175
-            if (!cl->is_compressed()) {
-                const auto v = cl->get_value();
+            art::value_type v;
+            if (barch::leaf_state::try_uncompressed(cl, v)) {
                 if (v.size != n)
                     return false;
                 f(arg, v.bytes);

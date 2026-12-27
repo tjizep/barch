@@ -32,6 +32,8 @@
 #include "art/iterator.h"
 #include "plain_value.h"
 #include "leaf_state.h"
+#include "aof_record.h"
+#include "tx_session.h"
 #include "scratch_container.h"
 
 static thread_local std::mt19937 gen{std::random_device{}()};
@@ -2333,7 +2335,7 @@ barch::shard::prior_state barch::shard::local_state(value_type unfiltered_key) {
     const leaf* l = n.const_leaf();
     was.present = true;
     was.tomb = l->is_tomb();
-    const auto v = l->get_value();
+    const auto v = l->raw_value();
     was.value.assign(v.chars(), v.size);
     // not leaf::options(), which sets keep_ttl: a restore has to put the old
     // expiry back, not keep whatever the refused write left
@@ -2392,7 +2394,7 @@ void barch::shard::tx_prior(value_type unfiltered_key) {
     const leaf* l = n.const_leaf();
     const bool present = !l->is_tomb();
     // plain, as the overlay's compression is off
-    log->writing(this, key, present, present ? l->get_value() : value_type{},
+    log->writing(this, key, present, present ? l->raw_value() : value_type{},
                  present ? (int64_t) l->expiry_ms() : 0);
 }
 
@@ -2874,7 +2876,7 @@ art::node_ptr barch::shard::through_source(const shard_ptr& src, value_type key)
             insert_tomb({}, key, false);
         return n;
     }
-    auto v = l->get_value();
+    auto v = l->raw_value();
     /*
      * decompress answers from a buffer the next call reuses, so that one is copied. A
      * plain value is the source's own leaf, which this shard's insert doesn't touch - TODO 917.
@@ -2910,7 +2912,7 @@ bool barch::shard::copy_up(value_type unfiltered_key) {
     if (!raw_leaf(unfiltered_key).null())
         return true;
     // the source's dictionary isn't this shard's, so the plain value comes up
-    auto v = l->get_value();
+    auto v = l->raw_value();
     if (l->is_compressed())
         v = dictionary::decompress(art::space_of(n), v);
     const std::string value(v.chars(), v.size);
@@ -3111,7 +3113,7 @@ bool barch::shard::update(value_type unfiltered_key, const std::function<node_pt
     const leaf* l = installed.const_leaf();
     const key_options opts((int64_t) l->expiry_ms(), false, l->is_volatile(),
                            l->is_hashed(), l->is_compressed());
-    const auto v = l->get_value();
+    const auto v = l->raw_value();
     if (change_log && !batching) {
         try {
             change_log->append_set(space_name(),
@@ -3712,9 +3714,7 @@ bool barch::shard::setBufferAt(value_type unfiltered_key, value_type buf, size_t
     thread_local heap::vector<uint8_t> s;
     s.clear();
     if (live) {
-        auto ov = cl->get_value();
-        if (cl->is_compressed())
-            ov = dictionary::decompress(art::space_of(n), ov);
+        auto ov = leaf_state::value(cl, n);
         ov.append_to(s);    // insert() was a byte loop, 44% of a 128 KiB row write - TODO 917
     }
     if (need > s.size())
@@ -3742,7 +3742,7 @@ std::pair<art::value_type, bool> barch::shard::getBufferAt(value_type unfiltered
     auto cl = n.const_leaf();
     if (cl->is_tomb() || cl->expired() || cl->is_compressed())
         return {{}, false};
-    auto v = cl->get_value();
+    auto v = cl->raw_value();
     if (offset > v.size)
         return {{}, false};
     return {{v.bytes + offset, v.size - offset}, true};
@@ -3759,9 +3759,7 @@ barch::abstract_shard::incr_result barch::shard::incrIntAt(value_type unfiltered
     node_ptr n = leaf_to_change(key, mine);
     const leaf* cl = (!n.null() && n.is_leaf) ? n.const_leaf() : nullptr;
     if (cl && !cl->is_tomb() && !cl->expired()) {
-        auto v = cl->get_value();
-        if (cl->is_compressed())
-            v = dictionary::decompress(art::space_of(n), v);
+        auto v = leaf_state::value(cl, n);
         if (v.size >= offset + (size_t) width) {
             uint64_t u = 0;
             for (int i = 0; i < width; ++i)
@@ -4160,6 +4158,86 @@ static void count_range_move() {
     ++statistics::range_shard_keys_moved;
 }
 
+uint64_t barch::leaf_state::tx_hash_of(const art::leaf& l, const std::string& space) {
+    if (!l.live())
+        return tx_hash(false, {}, 0);
+    const auto v = value(&l, space);
+    return tx_hash(true, v, (int64_t) l.expiry_ms());
+}
+
+uint64_t barch::leaf_state::tx_hash_of(const art::node_ptr& n) {
+    if (n.null() || !n.is_leaf)
+        return tx_hash(false, {}, 0);
+    return tx_hash_of(*n.const_leaf(), art::space_of(n));
+}
+
+void barch::leaf_state::fill_record(const art::leaf& l, const std::string& space, aof::record& r) {
+    const auto k = l.get_key();
+    r.key.assign(k.chars(), k.size);
+    if (!l.live()) {
+        r.type = aof::record_type::erase;
+        r.value.clear();
+        r.expiry_ms = 0;
+        r.options = 0;
+        return;
+    }
+    const auto v = value(&l, space);
+    r.type = aof::record_type::set;
+    r.value.assign(v.chars(), v.size);
+    r.expiry_ms = (int64_t) l.expiry_ms();
+    r.options = art::key_options(r.expiry_ms, false, l.is_volatile(), l.is_hashed(), false).flags;
+}
+
+art::node_ptr barch::leaf_state::with_expiry(alloc_pair& ap, const art::node_ptr& n,
+                                             art::leaf::ExpiryType ttl) {
+    if (n.null()) return n;
+    const auto* l = n.const_leaf();
+    return art::make_leaf(ap, l->get_key(), l->raw_value(), ttl, l->is_volatile(), l->is_compressed());
+}
+
+bool barch::leaf_state::set_compressed(abstract_shard& dst, art::value_type key, bool compress) {
+    auto& sh = static_cast<shard&>(dst);
+    auto n = sh.raw_leaf(key);
+    if (n.null() || !n.is_leaf) return false;
+    // peek_leaf: storage changes do not count as a user read for eviction - DONE 297.
+    const art::leaf* cl = n.peek_leaf();
+    if (!cl->live()) return false;
+    // Container, meta, and function leaves stay uncompressed; unordered plain keys
+    // are allowed - TODO 1176.
+    if (key.size && (art::is_meta_lead(key.bytes[0]) || art::is_container_lead(key.bytes[0])
+                     || key.bytes[0] == art::tfunction))
+        return false;
+    if (cl->is_compressed() == compress) return false;
+
+    auto v = cl->raw_value();
+    art::value_type out;
+    if (compress) {
+        out = dictionary::compress(art::space_of(n), v);
+        if (out.empty() || out.size >= v.size) return false;
+    } else {
+        out = dictionary::decompress(art::space_of(n), v);
+        if (out.empty()) return false;
+    }
+
+    barch::work::need(out.size);
+    heap::vector<uint8_t> held(out.bytes, out.bytes + out.size);
+    const bool in_hash = cl->is_hashed();
+    art::key_options options;
+    options.set_keep_ttl(false);
+    options.set_expiry(cl->expiry_ms());
+    options.set_volatile(cl->is_volatile());
+    options.set_compressed(compress);
+    auto fc = [](const node_ptr&) {};
+    if (in_hash)
+        sh.hash_insert(options, key, {held.data(), (unsigned) held.size()}, true, fc);
+    else
+        sh.tree_insert(options, key, {held.data(), (unsigned) held.size()}, true, fc);
+    --statistics::insert_ops;   // not a user insert
+    if (compress)
+        statistics::value_bytes_compressed += v.size - held.size();
+    return true;
+}
+
 void barch::leaf_state::reinsert(shard& dst, const art::leaf& l, bool keep_hash_placement) {
     auto fc = [](const node_ptr&) {};
     key_options options;
@@ -4173,9 +4251,9 @@ void barch::leaf_state::reinsert(shard& dst, const art::leaf& l, bool keep_hash_
     }
     options.set_compressed(l.is_compressed());
     if (in_hash)
-        dst.hash_insert(options, l.get_key(), l.get_value(), true, fc);
+        dst.hash_insert(options, l.get_key(), l.raw_value(), true, fc);
     else
-        dst.tree_insert(options, l.get_key(), l.get_value(), true, fc);
+        dst.tree_insert(options, l.get_key(), l.raw_value(), true, fc);
 }
 
 void barch::leaf_state::move_from_end(const shard_ptr& from, const shard_ptr& to,
@@ -4796,7 +4874,7 @@ void run_compress_cold_keys(barch::shard *t) {
         const barch::leaf *cl = n.peek_leaf();
         if (!may_compress(cl) || t->get_ap().is_lru(n.logical)) continue;
 
-        auto v = cl->get_value();
+        auto v = cl->raw_value();
         auto c = dictionary::compress(t->name, v);
         // empty means the dictionary is still training - the call fed it a
         // sample, which is how it gets ready - or that it did not shrink

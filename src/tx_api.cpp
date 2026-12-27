@@ -4,6 +4,7 @@
 //
 #include "thread_safety.h"
 #include "tx_session.h"
+#include "leaf_state.h"
 #include "shard.h"
 #include "sharded_store.h"
 #include "dictionary_compressor.h"
@@ -189,7 +190,7 @@ namespace barch {
             if (n.null() || !n.is_leaf)
                 continue;
             const art::leaf* l = n.const_leaf();
-            found(l->is_tomb() || l->expired() ? nullptr : l);
+            found(leaf_state::is_live(l) ? l : nullptr);
             return true;
         }
         return false;
@@ -201,7 +202,7 @@ namespace barch {
             if (!l)
                 return;                 // missing then
             out.present = true;
-            const auto v = l->get_value();
+            const auto v = l->raw_value();
             out.value.assign(v.chars(), v.size);
             out.expiry = (int64_t) l->expiry_ms();
             out.is_volatile = l->is_volatile();
@@ -214,7 +215,7 @@ namespace barch {
         // a layer holds plain values, so there's nothing to decompress
         return layer_leaf(versions, snapshot, source, key, [&](const art::leaf* l) {
             if (l)
-                cb(l->get_value());
+                cb(l->raw_value());
         });
     }
 
@@ -375,8 +376,7 @@ namespace barch {
                 k.assign(key.chars(), key.size);
                 uint64_t hash = 0;
                 if (!hash_of(k, hash))
-                    hash = tx_hash(!l.is_tomb(), l.is_tomb() ? art::value_type{} : l.get_value(),
-                                   l.is_tomb() ? 0 : (int64_t) l.expiry_ms());
+                    hash = leaf_state::tx_hash_of(l, sh->space_name());
                 f(k, (uint32_t) i, hash);
                 return true;
             });
@@ -975,13 +975,7 @@ namespace barch {
         // a space that changed shape since: the key's own route, as it was before
         auto t = shard < ks->get_shard_count() ? ks->get(shard) : store.shard_for(k);
         store.search(k, barch::key_hash(k.chars(), k.size), std::move(t), [&](const art::node_ptr& n) {
-            auto cl = n.const_leaf();
-            if (cl->expired())
-                return;
-            auto vt = cl->get_value();
-            if (cl->is_compressed())
-                vt = dictionary::decompress(art::space_of(n), vt);
-            h = tx_hash(true, vt, (int64_t) cl->expiry_ms());
+            h = leaf_state::tx_hash_of(n);
         });
         return h;
     }
@@ -1021,18 +1015,14 @@ namespace barch {
             if (k < lo)
                 continue;
             const auto n = m.current();
-            const art::leaf* l = n.const_leaf();
-            if (l->is_tomb() || l->expired())
+            if (!leaf_state::is_live(n))
                 continue;
-            auto v = l->get_value();
-            if (l->is_compressed())
-                v = dictionary::decompress(art::space_of(n), v);
             // little end first, so any node makes the same bytes
             uint8_t b[8];
             for (int i = 0; i < 4; ++i) b[i] = (uint8_t) ((k.size >> (8 * i)) & 0xff);
             mix(b, 4);
             mix(k.bytes, k.size);
-            const uint64_t one = tx_hash(true, v, (int64_t) l->expiry_ms());
+            const uint64_t one = leaf_state::tx_hash_of(n);
             for (int i = 0; i < 8; ++i) b[i] = (uint8_t) ((one >> (8 * i)) & 0xff);
             mix(b, 8);
         }

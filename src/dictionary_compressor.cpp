@@ -833,7 +833,7 @@ namespace dictionary {
         if (auto t = store.shard_for(k)) {
             auto n = t->search(k);
             if (!n.null() && n.is_leaf) {
-                auto v = n.const_leaf()->get_value();
+                auto v = n.const_leaf()->raw_value();
                 bytes.assign(v.begin(), v.end());
             }
         }

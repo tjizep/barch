@@ -505,8 +505,11 @@ namespace barch {
         }
 
         /*
-         * Keys written by a plain command outside a transaction, so tx_plain_wait waits
-         * or parks for a pessimistic lock instead of hitting TXLOCKED at the shard - TODO 1209.
+         * String keys written by a plain command outside a transaction, so tx_plain_wait
+         * waits or parks for a pessimistic lock instead of hitting TXLOCKED at the shard
+         * - TODO 1209. Container writes (HSET, RPUSH, ZADD, ...) write container-prefixed
+         * keys, not encode_key(args[1]), and pessimistic tx_locks does not lock containers
+         * - TODO 1220.
          */
         std::vector<size_t> plain_write_args(const std::string& name, size_t argc) {
             std::vector<size_t> out;
@@ -534,14 +537,6 @@ namespace barch {
             } else if (name == "COPY") {
                 if (argc >= 3)
                     out.push_back(2);
-            } else if (name == "HSET" || name == "HDEL" || name == "HINCRBY" || name == "HINCRBYFLOAT"
-                       || name == "HMSET" || name == "HSETNX" || name == "HGETEX"
-                       || name == "LPUSH" || name == "RPUSH" || name == "LPOP" || name == "RPOP"
-                       || name == "LSET" || name == "LTRIM" || name == "LREM" || name == "LINSERT"
-                       || name == "ZADD" || name == "ZREM" || name == "ZINCRBY"
-                       || name == "ZPOPMIN" || name == "ZPOPMAX"
-                       || name == "ZREMRANGEBYRANK" || name == "ZREMRANGEBYSCORE" || name == "ZREMRANGEBYLEX") {
-                out.push_back(1);
             }
             return out;
         }

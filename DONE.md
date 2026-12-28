@@ -54249,3 +54249,24 @@ Extracted `shard::write_shard_meta()` and `shard::read_shard_meta()` in `src/sha
 Test: verified with `savepairtest.py`, `savecowtest.py`, `savefreezetest.py`,
 `streambackuptest.py`, `retrievetest.py`, `retrievecrashtest.py`, `retrievedicttest.py`,
 and `failedloadsavetest.py`.
+
+## 1164. Remove container write commands from `plain_write_args()` so `TestTxContainerRead` does not wait on string locks [28-12-2026]
+TODO 1220. `plain_write_args()` in `src/tx_api.cpp` (TODO 1209) listed container writes
+(`HSET`, `HDEL`, `LPUSH`, `RPUSH`, `ZADD`, `ZREM`, etc.). `tx_plain_wait()` then waited
+on `lock_key(ks, args[1])`, which encodes the plain string key rather than any container
+header or item key. Pessimistic `tx_locks` does not lock containers, and `shard::lock_check()`
+never checks `encode_key(args[1])` for container commands.
+
+In `TestTxContainerRead`, `BEGINTX PESSIMISTIC` + `DEL pushed:box:0` locked the string key
+`pushed:box:0` while reading the list header unlocked. A concurrent plain `RPUSH` then
+blocked for `tx_lock_wait_ms` and failed with `TXLOCKTIMEOUT` instead of modifying the list
+so `COMMITTX` could return `TXCONFLICT`.
+
+Removed container commands from `plain_write_args()`, keeping only commands that write plain
+string keys (`EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST`, `GETEX`, `GETDEL`,
+`REM`, `SETRANGE`, `INCRBYFLOAT`, `UNLINK`, `MSETNX`, `RENAME`, `RENAMENX`, `COPY`, plus
+the exclusive string commands from `lock_args()`).
+
+Test: built `barchd` under ASan+UBSan; `test/txcontainerreadtest.py` (`24 of 24`),
+`test/txaudittest.py`, `test/txpessimistictest.py`, `test/txlockparktest.py`, and
+`ci/thread_safety.sh` all passed.

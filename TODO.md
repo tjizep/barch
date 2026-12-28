@@ -4671,6 +4671,8 @@
 
 1219. [Done] Consolidate duplicate shard persistence metadata framing into `write_shard_meta()` and `read_shard_meta()` [27-12-2026] Nr 1163 73ffb7a
 
+1220. [Done] Remove container write commands from `plain_write_args()` so `TestTxContainerRead` does not wait on string locks [28-12-2026] Nr 1164 87d0a70
+
 
 
 

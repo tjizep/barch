@@ -54451,3 +54451,42 @@ Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `zscantest.py`,
 `zpopmaxtest.py`, `barchdtest.py`, `aclfiltertest.py`, `authseedtest.py`,
 `spaceacltest.py`, and `allocatoraudittest.py` (with section 4 made deterministic by
 disabling `active_defrag` during the freelist-reuse check) all passed.
+
+## 1175. Switch `base_key_spec::has_enum()` / `has_one()` / `has()` / `match()` to `std::string_view` with empty/non-empty split [28-12-2026]
+TODO 1231. `base_key_spec::ieq()` in `src/keyspec.h` called `std::strlen(name)` on every
+candidate in `has_enum()`, even though every caller passes string literals.
+
+Switched `has_enum()`, `has_one()`, `has()`, and both `match()` overloads to take
+`std::string_view` / `std::initializer_list<std::string_view>` so literal lengths are
+compile-time constants with zero runtime `strlen`. Split `has_enum()` into an empty-token
+branch (`token.empty()`) and a non-empty branch that pre-filters on `name.size() == token.size`
+and an inline `ascii_lower()` first-byte check before calling `strncasecmp` on the tail.
+
+Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `zscantest.py`,
+`zpopmaxtest.py`, `authseedtest.py`, `barchdtest.py`, and `allocatoraudittest.py` all passed.
+
+## 1176. Fix `TestEmptySave` (`cleared_unsaved`) and `TestSaveMapping` (`pop_last()` spare extension page) CI regressions [28-12-2026]
+TODO 1232. Two regressions appeared in CI after TODOs 1225–1226:
+
+1. `TestEmptySave`: `base_hash_arena::operator=(const base_hash_arena&)` previously
+   allocated 512 KiB on copy-assign of an empty arena, so `FLUSHDB` accidentally left
+   every flushed shard with 1 MiB allocated. Fixing that in TODO 1226 left flushed shards
+   at 0 bytes allocated, causing `_save()` and `freeze_for_save_holding_lock()` to treat
+   them as never-written shards and leave old `.dat` files on disk.
+   Added `mutable std::atomic<bool> cleared_unsaved{false}` on `barch::shard`
+   (`src/shard.h`, `src/shard.cpp`), set by `clear()` and `clear_holding_lock()`, cleared
+   by `_clear()` (so failed loads keep old files untouched) and on successful save, and
+   checked in `_save()`, `freeze_for_save_holding_lock()`, and `save_snapshot()`. Also
+   defaulted move constructor and move assignment on `arena::hash_arena` (`src/hash_arena.h`).
+
+2. `TestSaveMapping`: `base_hash_arena::pop_last()` popped unused
+   `page_extension_on_allocation` tail pages on growing shards with no freed pages,
+   shrinking `barch_vmm_bytes_allocated` during a second `SAVE`.
+   Gated `pop_last()` in `src/hash_arena.h` on
+   `free_address_list.contains(last_page) || last_page > max_allocated_page + page_extension_on_allocation`
+   so it shrinks freed or excess tail pages without thrashing the single pre-extended
+   spare page.
+
+Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `emptysavetest.py`,
+`savemappingtest.py`, `allocatoraudittest.py`, `failedloadsavetest.py`, and
+`retrievetest.py` all passed.

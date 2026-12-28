@@ -275,6 +275,8 @@ namespace barch {
             std::atomic<bool> claimed{false};
         };
         std::shared_ptr<save_view> saving_view{};
+        /** set by FLUSHDB/FLUSHALL so SAVE writes an empty pair over old files - TODO 1232 */
+        mutable std::atomic<bool> cleared_unsaved{false};
         /** moves when a clear takes the view away, so the writer can tell */
         uint64_t save_view_generation{0};
         std::atomic<bool> save_view_up{false};

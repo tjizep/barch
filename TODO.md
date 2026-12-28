@@ -4693,6 +4693,10 @@
 
 1230. [Done] `base_key_spec::has_enum()` / `has()` / `match()` / `parse_set()` OOB read and NUL-termination bugs in `src/keyspec.h` [28-12-2026] Nr 1174 0895352
 
+1231. [Done] Switch `base_key_spec::has_enum()` / `has_one()` / `has()` / `match()` to `std::string_view` with empty/non-empty split and ASCII first-byte pre-filter [28-12-2026] Nr 1175 0895352
+
+1232. [Done] Fix `TestEmptySave` (`cleared_unsaved` flag on `shard`) and `TestSaveMapping` (`pop_last()` keeping the spare extension page) CI regressions [28-12-2026] Nr 1176 328b5ce
+
 
 
 

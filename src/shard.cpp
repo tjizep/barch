@@ -872,7 +872,8 @@ bool barch::shard::_save(bool stats) const {
         files_log_mark.store(m, std::memory_order_relaxed);
     };
     const uint64_t mark_now = change_log ? change_log->mark() : 0;
-    if ((nodes.get_main().get_bytes_allocated()+leaves.get_main().get_bytes_allocated())==0) {
+    if ((nodes.get_main().get_bytes_allocated() + leaves.get_main().get_bytes_allocated()) == 0
+        && !cleared_unsaved.load(std::memory_order_relaxed)) {
         note_saved_mark(mark_now);
         return true;
     }
@@ -925,6 +926,7 @@ bool barch::shard::_save(bool stats) const {
             return false;
         }
     }
+    cleared_unsaved.store(false, std::memory_order_relaxed);
     note_saved_mark(mark_now);
     return true;
 }
@@ -938,8 +940,8 @@ bool barch::shard::_save(bool stats) const {
  */
 bool barch::shard::save_snapshot() {
     auto *t = this;
-    if ((nodes.get_main().get_bytes_allocated()+leaves.get_main().get_bytes_allocated())==0)
-        return true;
+    if ((nodes.get_main().get_bytes_allocated() + leaves.get_main().get_bytes_allocated()) == 0)
+        return !cleared_unsaved.load(std::memory_order_relaxed);
     // the latch, then the mutex: the one order every path takes them in - see
     // save_load_mutex in shard.h
     shared_latch release(this->latch);
@@ -1024,8 +1026,9 @@ barch::abstract_shard::save_freeze barch::shard::freeze_for_save_holding_lock(bo
     v->log_mark = change_log ? change_log->mark() : 0;
     v->frozen_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
-    // the same test _save makes before it writes anything
-    v->empty = (nodes.get_main().get_bytes_allocated() + leaves.get_main().get_bytes_allocated()) == 0;
+    // the same test _save makes before it writes anything (TODO 1232)
+    v->empty = (nodes.get_main().get_bytes_allocated() + leaves.get_main().get_bytes_allocated()) == 0
+               && !cleared_unsaved.load(std::memory_order_relaxed);
     if (!v->empty) {
         // what state_writer would write, as it is now rather than when the
         // file gets to it
@@ -1148,6 +1151,7 @@ bool barch::shard::write_frozen() {
     }
     if (!success)
         return false;
+    cleared_unsaved.store(false, std::memory_order_relaxed);
     // the files are on disk now, so they can be said to hold it - TODO 484.
     // Never backwards: a LOAD's checkpoint may already have passed it
     if (log_mark > log_saved_through.load(std::memory_order_relaxed))
@@ -2144,17 +2148,20 @@ void barch::shard::_clear() {
     get_nodes().clear();
     h.clear();
     release_owned_stats();
+    cleared_unsaved.store(false, std::memory_order_relaxed);
 }
 void barch::shard::clear() {
     // the latch, then the mutex - see save_load_mutex in shard.h
     storage_release release(this->shared_from_this());
     std::unique_lock guard(save_load_mutex);
     _clear();
+    cleared_unsaved.store(true, std::memory_order_relaxed);
 }
 
 void barch::shard::clear_holding_lock() {
     std::unique_lock guard(save_load_mutex);
     _clear();
+    cleared_unsaved.store(true, std::memory_order_relaxed);
 }
 
 bool barch::shard::insert(value_type key, value_type value, bool update, const NodeResult &fc) {

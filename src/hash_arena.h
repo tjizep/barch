@@ -474,8 +474,14 @@ namespace arena {
 
             // max_accessible_page() is already the 0-indexed top page; pop and
             // erase that exact page rather than last_page - 1 - TODO 1225.
+            // Keep the single spare extension page past max_allocated_page unless
+            // it was freed, so growing shards do not shrink-and-regrow - TODO 1232.
             const size_t last_page = max_accessible_page();
             if (last_page == 0 || hidden_arena.contains(last_page)) {
+                return r;
+            }
+            if (!free_address_list.contains(last_page)
+                && last_page <= max_allocated_page + page_extension_on_allocation) {
                 return r;
             }
             auto new_size = page_data_size - physical_page_size;
@@ -1297,6 +1303,8 @@ namespace arena {
         base_hash_arena main{};
         hash_arena(const hash_arena &) = default;
         hash_arena& operator=(const hash_arena &) = default;
+        hash_arena(hash_arena &&) = default;
+        hash_arena& operator=(hash_arena &&) = default;
         explicit hash_arena(std::string name, std::string space = {}) : name(std::move(name)) {
             // the arena's own name is what its file is called, and it is already
             // unique per space and shard - `nodes_<space><shard>` - TODO 239

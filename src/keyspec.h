@@ -11,6 +11,7 @@ extern "C" {
 }
 
 #include <string>
+#include <string_view>
 #include <regex>
 #include <chrono>
 #include <cmath>
@@ -195,50 +196,74 @@ inline bool expiry_ms(int64_t given, bool seconds, bool relative, int64_t& out) 
             return std::stoull(scheck);
         }
 
-        static bool ieq(art::value_type tok, const char *name) {
-            const size_t len = std::strlen(name);
-            return tok.size == len && (len == 0 || strncasecmp(tok.chars(), name, len) == 0);
+        static unsigned char ascii_lower(unsigned char c) {
+            return (c >= 'A' && c <= 'Z') ? (unsigned char) (c + 32) : c;
         }
 
-        size_t has_enum(const std::initializer_list<const char *> &names, unsigned at) const {
+        static bool ieq(art::value_type tok, std::string_view name) {
+            if (tok.size != name.size()) {
+                return false;
+            }
+            if (tok.size == 0) {
+                return true;
+            }
+            if (ascii_lower((unsigned char) tok.chars()[0]) != ascii_lower((unsigned char) name[0])) {
+                return false;
+            }
+            return tok.size == 1 || strncasecmp(tok.chars() + 1, name.data() + 1, tok.size - 1) == 0;
+        }
+
+        size_t has_enum(std::initializer_list<std::string_view> names, unsigned at) const {
             if (at >= argc) {
                 ++syntax_error;
                 return names.size();
             }
             const auto token = argv[at];
             size_t ctr = 0;
-            for (const char *name: names) {
-                if (ieq(token, name)) {
-                    return ctr;
+            if (token.empty()) {
+                for (std::string_view name : names) {
+                    if (name.empty()) {
+                        return ctr;
+                    }
+                    ++ctr;
+                }
+                return ctr;
+            }
+            const unsigned char l1 = ascii_lower((unsigned char) token.chars()[0]);
+            for (std::string_view name : names) {
+                if (name.size() == token.size && l1 == ascii_lower((unsigned char) name[0])) {
+                    if (token.size == 1 || strncasecmp(token.chars() + 1, name.data() + 1, token.size - 1) == 0) {
+                        return ctr;
+                    }
                 }
                 ++ctr;
             }
 
             return ctr;
         }
-        size_t has_one(const std::initializer_list<const char *> &names, unsigned at) const {
+        size_t has_one(std::initializer_list<std::string_view> names, unsigned at) const {
             return has_enum(names, at) < names.size();
         }
-        bool match(const char* pat, unsigned at) const {
+        bool match(std::string_view pat, unsigned at) const {
             if (at >= argc) return false;
-            return (1 == glob::stringmatchlen({pat}, argv[at], true));
+            return (1 == glob::stringmatchlen(art::value_type{pat.data(), pat.size()}, argv[at], true));
         }
-        unsigned match(const std::initializer_list<const char *> &names, unsigned at) const {
+        unsigned match(std::initializer_list<std::string_view> names, unsigned at) const {
             if (at >= argc) {
                 ++syntax_error;
                 return (unsigned) names.size();
             }
             const auto token = argv[at];
             unsigned ctr = 0;
-            for (const char *name: names) {
-                if (1 == glob::stringmatchlen({name}, token, true)) {
+            for (std::string_view name : names) {
+                if (1 == glob::stringmatchlen(art::value_type{name.data(), name.size()}, token, true)) {
                     return ctr;
                 }
                 ++ctr;
             }
             return ctr;
         }
-        bool has(const char *what, unsigned at) const {
+        bool has(std::string_view what, unsigned at) const {
             if (at >= argc) return false;
             return ieq(argv[at], what);
         }

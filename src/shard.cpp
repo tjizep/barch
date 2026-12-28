@@ -2096,6 +2096,22 @@ bool barch::shard::each_page(bool nodes,
     return true;
 }
 
+void barch::shard::release_owned_stats() {
+    // take away what this shard held, rather than zeroing counters the other shards share.
+    // the event counters (oom_avoided_inserts, keys_found, new_keys_added, keys_replaced)
+    // count things that happened rather than things that exist, so clearing a shard does
+    // not unmake them and they are left alone. value_bytes_compressed is counted where no
+    // shard is in scope, so it cannot be attributed here either.
+    statistics::n4_nodes -= (int64_t) owned.n4;
+    statistics::n16_nodes -= (int64_t) owned.n16;
+    statistics::n48_nodes -= (int64_t) owned.n48;
+    statistics::n256_nodes -= (int64_t) owned.n256;
+    statistics::node256_occupants -= (int64_t) owned.occupants;
+    statistics::leaf_nodes -= (int64_t) owned.leaves;
+    statistics::add_logical(-(int64_t) owned.logical);
+    owned.zero();
+}
+
 void barch::shard::_clear() {
     // not a write a snapshot's layers can keep: any open one conflicts - TODO 701
     if (auto* versions = versions_at.load(std::memory_order_acquire))
@@ -2127,19 +2143,7 @@ void barch::shard::_clear() {
     get_leaves().clear();
     get_nodes().clear();
     h.clear();
-    // take away what this shard held, rather than zeroing counters the other shards share.
-    // the event counters (oom_avoided_inserts, keys_found, new_keys_added, keys_replaced)
-    // count things that happened rather than things that exist, so clearing a shard does
-    // not unmake them and they are left alone. value_bytes_compressed is counted where no
-    // shard is in scope, so it cannot be attributed here either.
-    statistics::n4_nodes -= (int64_t) owned.n4;
-    statistics::n16_nodes -= (int64_t) owned.n16;
-    statistics::n48_nodes -= (int64_t) owned.n48;
-    statistics::n256_nodes -= (int64_t) owned.n256;
-    statistics::node256_occupants -= (int64_t) owned.occupants;
-    statistics::leaf_nodes -= (int64_t) owned.leaves;
-    statistics::add_logical(-(int64_t) owned.logical);
-    owned.zero();
+    release_owned_stats();
 }
 void barch::shard::clear() {
     // the latch, then the mutex - see save_load_mutex in shard.h
@@ -3969,6 +3973,9 @@ barch::shard::~shard() {
     for (auto& [k, vec] : blocked_sessions)
         statistics::blocked_keys -= (int64_t) vec.size();
     shard::blocked_sessions.clear();
+    // Subtract any remaining owned counters when a shard is destroyed without _clear()
+    // (KSPACE DROP or non-pooled scratch shard) - TODO 1221.
+    release_owned_stats();
     /*
      * A dropped space's files went at the drop. What is under the name now is a late
      * write of its own, or a new space's if the name was opened since - TODO 945.
@@ -4426,8 +4433,9 @@ void barch::shard::run_defrag() {
         if (!releaser)
             return;
         // shrinking remaps the committed pages, which a transaction's BEGIN-time
-        // view and every untouched-page read point straight into - TODO 416
-        if (transacted)
+        // view and every untouched-page read point straight into - TODO 416.
+        // Skip while frozen for save too so defrag does not amplify CoW - TODO 1223.
+        if (transacted || saving_view != nullptr)
             return;
         this->shrink();
         // pages freed since the last pass go back to the kernel - TODO 824. Before
@@ -4466,9 +4474,13 @@ void barch::shard::run_defrag() {
                 try_unique_latch releaser(this->latch, defrag_lock_to);
                 if (!releaser)
                     return;
-                // for some reason we have to not do this while a transaction is active
-                if (transacted) return; // try later
+                // Do not defrag while a transaction or frozen save holds CoW pages - TODO 1223.
+                if (transacted || saving_view != nullptr) return;
                 auto page = lc.get_page_buffer(p);
+                if (!page.second) continue;
+                // Lift max_memory while reinserting keys just lifted off this page so
+                // hash_insert() cannot throw OOM and wipe the page - TODO 1223.
+                barch::lift_memory_limit lift;
                 erase_page(this->shared_from_this(), page);
                 defrag_page(this, page);
                 check_tomb_count("a defrag");

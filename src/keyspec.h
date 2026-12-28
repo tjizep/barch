@@ -195,15 +195,21 @@ inline bool expiry_ms(int64_t given, bool seconds, bool relative, int64_t& out) 
             return std::stoull(scheck);
         }
 
+        static bool ieq(art::value_type tok, const char *name) {
+            const size_t len = std::strlen(name);
+            return tok.size == len && (len == 0 || strncasecmp(tok.chars(), name, len) == 0);
+        }
+
         size_t has_enum(const std::initializer_list<const char *> &names, unsigned at) const {
-            const char *token = toc(at);
+            if (at >= argc) {
+                ++syntax_error;
+                return names.size();
+            }
+            const auto token = argv[at];
             size_t ctr = 0;
-            auto l1 = std::tolower(*token);
             for (const char *name: names) {
-                if (l1 == std::tolower(*name)) {
-                    if (strcasecmp(token + 1, name + 1) == 0) {
-                        return ctr;
-                    }
+                if (ieq(token, name)) {
+                    return ctr;
                 }
                 ++ctr;
             }
@@ -215,14 +221,17 @@ inline bool expiry_ms(int64_t given, bool seconds, bool relative, int64_t& out) 
         }
         bool match(const char* pat, unsigned at) const {
             if (at >= argc) return false;
-            const char *it = toc(at);
-            return  (1 == glob::stringmatchlen({pat},{it}, true));
+            return (1 == glob::stringmatchlen({pat}, argv[at], true));
         }
         unsigned match(const std::initializer_list<const char *> &names, unsigned at) const {
-            const char *token = toc(at);
+            if (at >= argc) {
+                ++syntax_error;
+                return (unsigned) names.size();
+            }
+            const auto token = argv[at];
             unsigned ctr = 0;
             for (const char *name: names) {
-                if (1 == glob::stringmatchlen({name},{token}, true)){
+                if (1 == glob::stringmatchlen({name}, token, true)) {
                     return ctr;
                 }
                 ++ctr;
@@ -231,9 +240,7 @@ inline bool expiry_ms(int64_t given, bool seconds, bool relative, int64_t& out) 
         }
         bool has(const char *what, unsigned at) const {
             if (at >= argc) return false;
-
-            const char *it = toc(at);
-            return strcasecmp(it, what) == 0;
+            return ieq(argv[at], what);
         }
     };
 
@@ -950,22 +957,24 @@ inline bool expiry_ms(int64_t given, bool seconds, bool relative, int64_t& out) 
 
             while (argc != spos) {
                 unsigned filter = match({"~*","+*","-*",">*"},spos);
-                const char * value = toc(spos++);
-                if (*value == 0x00) {
+                const auto val = argv[spos++];
+                if (val.empty()) {
                     return VALKEYMODULE_ERR;
                 }
+                const char lead = val.chars()[0];
+                std::string tail(val.chars() + 1, val.size - 1);
                 switch (filter) {
                     case flag_filter:
-                        filters.insert(&value[1]);
+                        filters.insert(std::move(tail));
                         is_filter = true;
                         break;
                     case flag_cat_add:
                     case flag_cat_rem:
-                        cat[&value[1]] = *value == '+';
+                        cat[tail] = lead == '+';
                         is_cat = true;
                         break;
                     case flag_secret:
-                        secret = &value[1];
+                        secret = std::move(tail);
                         is_secret = true;
                         break;
                     default:

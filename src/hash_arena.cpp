@@ -295,16 +295,46 @@ bool arena::base_hash_arena::stream_retrieve(base_hash_arena &arena, std::istrea
 }
 
 bool arena::base_hash_arena::stream_load(std::istream &in, const std::function<void(std::istream &)> &extra) {
-    // set up the way load() sets up a new arena, mapping included - TODO 239
+    // Stage into a separate arena so a failed load never truncates a live
+    // file-backed mapping or clears this->backing_path - TODO 1222.
     base_hash_arena anew_one;
     anew_one.set_check_mem(this->is_check_mem());
-    anew_one.set_backing_name(this->get_backing_name());
     anew_one.set_backing_space(this->get_backing_space());
-    this->close_backing_file();
+    const bool staged = this->is_file_backed();
+    const std::string live_name = this->get_backing_name();
+    const std::string live_path = this->get_backing_path();
+#ifdef _WIN32
+    anew_one.set_backing_name(staged ? std::string{} : live_name);
+#else
+    anew_one.set_backing_name(staged ? live_name + ".load" : live_name);
+#endif
     if (stream_retrieve(anew_one, in, extra)) {
+#ifndef _WIN32
+        if (staged && !anew_one.backing_path.empty()) {
+            const std::string stage_path = anew_one.backing_path;
+            if (barch::replace_file(stage_path.c_str(), live_path.c_str()) != 0) {
+                barch::err({"could not move staged arena file into place:", stage_path, std::strerror(errno)});
+                std::remove(stage_path.c_str());
+                return false;
+            }
+            anew_one.backing_name = live_name;
+            anew_one.backing_path = live_path;
+        } else if (staged) {
+            anew_one.backing_name = live_name;
+        }
+#else
+        if (staged) {
+            anew_one.backing_name = live_name;
+        }
+#endif
         *this = std::move(anew_one);
         return true;
     }
+#ifndef _WIN32
+    if (staged && !anew_one.backing_path.empty()) {
+        std::remove(anew_one.backing_path.c_str());
+    }
+#endif
     return false;
 }
 
@@ -383,16 +413,19 @@ bool arena::base_hash_arena::arena_retrieve(base_hash_arena &arena, std::istream
         readp(in, s.ticker);
         readp(in, s.write_position);
         readp(in, bsize);
-        if (bsize) {
-            abort_with("invalid file");
+        if (in.fail() || bsize != 0) {
+            barch::err({"invalid shard file page header"});
+            return false;
         }
-        if (s.fragmentation > s.write_position) {
-            abort_with("invalid write position or fragmentation");
+        if (s.write_position > (uint32_t) (page_size - sizeof(storage)) || s.fragmentation > s.write_position) {
+            barch::err({"invalid write position or fragmentation in shard file"});
+            return false;
         }
 
         readp(in, bsize);
-        if (bsize != page_size) {
-            abort_with("invalid page size");
+        if (in.fail() || bsize != page_size) {
+            barch::err({"invalid page size in shard file"});
+            return false;
         }
         uint8_t* data = arena.get_alloc_page_data({page, 0, nullptr}, bsize);
         readp(in, data, bsize);
@@ -423,17 +456,46 @@ bool arena::base_hash_arena::arena_retrieve(base_hash_arena &arena, std::istream
 
 
 bool arena::base_hash_arena::load(const std::string &filename, const std::function<void(std::istream &)> &extra) {
+    // Stage into a separate arena so a failed load never truncates a live
+    // file-backed mapping or clears this->backing_path - TODO 1222.
     base_hash_arena anew_one;
     anew_one.set_check_mem(this->is_check_mem());
-    // and where its pages are mapped from, before it allocates any - otherwise a
-    // load lands in anonymous memory whatever `arena_dir` says. TODO 239
-    anew_one.set_backing_name(this->get_backing_name());
     anew_one.set_backing_space(this->get_backing_space());
-    this->close_backing_file();     // the file is about to be the new arena's
+    const bool staged = this->is_file_backed();
+    const std::string live_name = this->get_backing_name();
+    const std::string live_path = this->get_backing_path();
+#ifdef _WIN32
+    anew_one.set_backing_name(staged ? std::string{} : live_name);
+#else
+    anew_one.set_backing_name(staged ? live_name + ".load" : live_name);
+#endif
     if (arena_read(anew_one, extra, filename)) {
+#ifndef _WIN32
+        if (staged && !anew_one.backing_path.empty()) {
+            const std::string stage_path = anew_one.backing_path;
+            if (barch::replace_file(stage_path.c_str(), live_path.c_str()) != 0) {
+                barch::err({"could not move staged arena file into place:", stage_path, std::strerror(errno)});
+                std::remove(stage_path.c_str());
+                return false;
+            }
+            anew_one.backing_name = live_name;
+            anew_one.backing_path = live_path;
+        } else if (staged) {
+            anew_one.backing_name = live_name;
+        }
+#else
+        if (staged) {
+            anew_one.backing_name = live_name;
+        }
+#endif
         *this = std::move(anew_one); // only update if successful
         return true;
     }
+#ifndef _WIN32
+    if (staged && !anew_one.backing_path.empty()) {
+        std::remove(anew_one.backing_path.c_str());
+    }
+#endif
     return false;
 }
 
@@ -508,6 +570,8 @@ bool arena::base_hash_arena::save_snapshot(const std::function<void(std::ostream
     }
     if (out.fail()) {
         barch::err({"could not write the arena snapshot", tmp});
+        out.close();
+        std::remove(tmp.c_str());
         return false;
     }
     out.seekp(0);
@@ -517,6 +581,7 @@ bool arena::base_hash_arena::save_snapshot(const std::function<void(std::ostream
     out.close();
     if (out.fail()) {
         barch::err({"could not write the arena snapshot", tmp});
+        std::remove(tmp.c_str());
         return false;
     }
     // synced before the rename, and the rename replaces rather than following a
@@ -561,8 +626,8 @@ bool arena::base_hash_arena::load_snapshot(const std::function<void(std::istream
     readp(in, psize);
     readp(in, bytes);
     readp(in, pair);
-    if (version != (uint64_t) storage_version || psize != (uint64_t) page_size || bytes == 0)
-        return false;                            // a different build wrote it
+    if (version != (uint64_t) storage_version || psize != (uint64_t) page_size || bytes == 0 || bytes % page_size != 0)
+        return false;                            // a different build wrote it or corrupt size
 
     struct stat st{};
     if (::stat(arena_file.c_str(), &st) != 0 || (uint64_t) st.st_size < bytes)
@@ -576,6 +641,14 @@ bool arena::base_hash_arena::load_snapshot(const std::function<void(std::istream
     extra(in);
     uint64_t count = 0;
     readp(in, count);
+    if (in.fail())
+        return false;
+    const auto pos = in.tellg();
+    if (pos < 0 || (size_t) pos > blob.size())
+        return false;
+    const size_t remaining = blob.size() - (size_t) pos;
+    if (count > remaining / (sizeof(uint64_t) * 2))
+        return false;
     hash_type restored;
     restored.reserve(count);
     for (uint64_t i = 0; i < count; ++i) {
@@ -618,7 +691,6 @@ bool arena::base_hash_arena::load_snapshot(const std::function<void(std::istream
     snapshot_pair = pair;
     // derived, so it is rebuilt rather than stored
     reconcile_free_list();
-    modified.resize(page_data_size / physical_page_size + 1);
     page_modifications::inc_all_tickers();
     ++mapped_count();
     return true;

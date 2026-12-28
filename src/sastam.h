@@ -245,7 +245,7 @@ namespace heap {
         };
 
         buffer &operator=(buffer &&other) noexcept {
-            /// TODO: should we release here if things are not empty
+            if (this == &other) return *this;
             release();
             ptr = other.ptr;
             count = other.count;
@@ -303,7 +303,7 @@ namespace heap {
             if (start + cnt > size()) {
                 abort();
             }
-            memcpy(data() + start, src, cnt);
+            memcpy(data() + start, src, cnt * sizeof(T));
             return cnt;
         }
         ;

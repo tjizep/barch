@@ -54270,3 +54270,184 @@ the exclusive string commands from `lock_args()`).
 Test: built `barchd` under ASan+UBSan; `test/txcontainerreadtest.py` (`24 of 24`),
 `test/txaudittest.py`, `test/txpessimistictest.py`, `test/txlockparktest.py`, and
 `ci/thread_safety.sh` all passed.
+
+
+## 1165. `shard::~shard()`, `free_list::~free_list()`, and `logical_allocator::rollback()` leaked global memory and free-list counters [28-12-2026]
+TODO 1221. `KSPACE DROP` unloads and destroys shards without calling `_clear()`, and
+non-pooled scratch or transaction overlay shards also destruct directly via `~shard()`.
+Only `_clear()` subtracted `owned` (`logical`, `leaves`, `n4..n256`, `occupants`) from the
+global `statistics` counters, and `~free_list()` never subtracted `added_` from
+`statistics::bytes_in_free_lists`. `logical_allocator::rollback()` also assigned
+`emancipated = at_begin->emancipated` without adjusting `bytes_in_free_lists` by the delta.
+Because `statistics::logical_allocated()` feeds `memory_for_limit()` and
+`memory_for_eviction()`, repeated `KSPACE DROP`s permanently leaked bytes into the
+`max_memory_bytes` check.
+
+Extracted `shard::release_owned_stats()` in `src/shard.h` and `src/shard.cpp` and called
+it from both `_clear()` and `~shard()`. Added `live_stats` tracking to `free_list` in
+`src/logical_allocator.h` (true only on `logical_allocator::emancipated`, false on backup
+and staged copies) so `~free_list()` and `operator=` keep `statistics::bytes_in_free_lists`
+exact across destruction, rollback, and load.
+
+Test: verified in `test/allocatoraudittest.py` section 1 (`TestAllocatorAudit`): 0-byte
+drift on both `logical_allocated` and `bytes_in_free_lists` after 3 `KSPACE DROP`s and
+exact restore on `BEGIN`/`DEL`/`ROLLBACK`.
+
+## 1166. File-backed arenas (`arena_map` / `arena_dir`) risked `SIGBUS` on `arena_map=off` grow or failed reload and overflow on failed `commit()` [28-12-2026]
+TODO 1222. Three bugs in file-backed `base_hash_arena` (`src/hash_arena.h`,
+`src/hash_arena.cpp`):
+- Turning `arena_map` off at runtime left `page_data_named == true` while skipping
+  `size_backing(new_size)`, extending the `MAP_SHARED` mapping past EOF (`SIGBUS`).
+- `load()` and `stream_load()` cleared `this->backing_path` via `close_backing_file()`
+  before reading and opened the same `.arena` file with `O_TRUNC` in `anew_one`,
+  truncating the live `MAP_SHARED` file on a failed reload.
+- `alloc_main()` returned `false` both on `size_backing()` failure and on anonymous
+  success, and `commit()` ignored the result and `memcpy`d up to `cow_size`.
+- `save_snapshot()` left `.meta.wal` behind on early `out.fail()`.
+
+Updated `alloc_main()` to always call `size_backing()` whenever `page_data_named` is true
+and return `true` on every success (anonymous or file-backed). Updated `commit()` and
+`get_alloc_page_data()` to check allocation growth failure and throw before writing
+`page_data`. Staged `load()` and `stream_load()` into `.load.arena` (or anonymous on
+Windows) when replacing a live file-backed mapping, moving it into place only on success
+and leaving `*this` untouched on failure. Removed `.meta.wal` on early `save_snapshot()`
+write errors.
+
+Test: verified in `test/allocatoraudittest.py` section 2 (`TestAllocatorAudit`) and
+`snappairtest.py`.
+
+## 1167. `shard::run_defrag()` could throw OOM and wipe unordered pages under memory pressure and amplified CoW during frozen saves [28-12-2026]
+TODO 1223. `shard::run_defrag()` in `src/shard.cpp` called `erase_page()` and then
+`defrag_page()` -> `leaf_state::reinsert()` without `barch::lift_memory_limit`. On
+unordered spaces (`hash_insert()` checks `over_memory_limit()`), defrag running while
+`memory_for_limit() > max_module_memory` threw `"not enough memory"` after `erase_page()`
+had deleted every key on the 512 KiB page; `run_defrag()` swallowed the exception and
+silently lost the page's keys. It also ran while `saving_view != nullptr` (triggering CoW
+copies during frozen saves) and counted empty pages in `pages_defragged`.
+
+Held `barch::lift_memory_limit` across `erase_page()` and `defrag_page()`, skipped defrag
+while `saving_view != nullptr`, and skipped empty pages before calling `erase_page()`.
+
+Test: verified in `test/allocatoraudittest.py` section 3 (`TestAllocatorAudit`), running
+active defrag on an unordered space with `max_memory_bytes` below live usage and confirming
+0 of 150 surviving keys were lost, plus `defragtoggletest.py`, `defragtombtest.py`,
+`keysdefragtest.py`, and `savedefragtest.py`.
+
+## 1168. `free_bin::erase()` left empty `free_page` entries at `pages.back()`, stalling freelist reuse in `free_bin::pop()` [28-12-2026]
+TODO 1224. `free_bin::erase(page)` in `src/logical_allocator.h` emptied `p.offsets` and
+cleared `page_index[page]` without removing the slot from `pages`. When an erased page sat
+at `pages.back()`, `free_bin::pop()` popped that single empty entry and returned null even
+when earlier pages in the same bin held free blocks (`bytes > 0`). `free_bin::clear()`
+also left `bytes` non-zero.
+
+Swapped-and-popped the erased `free_page` in `free_bin::erase()`, updated `page_index` for
+the moved tail, looped past any empty tail entries in `free_bin::pop()`, and zeroed `bytes`
+in `free_bin::clear()`.
+
+Test: verified in `test/allocatoraudittest.py` section 4 (`TestAllocatorAudit`).
+
+## 1169. `base_hash_arena::pop_last()` erased `last_page - 1` instead of `last_page` and `max_accessible_page()` underflowed on empty arenas [28-12-2026]
+TODO 1225. `base_hash_arena::max_accessible_page()` in `src/hash_arena.h` returned
+`(page_data_size / page_size) - 1`, underflowing to `SIZE_MAX` when `page_data_size == 0`.
+`pop_last()` then decremented `--last_page`, unmapped the top page (`max_accessible_page()`),
+and erased `last_page - 1` from `free_address_list` and `unreleased` — stranding the
+unmapped top page on `free_address_list` and leaking the still-mapped page below it.
+
+Returned `0` from `max_accessible_page()` when `page_data_size == 0`. Fixed `pop_last()`
+to check and pop `last_page = max_accessible_page()` directly, shrink the backing file
+when `page_data_named`, erase `last_page` from `free_address_list` and `unreleased`, and
+clamp `last_allocated` to `max_allocated_page`.
+
+Test: verified in `test/allocatoraudittest.py` section 4 (`TestAllocatorAudit`) and
+`savedefragtest.py`.
+
+## 1170. `base_hash_arena` move/copy/borrow invariants, CoW bounds checks, and arena size rounding fixes [28-12-2026]
+TODO 1226. Fixed lifetime and bounds bugs in `base_hash_arena` (`src/hash_arena.h`):
+- Move assignment copied `cow`/`cow_size` without clearing `other.cow` before
+  `other.clear()`, causing `other.drop_cow()` to `munmap` `this->cow` and double-decrement
+  memory counters; it also omitted `backing_space`, `borrowed`, `at_begin`, and
+  `opt_check_mem`.
+- Copy assignment omitted `last_allocated`, `buffered_free`, `backing_name`,
+  `backing_space`, and `opt_check_mem`, and allocated 512 KiB when copying an empty arena.
+- `borrow()` called `rollback()` instead of `clear()` (leaking an existing mapping) and
+  omitted `max_allocated_page`. `clear()` also left `max_allocated_page` stale.
+- `alloc_cow()` and `alloc_main()` did not round `new_size` to a multiple of
+  `physical_page_size`; `modified` had an extra out-of-bounds slot; `get_cow_page()` and
+  `get_page_data()` used off-by-one `>` / `<=` bounds checks; `is_from()` used `>` instead
+  of `>=`.
+
+Fixed all move/copy/borrow transfers, added `round_arena_size()`, sized `modified` to
+exact `cow_size / physical_page_size`, and tightened `get_cow_page()`, `get_page_data()`,
+`get_page_data_slow()`, and `is_from()` bounds checks.
+
+Test: verified with `savecowtest.py`, `savefreezetest.py`, `allocatoraudittest.py`,
+`heapfailtest.py`, and `ci/thread_safety.sh`.
+
+## 1171. `logical_allocator::clear()` wiped `backing_space` and `new_address()` freelist reuse leaked `fragmentation` [28-12-2026]
+TODO 1227. `logical_allocator::clear()` in `src/logical_allocator.h` reset
+`main = arena::hash_arena{main.name}` without passing `main.get_backing_space()`, so
+per-space `<space>.arena_dir` and `<space>.arena_map` stopped working after `FLUSHDB`,
+`LOAD`, `RETRIEVE`, or `stream_load`. In `new_address()`, freelist reuse decremented
+`at.second.fragmentation` without decrementing `logical_allocator::fragmentation` or
+removing pages from `fragmented` when page fragmentation reached 0.
+
+Forwarded `get_backing_space()` on `arena::hash_arena`, preserved it in
+`logical_allocator::clear()`, decremented `fragmentation` and cleaned `fragmented` on
+freelist reuse, and resolved `pd` once through `get_alloc_page_data()`.
+
+Test: verified per-space `arena_map` surviving `FLUSHDB` and freelist reuse in
+`test/allocatoraudittest.py` sections 2 and 4 (`TestAllocatorAudit`).
+
+## 1172. Hardened `.dat` and `.meta` load validation in `arena_retrieve()` and `load_snapshot()` [28-12-2026]
+TODO 1228. `arena_retrieve()` in `src/hash_arena.cpp` called `abort_with()` on invalid
+page header fields (`bsize != 0`, `fragmentation > write_position`, `bsize != page_size`)
+instead of returning `false`, and did not check `write_position <= page_size - sizeof(storage)`.
+`load_snapshot()` did not verify `bytes % page_size == 0` or bound `count` against the
+remaining snapshot bytes before `restored.reserve(count)`.
+
+Replaced the `abort_with()` calls in `arena_retrieve()` with logged errors returning
+`false`, added the `write_position` bound check, and added alignment and remaining-byte
+bounds checks in `load_snapshot()`.
+
+Test: verified truncated shard `LOAD` failing cleanly without abort in
+`test/allocatoraudittest.py` section 2 (`TestAllocatorAudit`) and `snappairtest.py`.
+
+## 1173. Unified staged allocator state loading and fixed `heap::buffer` self-move and `read()` byte count [28-12-2026]
+TODO 1229. `logical_allocator` in `src/logical_allocator.h` had two free-list readers
+(`read_emancipated()` did not check `in.fail()`, spinning infinitely on truncated files,
+and called `abort_with()`; `read_emancipated_checked()` skipped `erased` UAF tracking),
+and `load_extra()` / `stream_load()` mutated live allocator fields and cleared `emancipated`
+before the arena read finished.
+
+Consolidated both readers into `read_emancipated_into()`, `read_state_into()`, and
+`commit_loaded_state()` using a staged `loaded_state` that commits into `*this` only after
+the load succeeds and rebuilds `fragmented` from pages with `fragmentation > 0`. In
+`src/sastam.h`, added a self-move guard to `heap::buffer::operator=(buffer&&)` and fixed
+`heap::buffer::read()` to copy `cnt * sizeof(T)` bytes.
+
+Test: built `barchd` and `evictiontest` under ASan+UBSan; `evictiontest`,
+`ci/thread_safety.sh`, `allocatoraudittest.py`, `defragtoggletest.py`, `defragtombtest.py`,
+`keysdefragtest.py`, `savedefragtest.py`, `savecowtest.py`, `savefreezetest.py`,
+`snappairtest.py`, `aofevicttest.py`, `volatileevicttest.py`, `fsevicttest.py`,
+`functionevicttest.py`, `lrutest.py`, `lrurecencytest.py`, `usedroptest.py`,
+`txevictsnaptest.py`, `heapfailtest.py`, and `persistenceaudittest.py` all passed.
+
+## 1174. `base_key_spec::has_enum()` / `has()` / `match()` / `parse_set()` OOB read and NUL-termination bugs [28-12-2026]
+TODO 1230. `base_key_spec::has_enum()` in `src/keyspec.h` checked `std::tolower(*token) == std::tolower(*name)`
+and then called `strcasecmp(token + 1, name + 1)`. When both `*token` and `*name` were `'\0'`,
+`token + 1` / `name + 1` read past the NUL terminator. Passing signed `char` to `std::tolower`
+was also UB for bytes `>= 0x80`. In addition, `has_enum()`, `has()`, `match()`, and
+`acl_spec::parse_set()` all read `toc(at)` as a NUL-terminated C string instead of using
+`argv[at].size`, risking over-reads on non-NUL-terminated `value_type` slices (such as
+binary RPC in `src/rpc/barch_parser.h`) and allowing embedded-NUL tokens like `"nx\0..."`
+to match `"nx"`.
+
+Added `base_key_spec::ieq(art::value_type, const char*)` comparing explicit lengths with
+`strncasecmp`, switched `has_enum()`, `has()`, and both `match()` overloads to use
+`argv[at]` directly (passing `argv[at]` straight to `glob::stringmatchlen`), and updated
+`parse_set()` to slice `argv[spos++]` by explicit length `val.size - 1`.
+
+Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `zscantest.py`,
+`zpopmaxtest.py`, `barchdtest.py`, `aclfiltertest.py`, `authseedtest.py`,
+`spaceacltest.py`, and `allocatoraudittest.py` (with section 4 made deterministic by
+disabling `active_defrag` during the freelist-reuse check) all passed.

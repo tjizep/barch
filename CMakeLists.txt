@@ -3454,6 +3454,12 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestPersistenceAudit PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # allocator, hash_arena, CoW, file-backed mapping, and defrag audit - TODO 1221-1229
+        add_test(NAME TestAllocatorAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/allocatoraudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestAllocatorAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag

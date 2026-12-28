@@ -4673,6 +4673,26 @@
 
 1220. [Done] Remove container write commands from `plain_write_args()` so `TestTxContainerRead` does not wait on string locks [28-12-2026] Nr 1164 87d0a70
 
+1221. [Done] `shard::~shard()`, `free_list::~free_list()`, and `logical_allocator::rollback()` leaked global memory and free-list counters on `KSPACE DROP`, scratch destruction, and rollback [28-12-2026] Nr 1165 0895352
+
+1222. [Done] File-backed arenas (`arena_map` / `arena_dir`) risked `SIGBUS` on runtime `arena_map=off` grow or failed reload and overflow on failed `commit()` grow [28-12-2026] Nr 1166 0895352
+
+1223. [Done] `shard::run_defrag()` could throw OOM and wipe unordered pages under memory pressure and amplified CoW during frozen saves [28-12-2026] Nr 1167 0895352
+
+1224. [Done] `free_bin::erase()` left empty `free_page` entries at `pages.back()`, stalling freelist reuse in `free_bin::pop()` [28-12-2026] Nr 1168 0895352
+
+1225. [Done] `base_hash_arena::pop_last()` erased `last_page - 1` instead of `last_page` and `max_accessible_page()` underflowed on empty arenas [28-12-2026] Nr 1169 0895352
+
+1226. [Done] `base_hash_arena` move/copy/borrow invariants, CoW bounds checks, and arena size rounding fixes [28-12-2026] Nr 1170 0895352
+
+1227. [Done] `logical_allocator::clear()` wiped `backing_space` and `new_address()` freelist reuse leaked `fragmentation` and stale `fragmented` entries [28-12-2026] Nr 1171 0895352
+
+1228. [Done] Hardened `.dat` and `.meta` load validation in `arena_retrieve()` and `load_snapshot()` against `abort()` and unbounded `reserve()` [28-12-2026] Nr 1172 0895352
+
+1229. [Done] Unified staged allocator state loading (`read_emancipated_into` / `read_state_into`) and fixed `heap::buffer` self-move and `read()` byte count [28-12-2026] Nr 1173 0895352
+
+1230. [Done] `base_key_spec::has_enum()` / `has()` / `match()` / `parse_set()` OOB read and NUL-termination bugs in `src/keyspec.h` [28-12-2026] Nr 1174 0895352
+
 
 
 

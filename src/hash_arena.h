@@ -376,13 +376,24 @@ namespace arena {
                 cow = other.cow;
                 cow_size = other.cow_size;
                 cow_alllocated = other.cow_alllocated;
+                at_begin = std::move(other.at_begin);
+                borrowed = other.borrowed;
+                opt_check_mem = other.opt_check_mem;
                 backing_name = std::move(other.backing_name);
                 backing_path = std::move(other.backing_path);
+                backing_space = std::move(other.backing_space);
                 other.backing_name.clear();
                 other.backing_path.clear();
+                other.backing_space.clear();
                 other.page_data = nullptr;
                 other.page_data_size = 0;
                 other.page_data_named = false;
+                // Clear cow and borrowed on source before other.clear() so it
+                // does not munmap the transferred mappings - TODO 1226.
+                other.cow = nullptr;
+                other.cow_size = 0;
+                other.cow_alllocated = 0;
+                other.borrowed = false;
 
                 other.clear();
 
@@ -393,9 +404,15 @@ namespace arena {
         base_hash_arena &operator=(const base_hash_arena &other) {
             if (this != &other) {
                 this->clear();
-                alloc_page_data(other.page_data_size);
-                if (other.page_data_size)
-                    memcpy(page_data, other.page_data,other.page_data_size);
+                backing_name = other.backing_name;
+                backing_space = other.backing_space;
+                opt_check_mem = other.opt_check_mem;
+                if (other.page_data_size) {
+                    if (!alloc_page_data(other.page_data_size)) {
+                        throw_exception<std::runtime_error>("could not allocate arena copy");
+                    }
+                    memcpy(page_data, other.page_data, other.page_data_size);
+                }
                 if (other.cow_size) {
                     alloc_cow(other.cow_size);
                     memcpy(cow, other.cow, other.cow_size);
@@ -405,9 +422,11 @@ namespace arena {
                 top = other.top;
                 free_pages = other.free_pages;
                 max_allocated_page = other.max_allocated_page;
+                last_allocated = other.last_allocated;
                 hidden_arena = other.hidden_arena;
                 free_address_list = other.free_address_list;
                 unreleased = other.unreleased;
+                buffered_free = other.buffered_free;
             }
             return *this;
         };
@@ -427,6 +446,9 @@ namespace arena {
             return page_data == nullptr;
         }
         size_t max_accessible_page() const {
+            if (page_data_size == 0) {
+                return 0;
+            }
             if (page_data_size % page_size != 0) {
                 abort_with("page data size mismatch");
             }
@@ -437,7 +459,7 @@ namespace arena {
 
             heap::vector<size_t> r;
 
-            if (!page_data_size) {
+            if (page_data_size <= physical_page_size) {
                 return r;
             }
             // not while a CoW map is up - TODO 644. A BEGIN-time view and a save's
@@ -450,36 +472,37 @@ namespace arena {
                 return r;
             }
 
-            size_t last_page = max_accessible_page();
-            if (hidden_arena.contains(last_page)) {
+            // max_accessible_page() is already the 0-indexed top page; pop and
+            // erase that exact page rather than last_page - 1 - TODO 1225.
+            const size_t last_page = max_accessible_page();
+            if (last_page == 0 || hidden_arena.contains(last_page)) {
                 return r;
             }
-            --last_page;
-            if (free_address_list.contains(last_page)) {
-                if (last_page * page_size > page_data_size) {
-                    abort_with("invalid max address accessed");
-                }
-                auto new_size = page_data_size - physical_page_size;
-                if (!new_size) {
-                    return r;
-                }
-
-                page_data = (uint8_t*) (page_data_named
-                                        ? mremap(page_data, page_data_size, new_size, MREMAP_MAYMOVE)
-                                        : remap_anonymous(page_data, page_data_size, new_size));
-                if (page_data == MAP_FAILED) {
-                    abort_with("failed to allocate virtual page data");
-                }
-
-                update_usage_stats(-(int64_t) physical_page_size);
-                page_data_size = new_size;
-                page_modifications::inc_all_tickers();
-                r.push_back(last_page);
-                free_address_list.erase(last_page);
-                unreleased.erase(last_page);
-                last_page = max_accessible_page();
-                ++statistics::vmm_pages_popped;
+            auto new_size = page_data_size - physical_page_size;
+            if (!new_size) {
+                return r;
             }
+
+            uint8_t* shrunk = (uint8_t*) (page_data_named
+                                    ? mremap(page_data, page_data_size, new_size, MREMAP_MAYMOVE)
+                                    : remap_anonymous(page_data, page_data_size, new_size));
+            if (shrunk == MAP_FAILED) {
+                abort_with("failed to allocate virtual page data");
+            }
+            page_data = shrunk;
+            update_usage_stats(-(int64_t) physical_page_size);
+            page_data_size = new_size;
+            if (page_data_named && !backing_path.empty()) {
+                size_backing(new_size);
+            }
+            page_modifications::inc_all_tickers();
+            r.push_back(last_page);
+            free_address_list.erase(last_page);
+            unreleased.erase(last_page);
+            if (last_allocated >= last_page) {
+                last_allocated = max_allocated_page;
+            }
+            ++statistics::vmm_pages_popped;
             return r;
         }
         void clear() {
@@ -491,6 +514,7 @@ namespace arena {
             buffered_free = heap::std_vector<size_t>{};
             top = max_top;
             free_pages = top;
+            max_allocated_page = 0;
             last_allocated = 0;
             if (!borrowed) {
                 if (page_data != nullptr) {
@@ -506,7 +530,8 @@ namespace arena {
             close_backing();
         }
         void borrow(base_hash_arena &other) {
-            rollback();
+            // Release any prior owned mapping before borrowing - TODO 1226.
+            clear();
             if (!other.cow) {
                 abort_with("transaction not started. cow is missing");
             }
@@ -515,6 +540,7 @@ namespace arena {
             buffered_free = other.buffered_free;
             top = other.top;
             free_pages = other.free_pages;
+            max_allocated_page = other.max_allocated_page;
             last_allocated = other.last_allocated;
             page_data = other.page_data;
             page_data_size = other.page_data_size;
@@ -901,17 +927,20 @@ namespace arena {
             backing_path.clear();
         }
 
-        void alloc_cow(size_t new_size) {
-            if (new_size < physical_page_size) {
-                new_size = physical_page_size;
+        static size_t round_arena_size(size_t n) {
+            if (n <= physical_page_size) {
+                return physical_page_size;
             }
+            const size_t rem = n % physical_page_size;
+            return rem ? n + (physical_page_size - rem) : n;
+        }
+
+        void alloc_cow(size_t new_size) {
+            new_size = round_arena_size(new_size);
             if (cow != nullptr) {
                 cow = (uint8_t*) remap_anonymous(cow, cow_size, new_size);
                 if (cow == MAP_FAILED) {
                     abort_with("failed to allocate virtual page data");
-                }
-                if (new_size > cow_size) {
-                    //memset(cow + cow_size, 0, new_size - cow_size);
                 }
                 update_usage_stats((int64_t) new_size - (int64_t) cow_size, false);
                 cow_size = new_size;
@@ -921,34 +950,39 @@ namespace arena {
                 if (cow == MAP_FAILED) {
                     abort_with("failed to allocate virtual page data");
                 }
-                //memset(cow, 0, new_size);
                 update_usage_stats((int64_t) new_size, false);
                 cow_size = new_size;
                 barch::log({"allocated ", cow_size, "virtual memory as CoW"});
             }
-            size_t cow_pages = cow_size / physical_page_size + 1;
+            const size_t cow_pages = cow_size / physical_page_size;
             modified.resize(cow_pages);
             page_modifications::inc_all_tickers();
         }
 
         bool alloc_main(size_t new_size) {
-            if (new_size < physical_page_size) {
-                new_size = physical_page_size;
-            }
+            new_size = round_arena_size(new_size);
             /*
-             * File backed, when one was asked for. MAP_SHARED so the kernel writes
-             * dirty pages out to that file and can drop them again - which is the
-             * whole point: the arena is bounded by the device rather than by RAM
-             * plus swap, and it works where swap is off. The file has to be grown
-             * before the mapping is, or the pages past the old end have nothing
-             * behind them.
+             * File backed when already mapped from a file (even if arena_map was
+             * later turned off, so the file always grows before mremap - TODO 1222)
+             * or when creating a new mapping and wants_backing() is true.
              */
-            if (wants_backing() && (page_data == nullptr || !backing_path.empty())) {
-                if (!prepare_backing()) {
-                    backing_name.clear();               // said why; carry on anonymously
-                } else if (!size_backing(new_size)) {
+            const bool use_file = page_data_named || (page_data == nullptr && wants_backing());
+            if (use_file) {
+                bool ready = !backing_path.empty();
+                if (!ready && !page_data_named) {
+                    ready = prepare_backing();
+                    if (!ready) {
+                        backing_name.clear(); // said why; carry on anonymously
+                    }
+                }
+                if (page_data_named && !ready) {
+                    barch::err({"missing backing path for file-backed arena"});
                     return false;
-                } else {
+                }
+                if (ready) {
+                    if (!size_backing(new_size)) {
+                        return false;
+                    }
                     uint8_t* mapped;
 #ifndef BARCH_ARENA_TSAN
                     if (page_data_size > 0) {
@@ -966,7 +1000,7 @@ namespace arena {
                             abort_with("failed to open the arena file");
                         mapped = (uint8_t*) mmap(nullptr, new_size, PROT_READ | PROT_WRITE,
                                                  MAP_SHARED, fd, 0);
-                        ::close(fd);                    // the mapping holds the file
+                        ::close(fd); // the mapping holds the file
                     }
                     if (mapped == MAP_FAILED) {
                         abort_with("failed to map the arena file");
@@ -974,26 +1008,17 @@ namespace arena {
                     const auto grew = (int64_t) new_size - (int64_t) page_data_size;
                     page_data = mapped;
                     page_data_size = new_size;
-                    page_data_named = true;      // set first: the subtotal follows it
-                    update_usage_stats(grew);    // the one place named mappings grow
+                    page_data_named = true; // set first: the subtotal follows it
+                    update_usage_stats(grew); // the one place named mappings grow
                     page_modifications::inc_all_tickers();
                     return true;
                 }
             }
             if (page_data_size > 0) {
-                // a file mapping can't be copied into an anonymous one (see below)
-                page_data = (uint8_t*) (page_data_named
-                                        ? mremap(page_data, page_data_size, new_size, MREMAP_MAYMOVE)
-                                        : remap_anonymous(page_data, page_data_size, new_size));
+                page_data = (uint8_t*) remap_anonymous(page_data, page_data_size, new_size);
                 if (page_data == MAP_FAILED) {
                     abort_with("failed to allocate virtual page data");
                 }
-                if (new_size > page_data_size) {
-                    //memset(page_data + page_data_size, 0, new_size - page_data_size);
-                }
-                // mremap on a file mapping leaves it file backed, and this
-                // branch is reachable with one if arena_map was turned off
-                // after the mapping was made - TODO 345
                 update_usage_stats((int64_t) new_size - (int64_t) page_data_size);
                 page_data_size = new_size;
                 page_modifications::inc_all_tickers();
@@ -1003,26 +1028,21 @@ namespace arena {
                 if (page_data == MAP_FAILED) {
                     abort_with("failed to allocate virtual page data");
                 }
-                //memset(page_data, 0, new_size);
                 page_data_named = false;
                 update_usage_stats((int64_t) new_size);
                 page_data_size = new_size;
                 page_modifications::inc_all_tickers();
-                //art::log({"allocated", page_data_size, "virtual memory as page data"});
-
             }
 
-            return false;
+            return true;
         }
 
-        void alloc_page_data(size_t new_size) {
-            if (new_size < page_data_size) {} // ????
+        bool alloc_page_data(size_t new_size) {
             if (cow != nullptr) {
                 alloc_cow(new_size);
-                return;
+                return true;
             }
-            alloc_main(new_size);
-
+            return alloc_main(new_size);
         }
         /**
          * A page inside a transaction - TODO 416.
@@ -1037,7 +1057,7 @@ namespace arena {
          */
         uint8_t * get_cow_page(size_t page, size_t offset, bool modify) const {
             size_t page_pos = page * physical_page_size;
-            if (page_pos + offset > cow_size) {
+            if (offset >= physical_page_size || page_pos + physical_page_size > cow_size) {
                 abort_with("invalid CoW page address");
             }
             if (modified.size() <= page) {
@@ -1071,8 +1091,10 @@ namespace arena {
             if (cow == nullptr && cow_size > 0) {
                 abort_with("invalid CoW page data");
             }
-            if (std::max(page_data_size, cow_size) <= page_pos + offset + size) {
-                alloc_page_data((r.page() + page_extension_on_allocation) * physical_page_size + size);
+            if (std::max(page_data_size, cow_size) < page_pos + offset + size) {
+                if (!alloc_page_data((r.page() + page_extension_on_allocation) * physical_page_size + size)) {
+                    throw_exception<std::runtime_error>("could not grow arena");
+                }
             }
             if (std::max(page_data_size, cow_size) < page_pos + offset + size) {
                 abort_with("position not allocated");
@@ -1085,7 +1107,7 @@ namespace arena {
             return page_data + page_pos + r.offset();
         }
         [[nodiscard]] bool is_from(const uint8_t* add) const {
-            return add > page_data && add < (page_data+page_data_size);
+            return page_data != nullptr && add >= page_data && add < (page_data + page_data_size);
         }
         [[nodiscard]] [[gnu::noinline]] uint8_t *get_page_data_slow(logical_address r, bool modify) const {
             size_t page_pos = r.page() * physical_page_size;
@@ -1093,7 +1115,7 @@ namespace arena {
             if (cow == nullptr && cow_size > 0) {
                 throw_exception<std::runtime_error>("invalid CoW page data");
             }
-            if (page_pos + offset > std::max(cow_size, page_data_size)) {
+            if (page_pos + offset >= std::max(cow_size, page_data_size)) {
                 throw_exception<std::runtime_error>("invalid page address");
             }
             if (cow != nullptr) {
@@ -1104,7 +1126,7 @@ namespace arena {
         [[nodiscard]] inline uint8_t *get_page_data(logical_address r, bool modify) const {
             static_assert(physical_page_size == page_size, "physical_page_size must equal page_size");
             const size_t pos = r.address();
-            if (cow == nullptr && cow_size == 0 && pos <= page_data_size) [[likely]] {
+            if (cow == nullptr && cow_size == 0 && pos < page_data_size) [[likely]] {
                 return page_data + pos;
             }
             return get_page_data_slow(r, modify);
@@ -1118,8 +1140,8 @@ namespace arena {
         }
 
         void commit() {
-            at_begin.reset();
             if (cow == nullptr) {
+                at_begin.reset();
                 return;
             }
             // a write or a growth sets a flag; with none set, main needs no
@@ -1129,13 +1151,17 @@ namespace arena {
                 written = modified.test(i);
             }
             if (!written) {
+                at_begin.reset();
                 drop_cow();
                 return;
             }
-            alloc_main(cow_size);
+            if (cow_size > page_data_size && !alloc_main(cow_size)) {
+                throw_exception<std::runtime_error>("could not grow arena for commit");
+            }
+            at_begin.reset();
             for (size_t i = 0; i < modified.size(); i++) {
                 if (modified.test(i)) {
-                    memcpy(page_data + physical_page_size * i,cow + physical_page_size * i, physical_page_size);
+                    memcpy(page_data + physical_page_size * i, cow + physical_page_size * i, physical_page_size);
                     page_modifications::inc_ticker(i);
                 }
             }
@@ -1303,6 +1329,9 @@ namespace arena {
         }
         [[nodiscard]] bool is_file_backed() const {
             return main.is_file_backed();
+        }
+        [[nodiscard]] const std::string& get_backing_space() const {
+            return main.get_backing_space();
         }
         [[nodiscard]] size_t max_allocated_page_num() const {
             return main.max_allocated_page_num();

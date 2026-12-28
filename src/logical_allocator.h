@@ -106,6 +106,7 @@ struct free_bin {
         pages.swap(e);
         heap::vector<uint32_t> pi;
         page_index.swap(pi);
+        bytes = 0;
     }
     [[nodiscard]] page_max_t page_max() const {
         size_t sz = 0, pmax = 0;
@@ -181,16 +182,26 @@ struct free_bin {
     }
 
     unsigned erase(size_t page) {
-        unsigned r = 0;
-        get(page, [&](free_page &p) -> void {
-            if (p.page != page) {
-                abort_with("page does not match");
-            }
-
-            r = p.offsets.size() * size;
-            p.clear();
-            page_index[p.page] = 0;
-        });
+        if (page >= page_index.size()) {
+            return 0;
+        }
+        const size_t at = page_index[page];
+        if (at == 0) {
+            return 0;
+        }
+        const size_t slot = at - 1;
+        auto &p = pages.at(slot);
+        if (p.page != page) {
+            abort_with("page does not match");
+        }
+        const unsigned r = (unsigned) (p.offsets.size() * size);
+        page_index[page] = 0;
+        // Swap-and-pop so dead empty pages never sit at pages.back() and stall pop() - TODO 1224.
+        if (slot + 1 != pages.size()) {
+            pages[slot] = std::move(pages.back());
+            page_index[pages[slot].page] = (uint32_t) (slot + 1);
+        }
+        pages.pop_back();
         if (bytes < r) {
             abort_with("invalid free size");
         }
@@ -223,19 +234,14 @@ struct free_bin {
         if (s != size) {
             abort_with("invalid free list size");
         }
+        while (!pages.empty() && (pages.back().empty() || page_index[pages.back().page] == 0)) {
+            page_index[pages.back().page] = 0;
+            pages.pop_back();
+        }
         if (pages.empty()) {
-            return logical_address(0,alloc);
+            return logical_address(0, alloc);
         }
         auto &p = pages.back();
-        if (p.empty()) {
-            page_index[p.page] = 0;
-            pages.pop_back();
-            return logical_address(0,alloc);
-        }
-        if (page_index[p.page] == 0) {
-            return logical_address(0,alloc);
-        }
-
         logical_address address = p.pop();
         if (p.empty()) {
             page_index[p.page] = 0;
@@ -252,6 +258,7 @@ struct free_bin {
 struct free_list {
     abstract_leaf_pair * alloc = nullptr;
     uint64_t added_ = 0;
+    bool live_stats = false;
     size_t min_bin = LPageSize;
     size_t max_bin = 0;
     address_set addresses{};
@@ -268,9 +275,18 @@ struct free_list {
     heap::vector<size_t> tobe{};
     free_list(free_list&& other) = delete;
     free_list &operator=(free_list&& other) = delete;
-    free_list(const free_list& other) = default;
+    free_list(const free_list& other)
+        : alloc(other.alloc), added_(other.added_), live_stats(false),
+          min_bin(other.min_bin), max_bin(other.max_bin),
+          addresses(other.addresses), bin_at(other.bin_at), bins(other.bins) {}
     free_list& operator=(const free_list& other) {
         if (this == &other) return *this;
+        if (live_stats) {
+            if (other.added_ > added_)
+                statistics::bytes_in_free_lists += other.added_ - added_;
+            else if (added_ > other.added_)
+                statistics::bytes_in_free_lists -= added_ - other.added_;
+        }
         alloc = other.alloc;
         added_ = other.added_;
         min_bin = other.min_bin;
@@ -280,8 +296,12 @@ struct free_list {
         bins = other.bins;
         return *this;
     }
-    free_list(abstract_leaf_pair* alloc): alloc(alloc) {
-
+    explicit free_list(abstract_leaf_pair* alloc, bool live = false)
+        : alloc(alloc), live_stats(live) {}
+    ~free_list() {
+        if (live_stats && added_) {
+            statistics::bytes_in_free_lists -= added_;
+        }
     }
     [[nodiscard]] uint64_t get_added() const {
         return added_;
@@ -292,11 +312,13 @@ struct free_list {
             abort_with("invalid allocation size");
         }
         added_ -= by;
-        statistics::bytes_in_free_lists -= by;
+        if (live_stats)
+            statistics::bytes_in_free_lists -= by;
     }
     void add_added(uint64_t by) {
         added_ += by;
-        statistics::bytes_in_free_lists += by;
+        if (live_stats)
+            statistics::bytes_in_free_lists += by;
     }
     void clear() {
         remove_added(get_added());
@@ -430,7 +452,7 @@ struct free_list {
 struct logical_allocator {
 
     logical_allocator(abstract_leaf_pair* ap,std::string name,std::string space = {})
-        : ap(ap), main(std::move(name), std::move(space)), emancipated(ap) {}
+        : ap(ap), main(std::move(name), std::move(space)), emancipated(ap, true) {}
 
     logical_allocator(const logical_allocator &) = delete;
     logical_allocator &operator=(const logical_allocator &t) = delete;
@@ -1038,21 +1060,25 @@ public:
                 abort_with(" no fragmentation?");
             }
             at.second.fragmentation -= size;
+            if (fragmentation >= size)
+                fragmentation -= size;
+            else
+                fragmentation = 0;
+            if (at.second.fragmentation == 0)
+                fragmented.erase(r.page());
             invalid(r);
 
-
-            auto *data = test_memory == 1 ? basic_resolve(r) : nullptr;
-            if (test_memory == 1 && data[sz] != 0) {
+            uint8_t *pd = get_alloc_page_data(r, sz);
+            if (test_memory == 1 && pd[sz] != 0) {
                 barch::log({"failure for",main.name,r.address(), r.page(), r.offset()});
                 abort_with("address check failed");
             }
             if (test_memory == 1)
-                data[sz] = r.address() % 255;
+                pd[sz] = r.address() % 255;
 
             allocated += size;
             statistics::add_logical((int64_t) size);
             if (ap) ap->owned.logical += (int64_t) size;
-            uint8_t *pd = get_alloc_page_data(r, sz);
             if (initialize_memory == 1) {
                 memset(pd + written, 0, sz - written);
             }
@@ -1305,11 +1331,10 @@ public:
             barch::err({"skipped duplicate entries",skipped});
     }
     /**
-     * read_emancipated for bytes that came from somewhere else - TODO 418. The file
-     * reader aborts on a count that doesn't add up and never looks for the end of
-     * the stream; a streamed load throws instead, and the caller refuses the shard.
+     * Checked free-list reader shared by file loads, snapshots, and streams - TODO 1229.
+     * Stages into caller-supplied containers so a failed load leaves live state intact.
      */
-    void read_emancipated_checked(std::istream& in) {
+    void read_emancipated_into(std::istream& in, free_list& dst_free, address_set& dst_erased) const {
         uint64_t read = 0, written = 0;
         for (;;) {
             size_t page = 0;
@@ -1318,45 +1343,82 @@ public:
             readp(in, o);
             readp(in, sz);
             if (in.fail())
-                throw std::runtime_error("streamed free list is cut short");
+                throw std::runtime_error("free list is cut short");
             if (sz == 0)
                 break;
-            if (o + sz > (uint32_t) LPageSize)
-                throw std::runtime_error("streamed free list entry is out of range");
+            if (o > (uint32_t) LPageSize || sz > (uint32_t) LPageSize - o)
+                throw std::runtime_error("free list entry is out of range");
             ++read;
-            emancipated.add(logical_address{page, o, emancipated.alloc}, sz);
+            logical_address at{page, o, dst_free.alloc};
+            dst_free.add(at, sz);
+            if (test_memory == 1 && opt_check_freed) {
+                dst_erased.insert(at.address());
+            }
         }
         readp(in, written);
         if (in.fail() || written != read)
-            throw std::runtime_error("streamed free list count does not add up");
+            throw std::runtime_error("free list count does not add up");
     }
 
-    void read_emancipated(std::istream& in) {
-        size_t page;
-        uint32_t sz;
-        uint32_t o;
-        uint64_t read = 0,written = 0;
-        if (!erased.empty()) {
-            barch::err({"erased should be empty"});
+    /** staged allocator state loaded by load_extra and stream_load - TODO 1229 */
+    struct loaded_state {
+        bool opt_validate_addresses{false};
+        bool opt_move_decompressed_pages{false};
+        unsigned opt_iterate_workers{1};
+        logical_address highest_reserve_address{nullptr};
+        uint64_t last_heap_bytes{0};
+        uint64_t ticker{1};
+        uint64_t allocated{0};
+        size_t fragmentation{0};
+        free_list emancipated;
+        address_set erased{};
+        explicit loaded_state(abstract_leaf_pair* a) : highest_reserve_address(0, a), emancipated(a, false) {}
+    };
+
+    void read_state_into(std::istream& in, loaded_state& dst,
+                         const std::function<void(std::istream&)>& extra1) const {
+        int64_t ts = 0;
+        readp(in, ts);
+        bool opt_enable_lru = false;
+        readp(in, opt_enable_lru);
+        readp(in, dst.opt_validate_addresses);
+        readp(in, dst.opt_move_decompressed_pages);
+        readp(in, dst.opt_iterate_workers);
+
+        size_t loaded_last_page = 0;
+        readp(in, loaded_last_page);
+        readp(in, dst.highest_reserve_address);
+        readp(in, dst.last_heap_bytes);
+        readp(in, dst.ticker);
+        readp(in, dst.allocated);
+        readp(in, dst.fragmentation);
+        if (in.fail())
+            throw std::runtime_error("allocator state is cut short");
+        read_emancipated_into(in, dst.emancipated, dst.erased);
+        extra1(in);
+    }
+
+    void commit_loaded_state(loaded_state& src) {
+        opt_validate_addresses = src.opt_validate_addresses;
+        opt_move_decompressed_pages = src.opt_move_decompressed_pages;
+        opt_iterate_workers = src.opt_iterate_workers;
+        last_page_allocated = 0;
+        highest_reserve_address = src.highest_reserve_address;
+        last_heap_bytes = src.last_heap_bytes;
+        ticker = src.ticker;
+        allocated = src.allocated;
+        fragmentation = src.fragmentation;
+        emancipated = src.emancipated;
+        erased = std::move(src.erased);
+        if (test_memory == 1 && opt_check_freed && !erased.empty()) {
+            statistics::use_after_free_tracked += erased.size();
         }
-        do {
-            readp(in, page);
-            readp(in, o);
-            readp(in, sz);
-            if (sz != 0) {
-                ++read;
-                logical_address at{page,o,emancipated.alloc};
-                emancipated.add(at,sz);
-                if (test_memory == 1 && opt_check_freed) {
-                    erased.insert(at);
-                    ++statistics::use_after_free_tracked;
-                }
+        fragmented.clear();
+        iterate_arena([&](size_t page, const size_t&) {
+            if (!is_null_base(page) && retrieve_page(page).fragmentation > 0) {
+                note_fragmented(page);
             }
-        }while (sz != 0);
-        readp(in, written);
-        if (written != read) {
-            abort_with("invalid free space data");
-        }
+        });
     }
 
     /**
@@ -1406,28 +1468,15 @@ public:
 
     /** read a streamed arena back, the same way load_extra reads a file */
     bool stream_load(std::istream &in, const std::function<void(std::istream &of)> &extra1) {
-        auto reader = [&](std::istream &in1) -> void {
-            int64_t ts = 0;
-            readp(in1, ts);
-            bool opt_enable_lru = false;
-            readp(in1, opt_enable_lru);
-            readp(in1, opt_validate_addresses);
-            readp(in1, opt_move_decompressed_pages);
-            readp(in1, opt_iterate_workers);
-
-            readp(in1, last_page_allocated);
-            readp(in1, highest_reserve_address);
-            readp(in1, last_heap_bytes);
-            readp(in1, ticker);
-            readp(in1, allocated);
-            readp(in1, fragmentation);
-            last_page_allocated = 0;
-            read_emancipated_checked(in1);
-            extra1(in1);
-        };
         try {
-            emancipated.clear();
-            return main.stream_load(in, reader);
+            loaded_state staged{ap};
+            auto reader = [&](std::istream &in1) {
+                read_state_into(in1, staged, extra1);
+            };
+            if (main.stream_load(in, reader)) {
+                commit_loaded_state(staged);
+                return true;
+            }
         } catch (std::exception &e) {
             barch::err({e.what(), __FILE__, __LINE__});
             ++statistics::exceptions_raised;
@@ -1443,28 +1492,8 @@ public:
     }
 
     bool load_extra(const std::string &filenname, const std::function<void(std::istream &of)> &extra1) {
-        auto reader = [&](std::istream &in) -> void {
-            int64_t ts = 0;
-            readp(in, ts);
-            bool opt_enable_lru = false;
-            readp(in, opt_enable_lru);
-            readp(in, opt_validate_addresses);
-            readp(in, opt_move_decompressed_pages);
-            readp(in, opt_iterate_workers);
-
-            readp(in, last_page_allocated);
-            readp(in, highest_reserve_address);
-            readp(in, last_heap_bytes);
-            readp(in, ticker);
-            readp(in, allocated);
-            readp(in, fragmentation);
-            last_page_allocated = 0;
-            read_emancipated(in);
-            extra1(in);
-        };
         named_files.store(true, std::memory_order_relaxed);     // a snapshot's load too
         try {
-            emancipated.clear();
             /*
              * The snapshot first, when there is one. It restores the same state
              * through the same reader and the pages come from the mapping rather
@@ -1472,10 +1501,26 @@ public:
              * Anything wrong with it and this falls through to the load that would
              * have happened anyway. See TODO 262.
              */
-            if (main.load_snapshot(reader))
-                return true;
-            emancipated.clear();
-            return main.load(barch::data_path(main.name+filenname), reader);
+            {
+                loaded_state staged{ap};
+                auto reader = [&](std::istream &in) {
+                    read_state_into(in, staged, extra1);
+                };
+                if (main.load_snapshot(reader)) {
+                    commit_loaded_state(staged);
+                    return true;
+                }
+            }
+            {
+                loaded_state staged{ap};
+                auto reader = [&](std::istream &in) {
+                    read_state_into(in, staged, extra1);
+                };
+                if (main.load(barch::data_path(main.name + filenname), reader)) {
+                    commit_loaded_state(staged);
+                    return true;
+                }
+            }
         } catch (std::exception &e) {
             barch::err({e.what(), __FILE__, __LINE__});
             ++statistics::exceptions_raised;
@@ -1527,7 +1572,8 @@ public:
     void clear() {
         at_begin.reset();
         main.rollback();
-        main = arena::hash_arena{main.name};
+        // Keep backing_space so per-space arena_dir/arena_map survive FLUSHDB/LOAD - TODO 1227.
+        main = arena::hash_arena{main.name, main.get_backing_space()};
         last_page_allocated = {0};
         highest_reserve_address = nullptr;
         last_heap_bytes = 0;

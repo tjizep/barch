@@ -4741,3 +4741,23 @@
 
 
 
+
+1252. [Done] Fixed unlocked `get_size() == 0` auth bypass race, `web` deadlock/password bypass, fail-open admin ACL, and timing leak in `src/auth_api.cpp` [29-12-2026] Nr 1196 930b5a9
+
+1253. [Done] Cleared per-space overrides on `ACL DEL`, rejected `:`/empty usernames, hardened `decode()`, and copied owned keys before delete [29-12-2026] Nr 1197 930b5a9
+
+1254. [Done] Applied per-space ACL overrides in `handle_file()` for the server's own space [29-12-2026] Nr 1198 930b5a9
+
+1255. [Done] Fixed `barch.auth()` session fixation, switched session IDs to CSPRNG, and normalized empty user to `"default"` [29-12-2026] Nr 1199 930b5a9
+
+1256. [Done] Passed global `acl_for_user(user)` instead of space-scoped ACL to `sub.set_acl()` in `call_as_async()` [29-12-2026] Nr 1200 930b5a9
+
+1257. [Done] Fixed dead-server `std::terminate()`, concurrent `HTTP START` race, `server->fail` data race, and startup `pop_vm()` race in `src/http_api.cpp` [29-12-2026] Nr 1201 930b5a9
+
+1258. [Done] Strictly validated HTTP/leader ports (`1..65535`) and `Range` header parsing in `src/http_api.cpp` [29-12-2026] Nr 1202 930b5a9
+
+1259. [Done] Prevented WebSocket `"close"` without `"open"` during `STOP` and rejected CRLF/NUL in `crow_luau` headers, cookies, and redirects [29-12-2026] Nr 1203 930b5a9
+
+1260. [Done] Validated `ready` and `building` chain indices against `chains_for(d.fields).chains.size()` in `src/perm_index.cpp` [29-12-2026] Nr 1204 930b5a9
+
+1261. [Done] Drove send and receive concurrently with `select` in `respprotoerrclosetest.py`, `respoversizetest.py`, and `rpcaudittest.py` to fix Coverage `TimeoutError` and Windows TCP RST reply loss [29-12-2026] Nr 1205 930b5a9

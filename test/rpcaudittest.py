@@ -4,6 +4,7 @@ RPC, RESP parser, session pipeline, server lifecycle, and io_uring audit tests -
 """
 import math
 import os
+import select
 import shutil
 import signal
 import socket
@@ -285,15 +286,46 @@ try:
 
     # 3d. unterminated header > redis_max_item_len rejected (no unbounded growth)
     with socket.create_connection(("127.0.0.1", PORT), timeout=15) as s:
-        s.settimeout(15)
-        chunk = b"A" * 65536
-        try:
-            s.sendall(b"*")
-            for _ in range(105):  # ~6.88 MB > 6,400,000
-                s.sendall(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        got, closed = read_until_close(s, timeout=10)
+        # Drive send and recv concurrently so the client drains the Protocol error
+        # reply before any server-side close/RST can discard unread reply bytes.
+        s.setblocking(False)
+        payload = b"*" + (b"A" * (65536 * 105))
+        view = memoryview(payload)
+        offset = 0
+        send_done = False
+        buf = bytearray()
+        closed = False
+        deadline = time.time() + 15
+        while not closed and time.time() < deadline:
+            rem = max(0.01, min(0.5, deadline - time.time()))
+            wlist = [s] if (not send_done and offset < len(view)) else []
+            r, w, _ = select.select([s], wlist, [], rem)
+            if s in r:
+                try:
+                    chunk = s.recv(65536)
+                except BlockingIOError:
+                    chunk = None
+                except (ConnectionResetError, OSError):
+                    closed = True
+                    send_done = True
+                    chunk = None
+                if chunk == b"":
+                    closed = True
+                    send_done = True
+                elif chunk:
+                    buf.extend(chunk)
+                    if b"Protocol error" in buf:
+                        send_done = True
+            if not closed and not send_done and s in w:
+                try:
+                    n = s.send(view[offset:offset + 65536])
+                    if n > 0:
+                        offset += n
+                except BlockingIOError:
+                    pass
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    send_done = True
+        got = bytes(buf)
         check(b"Protocol error" in got and closed,
               "unterminated header > 6.4 MB returns protocol error and closes (got %r)" % (got,))
 

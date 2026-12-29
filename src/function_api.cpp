@@ -2726,7 +2726,7 @@ namespace functions {
             argv.push_back(a);
         rpc_caller sub;
         sub.set_kspace(space);
-        sub.set_acl(user, acl);
+        sub.set_acl(user, acl_for_user(user));
         Variable out = sub.callv(argv, f->second.call, Variable(nullptr));
         if (sub.has_blocks()) {
             sub.clear_blocks();

@@ -54781,3 +54781,151 @@ Added the same `most > 0 && bytes <= most && spare_bytes + bytes <= most` check 
 
 Test: `ci/thread_safety.sh`, `test/txaudittest.py`, `test/txlocksaudittest.py`, and
 `test/txexectest.py` passed.
+
+## 1196. Fix unlocked `get_size() == 0` auth bypass, `web` deadlock/password bypass, fail-open ACL, and timing leak [29-12-2026]
+TODO 1252. In `src/auth_api.cpp`:
+1. `fill()` clears `cluster_copy()` under `unique_latch` before re-inserting keys,
+   temporarily driving `get_size()` to 0. Both `AUTH` and `authenticate_user()` read
+   `a->get_size() == 0` outside `read_lock`, letting a concurrent login with any wrong
+   secret succeed as `default` with `get_all_acl()`.
+2. `authenticate_user()` called `acl_for_user("web")` while holding `read_lock read(a)`,
+   re-entering `get_auth()` / `copy_mu` (the TODO 1099 ABBA deadlock).
+3. `authenticate_user()` allowed `u == "web" && secret.empty()` even when `web` had a
+   stored secret, loaded categories outside `read_lock`, and fell back to `get_all_acl()`
+   when `cats` was empty.
+4. Both `AUTH` and `authenticate_user()` compared secrets with `==` instead of
+   constant-time comparison.
+
+Checked `get_size() == 0`, categories, and secret under one `read_lock` in both `AUTH`
+and `authenticate_user()`, added constant-time byte comparison, allowed empty-secret
+`web` only when `s.null()`, and removed the fail-open `get_all_acl()` fallback.
+
+Test: added checks in `test/authlocktest.cpp` and `test/authhttpaudittest.py` (section 5);
+`authhttpaudittest.py`, `clusterusertest.py`, `authseedtest.py`, and `ci/thread_safety.sh`
+all passed.
+
+## 1197. Clear per-space overrides on `ACL DEL`, reject `:` usernames, harden `decode()`, and own delete keys [29-12-2026]
+TODO 1253. `ACL DEL` removed `user:cat:<user>:*` and `user:secret:<user>` but left
+`user:space:<user>:*` behind, resurrecting old per-space rights if the username was
+re-created. Neither `ACL` nor `KSPACE ACL` rejected `:` or empty usernames, allowing
+prefix collisions across users (`a` vs `a:b`). `decode()` parsed lengths with `stoull`
+and checked `colon + 1 + n > s.size()` (overflowable). `ACL DEL` and
+`write_overrides_here()` stored non-owning `art::value_type` views across `a->remove()`.
+
+Added `barch::valid_username()` in `src/auth_api.h` and enforced it in `ACL`, `AUTH`,
+`authenticate_user()`, and `KSPACE ACL` (`src/keyspace_api.cpp`). Deleted
+`user:space:<user>:*` in `ACL DEL`, replaced `stoull` in `decode()` with checked ASCII
+digit parsing and `n > s.size() - (colon + 1)`, and copied keys as `std::string` before
+removing them.
+
+Test: added checks in `test/authlocktest.cpp` and `test/authhttpaudittest.py` (section 1);
+`authhttpaudittest.py` and `clusterusertest.py` passed.
+
+## 1198. Enforce per-space ACL overrides in `handle_file()` for the server's own space [29-12-2026]
+TODO 1254. `handle_file()` in `src/http_api.cpp` only called
+`barch::rights_in(files->get_canonical_name(), acl, barch::read_space_overrides(ident.user))`
+when `spec.space` was non-empty. Serving files from the server's own space ignored
+`KSPACE ACL <space> SETUSER <user> -read`.
+
+Moved `barch::rights_in()` outside `if (!spec.space.empty())` so per-space overrides
+always apply to `files`.
+
+Test: `test/authhttpaudittest.py` (section 3) verified `GET /files/data.txt` returns 403
+after `KSPACE ACL auditweb SETUSER web on -read` and 200 again after `DEL`.
+
+## 1199. Fix `barch.auth()` session fixation, CSPRNG session IDs, and empty-user `"default"` login [29-12-2026]
+TODO 1255. `barch_auth()` in `src/foreign/luau_bindings.cpp` kept any caller-supplied
+`Cookie: sid=...` when `id->sid` was non-empty (session fixation and unbounded key
+length), generated new IDs with `std::mt19937_64` seeded from a single 32-bit
+`std::random_device` call, and saved empty `""` as `id->user` when authenticating
+`""` as `"default"`.
+
+Added `make_session_id()` using OpenSSL `RAND_bytes` (with 128-bit `std::random_device`
+fallback), always rotated to a fresh session ID on `barch.auth()` (removing any prior
+`http:sess:<old_sid>` after storing the new one), and normalized empty `u` to `"default"`.
+
+Test: `test/authhttpaudittest.py` (section 5) and `test/httpsessiontest.py` both passed.
+
+## 1200. Pass global user ACL to `sub.set_acl()` in `call_as_async()` [29-12-2026]
+TODO 1256. `call_as_async()` in `src/function_api.cpp` passed space-scoped
+`rights_in(space, ...)` as the global ACL to `sub.set_acl(user, acl)`, leaking
+per-space grants from `space` if the builtin touched another space.
+
+Passed `acl_for_user(user)` to `sub.set_acl()`, matching `call_as_logged()`.
+
+Test: `ci/thread_safety.sh`, `test/clusterwebsockettest.py`, and `test/clusterhttptest.py`
+passed.
+
+## 1201. Fix HTTP server lifecycle crashes, concurrent `HTTP START` race, `server->fail` race, and startup `pop_vm()` 503s [29-12-2026]
+TODO 1257. In `src/http_api.cpp`:
+1. Erasing a dead (`running == false`) `space_http` from `http_servers` destroyed a
+   joinable `std::thread`, calling `std::terminate()`.
+2. Concurrent `HTTP START` calls on the same space both passed the initial check and
+   overwrote `http_servers[canon]`, leaking a running Crow thread and listening socket.
+3. `server->fail` was written by `server->thread` and polled by `start_space_http()`
+   without synchronization.
+4. `server->running` was set true only after Crow began accepting requests, causing
+   `pop_vm()` to fail with 503 instead of waiting for requests arriving during startup.
+
+Added `http_starting` under `http_mu` with an RAII guard, extracted and joined dead
+servers via `finish_stopped_server()` outside `http_mu`, guarded `server->fail` with
+`fail_mu`, and set `server->running.store(true)` before launching `server->thread`.
+
+Test: `ci/thread_safety.sh`, `test/authhttpaudittest.py`, `test/httpsessiontest.py`,
+`test/clusterhttptest.py`, and `test/clusterwebsockettest.py` all passed.
+
+## 1202. Strictly validate HTTP/leader ports and `Range` header parsing [29-12-2026]
+TODO 1258. `HTTP START` called unguarded `std::stoul` and truncated to `uint16_t`
+(turning `70000` into `4464` and `0` into `18080`); `leader_base()` used `std::stoi`
+without checking full consumption or `1..65535`. `parse_range()` accepted negative
+numbers and trailing garbage via `std::stoull`, mutated `first` before rejecting
+reversed ranges (`bytes=5-2`), and returned 416 instead of 200 OK for unsupported
+multipart ranges.
+
+Added `parse_port()` (`1..65535`, ASCII digits only) for `HTTP START` and `leader_base()`,
+and replaced `parse_range()` with strict ASCII-digit parsing returning
+`range_parse::{ignore, ok, unsatisfiable}` without mutating `first`/`last` unless `ok`.
+
+Test: `test/authhttpaudittest.py` (sections 2 and 4) verified port rejection (`0`,
+`70000`, overflow), valid 206 ranges, 416 unsatisfiable ranges, and 200 OK fallback with
+intact full body for malformed and multipart ranges.
+
+## 1203. Prevent WebSocket `"close"` without `"open"` during `STOP` and reject CRLF/NUL in Crow response headers [29-12-2026]
+TODO 1259. In `src/http_api.cpp`, WebSocket `onopen` closed sockets opened after
+`hub->closing` without marking `refused`, causing `onclose` to fire a `"close"` event
+for a socket that never got `"open"`. In `src/foreign/crow_luau.cpp`, `res:header()`,
+`res:cookie()`, and `res:redirect()` passed strings directly to Crow without rejecting
+`\r`, `\n`, or `\0` (HTTP response splitting).
+
+Set `it->second.refused = "server stopping"` in `onopen` when `hub->closing`, and added
+header name and CR/LF/NUL validation to `res_header`, `res_cookie`, and `res_redirect`.
+
+Test: `test/authhttpaudittest.py` (section 6) and `test/clusterwebsockettest.py` passed.
+
+## 1204. Validate `ready` and `building` chain indices in `perm_index.cpp` [29-12-2026]
+TODO 1260. `from_json()` in `src/perm_index.cpp` loaded `ready` and `building` chain
+numbers without bounds-checking against `chains_for(d.fields).chains.size()`, risking an
+out-of-bounds read in `path_of()`.
+
+Checked `d.fields` range before parsing `ready`/`building` and rejected any definition
+containing a non-integer or out-of-range chain index.
+
+Test: `test/authhttpaudittest.py` (section 7) verified a corrupted config JSON with
+`"ready":[99]` is ignored by `INDEX LIST` and refused by `INDEX FIND`.
+
+## 1205. Fix Coverage and Windows CI failures in RESP oversize and protocol-error tests [29-12-2026]
+TODO 1261. After TODO 1235 made the RESP parser reject `$7000000\r\n` and >6.4 MB
+unterminated headers immediately, `TestRespProtoErrClose` timed out in `s.sendall(7 MB)`
+on Ubuntu Coverage CI and got empty `b""` replies on Windows CI, and `TestRpcAudit`
+section 3d got `b""` on Windows CI. Blocking `sendall()` kept pouring megabytes into a
+socket the server had already shut down, filling the receive window (stalling `sendall`
+on Coverage) and triggering a TCP RST on close that caused Winsock to discard the
+unread `-Protocol error:` reply bytes.
+
+Updated `test/respprotoerrclosetest.py`, `test/respoversizetest.py`, and
+`test/rpcaudittest.py` (section 3d) to drive non-blocking `send()` and `recv()`
+concurrently via `select`, draining the reply as soon as it arrives and stopping writes
+once `Protocol error` is seen or sending fails.
+
+Test: `test/rpcaudittest.py` (under `io_uring` and `BARCH_IO_URING=0`),
+`test/respoversizetest.py`, and `test/respprotoerrclosetest.py` all passed.

@@ -16,6 +16,7 @@
 # then reads nothing is shut down after rpc_client_max_wait_ms, but if it sent
 # more after the KEYS, that input is still unread, the peek sees it and not 0,
 # and the session was never freed. The stall case at the end checks that one.
+import select
 import socket
 import time
 
@@ -66,29 +67,57 @@ r.ping()
 base = wait_sessions(r, 1, 20)
 check(base == 1, "only the watching connection is open at the start: %d" % base)
 
+def send_and_read_until_close(s, data, timeout=20):
+    """Send data while concurrently draining replies so an immediate server
+    Protocol error + shutdown never stalls sendall() or loses the reply to TCP RST."""
+    s.setblocking(False)
+    view = memoryview(data)
+    offset = 0
+    send_done = False
+    got = bytearray()
+    closed = False
+    deadline = time.time() + timeout
+    while not closed and time.time() < deadline:
+        rem = max(0.01, min(0.5, deadline - time.time()))
+        wlist = [s] if (not send_done and offset < len(view)) else []
+        try:
+            r, w, _ = select.select([s], wlist, [], rem)
+        except OSError:
+            break
+        if s in r:
+            try:
+                chunk = s.recv(65536)
+            except BlockingIOError:
+                chunk = None
+            except (ConnectionResetError, OSError):
+                closed = True
+                send_done = True
+                chunk = None
+            if chunk == b"":
+                closed = True
+                send_done = True
+            elif chunk:
+                got.extend(chunk)
+                if b"Protocol error" in got:
+                    send_done = True
+        if not closed and not send_done and s in w:
+            try:
+                n = s.send(view[offset:offset + 65536])
+                if n > 0:
+                    offset += n
+            except BlockingIOError:
+                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                send_done = True
+    return bytes(got), closed
+
+
 big = b"x" * 7_000_000                 # over the 6,400,000 limit
 for i in range(CONNECTIONS):
     s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
-    try:
-        s.sendall(b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big))
-    except (BrokenPipeError, ConnectionResetError):
-        # server rejects the $7000000 header immediately and closes before all 7 MB go out
-        pass
-    got = b""
-    closed = False
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        try:
-            chunk = s.recv(65536)
-        except socket.timeout:
-            break
-        except ConnectionResetError:
-            closed = True
-            break
-        if not chunk:
-            closed = True
-            break
-        got += chunk
+    got, closed = send_and_read_until_close(
+        s, b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big), timeout=20
+    )
     s.close()
     check(b"Protocol error" in got, "connection %d gets a protocol error: %r" % (i, got[:120]))
     check(closed, "connection %d is ended by the server" % i)

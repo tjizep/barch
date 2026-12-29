@@ -29,6 +29,9 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#ifdef CROW_ENABLE_SSL
+#include <openssl/rand.h>
+#endif
 
 namespace barch {
 namespace foreign {
@@ -3125,6 +3128,31 @@ static int graph_space_table(lua_State* L) {
     return 1;
 }
 
+static std::string make_session_id() {
+    uint8_t raw[16]{};
+    bool ok = false;
+#ifdef CROW_ENABLE_SSL
+    ok = RAND_bytes(raw, sizeof(raw)) == 1;
+#endif
+    if (!ok) {
+        std::random_device rd;
+        for (size_t i = 0; i < sizeof(raw); i += 4) {
+            uint32_t w = rd();
+            raw[i + 0] = (uint8_t) (w & 0xffu);
+            raw[i + 1] = (uint8_t) ((w >> 8) & 0xffu);
+            raw[i + 2] = (uint8_t) ((w >> 16) & 0xffu);
+            raw[i + 3] = (uint8_t) ((w >> 24) & 0xffu);
+        }
+    }
+    static const char* hex = "0123456789abcdef";
+    std::string sid(32, '0');
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        sid[2 * i] = hex[raw[i] >> 4];
+        sid[2 * i + 1] = hex[raw[i] & 15];
+    }
+    return sid;
+}
+
 static int barch_auth(lua_State* L) {
     auto* id = barch::functions::http_ident_tls();
     if (!id)
@@ -3134,28 +3162,19 @@ static int barch_auth(lua_State* L) {
     size_t ul = 0, sl = 0;
     const char* u = luaL_checklstring(L, 1, &ul);
     const char* pw = luaL_checklstring(L, 2, &sl);
+    std::string user = ul ? std::string(u, ul) : std::string("default");
     heap::vector<bool> acl;
-    if (!authenticate_user(std::string(u, ul), std::string(pw, sl), acl)) {
+    if (!authenticate_user(user, std::string(pw, sl), acl)) {
         lua_pushboolean(L, 0);
         return 1;
     }
-    id->user.assign(u, ul);
-    id->acl = std::move(acl);
-    if (id->sid.empty()) {
-        static thread_local std::mt19937_64 rng{std::random_device{}()};
-        static const char* hex = "0123456789abcdef";
-        id->sid.assign(32, '0');
-        for (int i = 0; i < 32; i += 2) {
-            auto v = (uint8_t) rng();
-            id->sid[i] = hex[v >> 4];
-            id->sid[i + 1] = hex[v & 15];
-        }
-        id->sid_new = true;
-    }
+    // Always rotate the session id on login to prevent session fixation (TODO 1255).
+    std::string old_sid = id->sid;
+    std::string new_sid = make_session_id();
     if (id->space) {
         // a meta key, so only this makes a session - TODO 542
         std::string err;
-        if (!barch::meta::set(id->space, "http:sess:" + id->sid, id->user, err)) {
+        if (!barch::meta::set(id->space, "http:sess:" + new_sid, user, err)) {
             std::string msg = "FUNCTION could not store the HTTP session";
             if (!err.empty()) {
                 msg += ": ";
@@ -3163,7 +3182,13 @@ static int barch_auth(lua_State* L) {
             }
             luaL_error(L, "%s", msg.c_str());
         }
+        if (!old_sid.empty() && old_sid.size() <= 128 && old_sid != new_sid)
+            barch::meta::remove(id->space, "http:sess:" + old_sid);
     }
+    id->user = std::move(user);
+    id->acl = std::move(acl);
+    id->sid = std::move(new_sid);
+    id->sid_new = true;
     lua_pushboolean(L, 1);
     return 1;
 }

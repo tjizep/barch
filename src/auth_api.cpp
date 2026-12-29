@@ -15,8 +15,18 @@
 #include "meta_keys.h"
 #include "test_fault.h"
 
+#include <limits>
 #include <map>
 #include <mutex>
+
+static bool constant_time_equal(art::value_type a, art::value_type b) {
+    if (a.size != b.size)
+        return false;
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size; ++i)
+        diff |= static_cast<unsigned char>(a.bytes[i] ^ b.bytes[i]);
+    return diff == 0;
+}
 
 static const std::string CAT_PREFIX = "user:cat:";
 static const std::string SECRET_PREFIX = "user:secret:";
@@ -136,15 +146,19 @@ namespace {
         size_t at = 0;
         auto next = [&](std::string& into) {
             const auto colon = s.find(':', at);
-            if (colon == std::string::npos)
+            if (colon == std::string::npos || colon == at)
                 return false;
             size_t n = 0;
-            try {
-                n = std::stoull(s.substr(at, colon - at));
-            } catch (const std::exception&) {
-                return false;
+            for (size_t i = at; i < colon; ++i) {
+                const char c = s[i];
+                if (c < '0' || c > '9')
+                    return false;
+                const size_t d = static_cast<size_t>(c - '0');
+                if (n > (std::numeric_limits<size_t>::max() - d) / 10)
+                    return false;
+                n = n * 10 + d;
             }
-            if (colon + 1 + n > s.size())
+            if (n > s.size() - (colon + 1))
                 return false;
             into = s.substr(colon + 1, n);
             at = colon + 1 + n;
@@ -317,6 +331,10 @@ static void add_cats(barch::shard_ptr a, const std::string& user,const std::stri
     }
 }
 namespace barch {
+bool valid_username(const std::string& user) {
+    return !user.empty() && user.find(':') == std::string::npos;
+}
+
 space_overrides read_space_overrides(const std::string& user) {
     barch::space_overrides out;
     auto a = get_auth();
@@ -388,17 +406,17 @@ static void write_overrides_here(const std::string& user, const std::string& spa
     std::string prefix = user_space_cats(user, space);
     // whatever was there goes first, so a SETUSER states the whole rule for this
     // space rather than adding to one nobody can see
-    heap::vector<art::value_type> to_del;
+    heap::vector<std::string> to_del;
     barch::iterator it(a, prefix);
     while (it.ok()) {
         auto k = it.key();
         if (!k.starts_with(prefix))
             break;
-        to_del.push_back(k);
+        to_del.push_back(k.to_string());
         it.next();
     }
-    for (auto& k : to_del) {
-        a->remove(k);
+    for (const auto& k : to_del) {
+        a->remove(art::value_type{k});
     }
     for (const auto& c : cats) {
         a->insert(prefix + c.first, c.second ? "true" : "false", true);
@@ -455,24 +473,48 @@ heap::vector<bool> acl_for_user(const std::string& user) {
 bool authenticate_user(const std::string& user, const std::string& secret,
                        heap::vector<bool>& acl) {
     std::string u = user.empty() ? "default" : user;
+    if (!barch::valid_username(u))
+        return false;
     auto a = get_auth();
-    if (a->get_size() == 0) {
+    catmap cats;
+    bool empty_store = false;
+    bool matched = false;
+    bool anon_web = false;
+    {
+        read_lock read(a);
+        if (a->get_size() == 0) {
+            empty_store = true;
+        } else {
+            std::string key = user_cats(u);
+            barch::iterator cat_data(a, key);
+            while (cat_data.ok()) {
+                auto k = cat_data.key();
+                auto v = cat_data.value();
+                if (!k.starts_with(key))
+                    break;
+                std::string cat = k.sub(key.size()).pref(1).to_string();
+                cats[cat] = v == "true";
+                cat_data.next();
+            }
+            auto s = a->search(user_secret(u));
+            if (!s.null()) {
+                matched = constant_time_equal(s.const_leaf()->raw_value(), art::value_type{secret});
+            } else if (u == "web" && secret.empty()) {
+                // web has no secret by default; once a secret is set, it must match
+                anon_web = true;
+            }
+        }
+    }
+    if (empty_store) {
         acl = get_all_acl();
         return true;
     }
-    catmap cats;
-    load_user_cats(u, cats);
-    std::string key = SECRET_PREFIX;
-    key += u;
-    read_lock read(a);
-    auto s = a->search(key);
-    if (!s.null() && s.const_leaf()->raw_value() == art::value_type{secret}) {
-        acl = cats.empty() ? get_all_acl() : cats2vec(cats);
+    if (matched) {
+        acl = cats2vec(cats);
         return true;
     }
-    // web has no secret; AUTH as web is not a login, it is the anonymous user
-    if (u == "web" && secret.empty()) {
-        acl = acl_for_user("web");
+    if (anon_web) {
+        acl = cats.empty() ? web_acl() : cats2vec(cats);
         return true;
     }
     return false;
@@ -486,34 +528,34 @@ extern "C"
         }
         auto user = argv[1];
         auto secret = argv[2];
-        if (user.empty()) user = "default";
-        auto a = get_auth();
-        if (a->get_size() == 0) {
-            call.set_acl("default", get_all_acl());
-            return call.push_simple("OK");
+        std::string u = user.empty() ? std::string("default") : user.to_string();
+        if (!barch::valid_username(u)) {
+            return call.push_error("authentication failed");
         }
+        auto a = get_auth();
         catmap cats;
+        bool empty_store = false;
         bool matched = false;
         {
             read_lock read(a);
-            std::string key = user_cats(user.to_string());
-            barch::iterator cat_data(a,key);
-            while (cat_data.ok()) {
-
-                auto k = cat_data.key();
-                auto v = cat_data.value();
-                if (!k.starts_with(key)) {
-                    break;
+            if (a->get_size() == 0) {
+                empty_store = true;
+            } else {
+                std::string key = user_cats(u);
+                barch::iterator cat_data(a, key);
+                while (cat_data.ok()) {
+                    auto k = cat_data.key();
+                    auto v = cat_data.value();
+                    if (!k.starts_with(key)) {
+                        break;
+                    }
+                    std::string cat = k.sub(key.size()).pref(1).to_string();
+                    cats[cat] = v == "true";
+                    cat_data.next();
                 }
-                std::string cat = k.sub(key.size()).pref(1).to_string();
-                cats[cat] = v == "true";
-                cat_data.next();
-
+                auto s = a->search(user_secret(u));
+                matched = !s.null() && constant_time_equal(s.const_leaf()->raw_value(), secret);
             }
-            key = SECRET_PREFIX;
-            key += user.to_string();
-            auto s = a->search(key);
-            matched = !s.null() && s.const_leaf()->raw_value() == secret;
         }
         /*
          * set_acl after the lock, not under it - TODO 1099. set_acl reads the
@@ -522,8 +564,12 @@ extern "C"
          * this store's write latch to fill it, while this read lock waited for
          * copy_mu. Every AUTH on the node then queued behind them for good.
          */
+        if (empty_store) {
+            call.set_acl("default", get_all_acl());
+            return call.push_simple("OK");
+        }
         if (matched) {
-            call.set_acl(user.to_string(), cats2vec(cats));
+            call.set_acl(u, cats2vec(cats));
             return call.push_simple("OK");
         }
         return call.push_error("authentication failed");
@@ -542,6 +588,9 @@ extern "C"
         // sent in the same breath. Refused until key patterns mean something. TODO 136
         if (spec.is_filter) {
             return call.push_error("ACL key patterns are not supported");
+        }
+        if (!barch::valid_username(spec.user)) {
+            return call.push_error("ACL username cannot be empty or contain ':'");
         }
         if (!spec.get) {
             if (!spec.del) {
@@ -563,7 +612,6 @@ extern "C"
             std::string key = user_cats(spec.user);
             call.start_array();
             barch::iterator cat_data(a,key);
-            heap::vector<art::value_type> to_del;
             while (cat_data.ok()) {
 
                 auto k = cat_data.key();
@@ -580,35 +628,28 @@ extern "C"
         if (spec.del) {
             {
                 unique_latch write(a->get_latch());
-                std::string key = user_cats(spec.user);
-                barch::iterator cat_data(a,key);
-                heap::vector<art::value_type> to_del;
-                while (cat_data.ok()) {
-
-                    auto k = cat_data.key();
-                    if (!k.starts_with(key)) {
-                        break;
+                heap::vector<std::string> to_del;
+                auto collect = [&](const std::string& prefix) {
+                    barch::iterator it(a, prefix);
+                    while (it.ok()) {
+                        auto k = it.key();
+                        if (!k.starts_with(prefix)) {
+                            break;
+                        }
+                        to_del.push_back(k.to_string());
+                        it.next();
                     }
-                    to_del.push_back(k);
-                    cat_data.next();
+                };
+                collect(user_cats(spec.user));
+                collect(user_space_prefix(spec.user));
+                for (const auto& k : to_del) {
+                    a->remove(art::value_type{k});
                 }
-                for (auto& k : to_del) {
-                    a->remove(k);
-                }
-                key = user_secret(spec.user);
+                std::string key = user_secret(spec.user);
                 a->remove(key);
             }
             end_users_run();
             return call.push_simple("OK");
-        }
-        auto &valid_categories = get_category_map();
-        for (auto& cat : spec.cat) {
-            if (cat.first == "all") {
-                continue;
-            }
-            if (!valid_categories.count(cat.first)) {
-                return call.push_error("ACL category not found");
-            }
         }
 
         spec.cat.emplace("data",true); // always add the data right

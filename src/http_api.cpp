@@ -22,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -62,6 +63,23 @@ bool is_port_arg(art::value_type v) {
         if (!std::isdigit((unsigned char) v.chars()[i]))
             return false;
     }
+    return true;
+}
+
+bool parse_port(std::string_view s, uint16_t& out) {
+    if (s.empty())
+        return false;
+    uint32_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9')
+            return false;
+        v = v * 10u + (uint32_t) (c - '0');
+        if (v > 65535u)
+            return false;
+    }
+    if (v == 0)
+        return false;
+    out = (uint16_t) v;
     return true;
 }
 
@@ -187,7 +205,16 @@ struct space_http {
     std::string ssl_cert;
     std::string ssl_key;
     std::string default_user{"web"};
-    std::string fail;
+    barch::mutex fail_mu;
+    std::string fail BARCH_GUARDED_BY(fail_mu);
+    std::string get_fail() {
+        barch::lock_guard g(fail_mu);
+        return fail;
+    }
+    void set_fail(std::string msg) {
+        barch::lock_guard g(fail_mu);
+        fail = std::move(msg);
+    }
     /**
      * what START was asked for, before the config function filled anything in, so
      * a package re-applying the same request can tell it is already running -
@@ -397,6 +424,7 @@ bool load_route_spec(http_vm_slot& slot, const std::string& name, const std::str
 
 barch::mutex http_mu;
 heap::string_map<std::shared_ptr<space_http>> http_servers BARCH_GUARDED_BY(http_mu);
+std::unordered_set<std::string> http_starting BARCH_GUARDED_BY(http_mu);
 
 /*
  * Templated routes - TODO 222.
@@ -665,40 +693,66 @@ std::string session_user(const barch::key_space_ptr& space, const std::string& s
  * changed in one place.
  */
 
+enum class range_parse { ignore, ok, unsatisfiable };
+
+bool parse_u64_digits(std::string_view s, uint64_t& out) {
+    if (s.empty())
+        return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9')
+            return false;
+        const uint64_t d = (uint64_t) (c - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
 /**
  * `Range: bytes=a-b`, in the one form worth supporting: a single range. Multipart
- * ranges are legal and no client asks for them. False means "not a range request
- * we understand", and the whole file is the right answer to that.
+ * or malformed ranges are ignored so the whole file is served (200 OK); a valid
+ * range outside the file returns unsatisfiable (416).
  */
-bool parse_range(const std::string& header, uint64_t size, uint64_t& first, uint64_t& last) {
-    if (header.rfind("bytes=", 0) != 0 || size == 0)
-        return false;
-    auto spec = header.substr(6);
-    if (spec.find(',') != std::string::npos)
-        return false;                       // multipart, not worth it
+range_parse parse_range(const std::string& header, uint64_t size, uint64_t& first, uint64_t& last) {
+    if (header.rfind("bytes=", 0) != 0)
+        return range_parse::ignore;
+    std::string_view spec(header.data() + 6, header.size() - 6);
+    if (spec.find(',') != std::string_view::npos)
+        return range_parse::ignore;         // multipart, not worth it
     auto dash = spec.find('-');
-    if (dash == std::string::npos)
-        return false;
+    if (dash == std::string_view::npos)
+        return range_parse::ignore;
     auto from = spec.substr(0, dash);
     auto to = spec.substr(dash + 1);
-    try {
-        if (from.empty()) {
-            // a suffix range: the last N bytes
-            if (to.empty()) return false;
-            auto n = std::stoull(to);
-            if (n == 0) return false;
-            first = n >= size ? 0 : size - n;
-            last = size - 1;
-        } else {
-            first = std::stoull(from);
-            last = to.empty() ? size - 1 : std::stoull(to);
-        }
-    } catch (const std::exception&) {
-        return false;
-    }
-    if (last >= size)
+    if (from.empty()) {
+        // a suffix range: the last N bytes
+        uint64_t n = 0;
+        if (!parse_u64_digits(to, n))
+            return range_parse::ignore;
+        if (n == 0 || size == 0)
+            return range_parse::unsatisfiable;
+        first = n >= size ? 0 : size - n;
         last = size - 1;
-    return first <= last;
+        return range_parse::ok;
+    }
+    uint64_t f = 0;
+    if (!parse_u64_digits(from, f))
+        return range_parse::ignore;
+    uint64_t req_last = 0;
+    if (!to.empty()) {
+        if (!parse_u64_digits(to, req_last))
+            return range_parse::ignore;
+        if (f > req_last)
+            return range_parse::ignore;
+    }
+    if (size == 0 || f >= size)
+        return range_parse::unsatisfiable;
+    first = f;
+    last = to.empty() || req_last >= size ? size - 1 : req_last;
+    return range_parse::ok;
 }
 
 /** what a files route serves for this url, or empty when the url escapes the root */
@@ -843,12 +897,9 @@ std::string leader_base(const barch::key_space_ptr& space, const std::string& re
     std::string base;
     std::vector<std::string> out;
     std::string why;
-    int port = 0;
-    try {
-        port = std::stoi(where.substr(colon + 1));
-    } catch (const std::exception&) {
+    uint16_t port = 0;
+    if (!parse_port(std::string_view(where).substr(colon + 1), port))
         return {};
-    }
     if (barch::repl::ask(host, port, {{"USE", canon}, {"HTTP", "STATUS"}}, out, why)) {
         std::string web_port, ssl = "off";
         for (const auto& line : out) {
@@ -938,9 +989,9 @@ void handle_file(const std::shared_ptr<space_http>& server,
             res.end();
             return;
         }
-        acl = barch::rights_in(files->get_canonical_name(), acl,
-                               barch::read_space_overrides(ident.user));
     }
+    acl = barch::rights_in(files->get_canonical_name(), acl,
+                           barch::read_space_overrides(ident.user));
     auto acc = barch::functions::store_for(files, acl);
     if (!acc.may_read) {
         res.code = 403;
@@ -998,9 +1049,11 @@ void handle_file(const std::shared_ptr<space_http>& server,
     uint64_t first = 0;
     uint64_t last = meta.size ? meta.size - 1 : 0;
     const auto& range_header = req.get_header_value("Range");
-    bool ranged = !range_header.empty() && parse_range(range_header, meta.size, first, last);
-    if (!range_header.empty() && !ranged && range_header.rfind("bytes=", 0) == 0 &&
-        meta.size > 0) {
+    const auto rstatus = range_header.empty()
+        ? range_parse::ignore
+        : parse_range(range_header, meta.size, first, last);
+    const bool ranged = rstatus == range_parse::ok;
+    if (rstatus == range_parse::unsatisfiable) {
         // asked for something outside the file: 416 with what the file actually is
         res.code = 416;
         res.set_header("Content-Range", "bytes */" + std::to_string(meta.size));
@@ -1679,6 +1732,7 @@ void add_websocket_rule(const std::shared_ptr<space_http>& server,
             it->second.conn = &conn;
             // accepted before STOP but opened after its closes went out
             if (hub->closing) {
+                it->second.refused = "server stopping";
                 conn.close("server stopping", crow::websocket::CloseStatusCode::EndpointGoingAway);
                 return;
             }
@@ -1750,14 +1804,44 @@ void close_websockets(ws_hub& hub) {
     });
 }
 
+void finish_stopped_server(std::shared_ptr<space_http> server) {
+    if (!server)
+        return;
+    server->running.store(false);
+    server->pool_cv.notify_all();
+    if (server->app) {
+        try {
+            server->app->stop();
+        } catch (...) {
+        }
+    }
+    if (server->thread.joinable())
+        server->thread.join();
+    server->app.reset();
+    server->routes.clear();
+    std::vector<std::shared_ptr<http_vm_slot>> going;
+    {
+        barch::lock_guard g(server->pool_mu);
+        going.swap(server->idle);
+    }
+    going.clear();
+    std::lock_guard<std::recursive_mutex> g(server->ws->mu);
+    server->ws->peers.clear();
+}
+
 std::string start_space_http(const barch::key_space_ptr& space,
                              const std::string& httpkey,
                              uint16_t port, std::string bind,
                              std::vector<std::string> keys,
                              std::vector<std::string>& reply, std::string& err) {
     auto canon = space->canonical();
+    std::shared_ptr<space_http> stale;
     {
         barch::lock_guard g(http_mu);
+        if (http_starting.count(canon)) {
+            err = "HTTP start already in progress in this space";
+            return err;
+        }
         auto found = http_servers.find(canon);
         if (found != http_servers.end()) {
             // an entry whose server is not running is not a running server. STATUS
@@ -1766,9 +1850,20 @@ std::string start_space_http(const barch::key_space_ptr& space,
                 err = "HTTP already running in this space";
                 return err;
             }
+            // detach and join outside http_mu so a joinable dead thread never terminates
+            stale = std::move(found->second);
             http_servers.erase(found);
         }
+        http_starting.insert(canon);
     }
+    struct clear_starting {
+        std::string canon;
+        ~clear_starting() {
+            barch::lock_guard g(http_mu);
+            http_starting.erase(canon);
+        }
+    } starting_guard{canon};
+    finish_stopped_server(std::move(stale));
 
     auto server = std::make_shared<space_http>();
     server->space = space;
@@ -2077,11 +2172,12 @@ std::string start_space_http(const barch::key_space_ptr& space,
         return err;
     }
 
+    server->running.store(true);
     server->thread = std::thread([server] {
         try {
             server->app->run();
         } catch (const std::exception& e) {
-            server->fail = e.what();
+            server->set_fail(e.what());
         }
         server->running.store(false);
         server->pool_cv.notify_all();
@@ -2089,7 +2185,7 @@ std::string start_space_http(const barch::key_space_ptr& space,
 
     bool up = false;
     for (int i = 0; i < 100; ++i) {
-        if (!server->fail.empty())
+        if (!server->get_fail().empty())
             break;
         if (port_open(bind, port)) {
             up = true;
@@ -2102,9 +2198,9 @@ std::string start_space_http(const barch::key_space_ptr& space,
      * anything else answers the same way. So the run thread gets a moment to report
      * a bind failure, and that is believed over the probe.
      */
-    if (up && server->fail.empty()) {
+    if (up && server->get_fail().empty()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (!server->fail.empty())
+        if (!server->get_fail().empty())
             up = false;
     }
     /*
@@ -2114,21 +2210,15 @@ std::string start_space_http(const barch::key_space_ptr& space,
      * run() built. The bound only decides how long a failure takes to show -
      * TODO 1053.
      */
-    if (up && server->fail.empty() &&
+    if (up && server->get_fail().empty() &&
         server->app->wait_for_server_start(std::chrono::seconds(30)) == std::cv_status::timeout)
         up = false;
-    if (!up || !server->fail.empty()) {
-        try {
-            server->app->stop();
-        } catch (...) {
-        }
-        if (server->thread.joinable())
-            server->thread.join();
-        server->app.reset();
-        err = server->fail.empty() ? "HTTP server failed to start" : server->fail;
+    std::string fail_msg = server->get_fail();
+    if (!up || !fail_msg.empty()) {
+        finish_stopped_server(server);
+        err = fail_msg.empty() ? "HTTP server failed to start" : fail_msg;
         return err;
     }
-    server->running.store(true);
 
     {
         barch::lock_guard g(http_mu);
@@ -2464,7 +2554,8 @@ int HTTP(caller& call, const arg_t& argv) {
         ++i;
     }
     if (i < argv.size() && is_port_arg(argv[i])) {
-        port = (uint16_t) std::stoul(as_text(argv[i]));
+        if (!parse_port(as_text(argv[i]), port))
+            return call.push_error("HTTP port must be between 1 and 65535");
         ++i;
     }
     if (i < argv.size()) {

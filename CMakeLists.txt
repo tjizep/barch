@@ -3472,6 +3472,12 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestTxLocksAudit PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # auth, ACL, HTTP, sessions, and perm_index audit - TODO 1252-1260
+        add_test(NAME TestAuthHttpAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/authhttpaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestAuthHttpAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag

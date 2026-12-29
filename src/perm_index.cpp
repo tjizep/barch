@@ -254,6 +254,9 @@ static bool from_json(const std::string& raw, definition& d) {
         return false;
     d.fields = (size_t) fields;
     d.pinned = (size_t) pinned;
+    if (d.fields < 1 || d.fields > max_fields)
+        return false;
+    const size_t nchains = chains_for(d.fields).chains.size();
     for (auto [field, into] : {std::pair<const char*, std::vector<size_t>*>{"ready", &d.ready},
                                {"building", &d.building}}) {
         into->clear();
@@ -261,12 +264,13 @@ static bool from_json(const std::string& raw, definition& d) {
         if (doc[field].get(list) == simdjson::SUCCESS) {
             for (auto v : list) {
                 uint64_t c = 0;
-                if (v.get(c) == simdjson::SUCCESS)
-                    into->push_back((size_t) c);
+                if (v.get(c) != simdjson::SUCCESS || c >= nchains)
+                    return false;
+                into->push_back((size_t) c);
             }
         }
     }
-    return d.fields >= 1 && d.fields <= max_fields;
+    return true;
 }
 
 static bool good_name(const std::string& name) {

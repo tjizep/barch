@@ -36,6 +36,9 @@ bool authenticate_user(const std::string& user, const std::string& secret,
 namespace barch {
     typedef heap::string_map<heap::string_map<bool>> space_overrides;
 
+    /** true when `user` can be stored in the `:`-delimited auth key layout */
+    bool valid_username(const std::string& user);
+
     /** every per-space override this user holds, read at AUTH */
     space_overrides read_space_overrides(const std::string& user);
 

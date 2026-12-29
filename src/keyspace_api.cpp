@@ -122,6 +122,9 @@ int KSPACE(caller& call, const arg_t& argv) {
             // a secret belongs to the user, not to their rights in one space
             return call.push_error("a secret cannot be set per key space");
         }
+        if (!barch::valid_username(spec.user)) {
+            return call.push_error("ACL username cannot be empty or contain ':'");
+        }
         if (spec.get) {
             auto all = barch::read_space_overrides(spec.user);
             auto it = all.find(space);

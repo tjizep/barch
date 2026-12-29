@@ -4,6 +4,7 @@
 # next read, no close, and the client waited forever. Now the client gets a protocol
 # error and the connection is closed, the way redis handles one. What was asked
 # before it in the same pipeline is still answered.
+import select
 import socket
 import time
 
@@ -32,28 +33,55 @@ def bulk(b):
     return b"$%d\r\n%s\r\n" % (len(b), b)
 
 
+def send_and_read_until_close(s, data, timeout=20):
+    s.setblocking(False)
+    view = memoryview(data)
+    offset = 0
+    send_done = False
+    got = bytearray()
+    closed = False
+    deadline = time.time() + timeout
+    while not closed and time.time() < deadline:
+        rem = max(0.01, min(0.5, deadline - time.time()))
+        wlist = [s] if (not send_done and offset < len(view)) else []
+        try:
+            r, w, _ = select.select([s], wlist, [], rem)
+        except OSError:
+            break
+        if s in r:
+            try:
+                chunk = s.recv(65536)
+            except BlockingIOError:
+                chunk = None
+            except (ConnectionResetError, OSError):
+                closed = True
+                send_done = True
+                chunk = None
+            if chunk == b"":
+                closed = True
+                send_done = True
+            elif chunk:
+                got.extend(chunk)
+                if b"Protocol error" in got:
+                    send_done = True
+        if not closed and not send_done and s in w:
+            try:
+                n = s.send(view[offset:offset + 65536])
+                if n > 0:
+                    offset += n
+            except BlockingIOError:
+                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                send_done = True
+    return bytes(got), closed
+
+
 big = b"x" * 7_000_000                 # over the 6,400,000 limit
 s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
-try:
-    s.sendall(b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big))
-except (BrokenPipeError, ConnectionResetError):
-    # server rejects the $7000000 header immediately and closes before all 7 MB go out
-    pass
-got = b""
-closed = False
-deadline = time.time() + 20
-while time.time() < deadline:
-    try:
-        chunk = s.recv(65536)
-    except socket.timeout:
-        break
-    except ConnectionResetError:
-        closed = True
-        break
-    if not chunk:
-        closed = True
-        break
-    got += chunk
+got, closed = send_and_read_until_close(
+    s, b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big),
+    timeout=20,
+)
 s.close()
 check(got.startswith(b"+PONG\r\n"), "the PING before it is answered: %r" % got[:60])
 check(b"-ERR Protocol error" in got or b"-Protocol error" in got,

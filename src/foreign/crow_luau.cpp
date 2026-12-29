@@ -177,11 +177,30 @@ int req_index(lua_State* L) {
     return 0;
 }
 
+bool has_header_ctl(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\0')
+            return true;
+    }
+    return false;
+}
+
+bool valid_header_name(std::string_view s) {
+    if (s.empty())
+        return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c >= 0x7f || c == ':')
+            return false;
+    }
+    return true;
+}
+
 int res_header(lua_State* L) {
     auto* p = check_res(L, 1);
-    const char* name = luaL_checkstring(L, 2);
+    size_t nn = 0;
+    const char* name = luaL_checklstring(L, 2, &nn);
     if (lua_gettop(L) < 3) {
-        const std::string& v = p->res->get_header_value(name);
+        const std::string& v = p->res->get_header_value(std::string(name, nn));
         lua_pushlstring(L, v.data(), v.size());
         return 1;
     }
@@ -189,23 +208,37 @@ int res_header(lua_State* L) {
     const char* v = lua_tolstring(L, 3, &n);
     if (!v)
         luaL_error(L, "header value must be a string");
-    p->res->set_header(name, std::string(v, n));
+    if (!valid_header_name(std::string_view(name, nn)))
+        luaL_error(L, "invalid HTTP header name");
+    if (has_header_ctl(std::string_view(v, n)))
+        luaL_error(L, "HTTP header value cannot contain CR, LF, or NUL");
+    p->res->set_header(std::string(name, nn), std::string(v, n));
     return 0;
 }
 
 int res_cookie(lua_State* L) {
     auto* p = check_res(L, 1);
-    const char* name = luaL_checkstring(L, 2);
+    size_t nn = 0;
+    const char* name = luaL_checklstring(L, 2, &nn);
     size_t vn = 0;
     const char* val = lua_tolstring(L, 3, &vn);
     if (!val)
         luaL_error(L, "cookie value must be a string");
-    std::string cookie = std::string(name) + "=" + std::string(val, vn);
+    if (!valid_header_name(std::string_view(name, nn)) ||
+        std::string_view(name, nn).find_first_of("=;") != std::string_view::npos)
+        luaL_error(L, "invalid cookie name");
+    if (has_header_ctl(std::string_view(val, vn)))
+        luaL_error(L, "cookie value cannot contain CR, LF, or NUL");
+    std::string cookie = std::string(name, nn) + "=" + std::string(val, vn);
     if (lua_istable(L, 4)) {
         lua_getfield(L, 4, "path");
         if (lua_isstring(L, -1)) {
+            size_t pn = 0;
+            const char* ps = lua_tolstring(L, -1, &pn);
+            if (has_header_ctl(std::string_view(ps, pn)))
+                luaL_error(L, "cookie path cannot contain CR, LF, or NUL");
             cookie += "; Path=";
-            cookie += lua_tostring(L, -1);
+            cookie.append(ps, pn);
         }
         lua_pop(L, 1);
         lua_getfield(L, 4, "max_age");
@@ -224,8 +257,12 @@ int res_cookie(lua_State* L) {
         lua_pop(L, 1);
         lua_getfield(L, 4, "samesite");
         if (lua_isstring(L, -1)) {
+            size_t sn = 0;
+            const char* ss = lua_tolstring(L, -1, &sn);
+            if (has_header_ctl(std::string_view(ss, sn)))
+                luaL_error(L, "cookie samesite cannot contain CR, LF, or NUL");
             cookie += "; SameSite=";
-            cookie += lua_tostring(L, -1);
+            cookie.append(ss, sn);
         }
         lua_pop(L, 1);
     } else {
@@ -247,7 +284,11 @@ int res_write(lua_State* L) {
 
 int res_redirect(lua_State* L) {
     auto* p = check_res(L, 1);
-    p->res->redirect(luaL_checkstring(L, 2));
+    size_t ln = 0;
+    const char* loc = luaL_checklstring(L, 2, &ln);
+    if (has_header_ctl(std::string_view(loc, ln)))
+        luaL_error(L, "redirect location cannot contain CR, LF, or NUL");
+    p->res->redirect(std::string(loc, ln));
     return 0;
 }
 

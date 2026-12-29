@@ -127,6 +127,7 @@ namespace barch::uring {
         std::atomic<bool> sleeping_{false};
         std::atomic<bool> dying_{false};
         int wake_fd_{-1};
+        int wake_err_{0};
         wake_op wake_{};
 
         barch::mutex remote_mutex_{};

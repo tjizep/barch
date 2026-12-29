@@ -28,18 +28,26 @@ namespace barch::park {
     };
 
     /**
+     * Maximum armed wait in milliseconds (100 years). Longer waits would overflow
+     * steady_clock nanoseconds or now + wait, so they are treated as waiting forever.
+     */
+    constexpr int64_t max_wait_ms = 100LL * 365 * 24 * 60 * 60 * 1000;
+
+    /**
      * The timer for a park. `again` is a waiter woken with nothing for it, parking
      * once more: it keeps the time it had left - TODO 879. A deadline already gone
      * stays gone, so a wake that lands before the timer fires is still a timeout.
      */
     inline timer_plan plan_timer(uint64_t block_to_ms, bool again, int64_t deadline, int64_t now) {
-        if (block_to_ms == 0 || block_to_ms >= (uint64_t) std::numeric_limits<int64_t>::max())
+        if (block_to_ms == 0 || block_to_ms >= (uint64_t) max_wait_ms)
             return {};
         if (again && deadline) {
             const int64_t left = deadline - now;
             return {true, left > 0 ? left : 0, deadline};
         }
         const auto wait = (int64_t) block_to_ms;
+        if (now > std::numeric_limits<int64_t>::max() - wait)
+            return {};
         return {true, wait, now + wait};
     }
 

@@ -55,8 +55,8 @@ namespace barch {
                         out_.clear();
                         parser.process(out_);
                         if (out_.tellg() > 0) {
-                            do_write();         // reads again once it's written
-                        }else {
+                            do_write();         // reads again once it's written unless errored
+                        }else if (!parser.has_error()) {
                             do_read();
                         }
                     }catch (std::exception& e) {
@@ -73,7 +73,7 @@ namespace barch {
 
             asio::async_write(socket_, asio::buffer(out_.buf),
                 [this, self](std::error_code ec, std::size_t /*length*/){
-                    if (!ec){
+                    if (!ec && !parser.has_error()){
                         do_read();
                     }
                 });

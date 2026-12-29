@@ -1035,6 +1035,10 @@ int main() {
         check(p.armed && p.wait_ms == 0 && p.deadline == 1500, "a deadline gone stays gone");
         p = park::plan_timer(500, false, 1500, 1600);
         check(p.armed && p.wait_ms == 500 && p.deadline == 2100, "a new park starts afresh");
+        p = park::plan_timer((uint64_t) park::max_wait_ms, false, 0, 1000);
+        check(!p.armed && p.deadline == 0, "a wait at max_wait_ms waits for ever instead of overflowing");
+        p = park::plan_timer(1000, false, 0, std::numeric_limits<int64_t>::max() - 100);
+        check(!p.armed && p.deadline == 0, "now + wait overflow waits for ever");
     }
 
     std::printf("wakes and the timer meeting - TODO 878\n");

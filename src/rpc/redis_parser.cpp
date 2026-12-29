@@ -80,6 +80,7 @@ namespace redis {
                 ++parameters_processed;
                 return true;
             }
+            throw_exception<std::domain_error>("Bulk string not terminated by CRLF");
         } else if (rem >= 4) {
             // *2\r\n, $3\r\n, $16\r\n: CRLF sits in the first few bytes.
             ptrdiff_t maxc = rem < 14 ? rem - 1 : 13;
@@ -92,7 +93,7 @@ namespace redis {
                 }
             }
         }
-        item.size = 2;
+        item.size = (size_t) rem;
 
         // '\r' must have room for a following '\n' inside [0, rem). TODO 1075.
         for (ptrdiff_t pos = 0; pos + 1 < rem; ) {
@@ -281,7 +282,7 @@ namespace redis {
             if (p >= e || b[p] != '$') return false;
             ++p;
             int32_t len = 0;
-            if (!num(len)) return false;
+            if (!num(len) || len > redis_max_item_len) return false;
             if ((size_t) len + 2 > e - p) return false;
             if (b[p + len] != '\r' || b[p + len + 1] != '\n') return false;
             req[(size_t) i] = std::string_view{b + p, (size_t) len};
@@ -388,6 +389,11 @@ namespace redis {
                     if (!parse_resp_int32(sv, n) || n < 0 || n > redis_max_array_len) {
                         throw_exception<std::domain_error>("invalid array size");
                     }
+                    if (n == 0) {
+                        // empty multibulk request: skip so pipelined commands behind it still run
+                        ++messages_processed;
+                        continue;
+                    }
                     size = n;
                     state = state_array_size;
                 }
@@ -435,6 +441,9 @@ namespace redis {
                     }
                     if (bstr_size < -1) {
                         throw_exception<std::domain_error>("Bulk string size < -1");
+                    }
+                    if (bstr_size > redis_max_item_len) {
+                        throw_exception<std::domain_error>("item exceeds maximum length");
                     }
                     state = state_bstr_size;
                 }

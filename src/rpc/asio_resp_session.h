@@ -1241,8 +1241,10 @@ namespace barch {
                 auto vt = barch::plain_value(cl, r);
                 redis::rwrite_bulk(*st, vt.chars(), vt.size);
             };
+            size_t reply_at = stream.tellp();
             try {
                 for (; done < m; ++done) {
+                    reply_at = stream.tellp();
                     const bool found = store.search_leaf(keys[done], kh[done], owner[done], emit_leaf, &stream);
                     if (found) continue;
                     // GET's own miss: nil unless a container holds the key - TODO 851
@@ -1252,7 +1254,8 @@ namespace barch {
                     redis::rwrite_null(stream, caller.get_protocol());
                 }
             } catch (std::exception&) {
-                // nothing was written for it: it runs the usual way and says why
+                // drop any partial write for the failed command so it runs the usual way
+                stream.truncate(reply_at);
             }
             if (done > 0) {
                 stream.capacity.to_socket();
@@ -1359,6 +1362,14 @@ namespace barch {
             if (reply_lost.load(std::memory_order_relaxed))
                 return false;
             if (!asynch_calls.empty()) {
+                // synchronous errors after an async command wrote into `stream`;
+                // append a flush entry so they leave in order behind the batch
+                if (!stream.empty()) {
+                    auto flush = std::make_shared<asynch_call_context>(
+                        caller, barch_function{}, std::vector<redis::string_param_t>{}, std::string{});
+                    flush->stream = std::move(stream);
+                    asynch_calls.push_back(std::move(flush));
+                }
                 auto batch = std::make_shared<heap::vector<asynch_call_context_ptr>>(
                     std::move(asynch_calls));
                 // the batch writes the socket itself, from the worker pool, so
@@ -1791,6 +1802,7 @@ namespace barch {
             // That is the use-after-free TSan reports. See TODO 196.
             auto self(this->shared_from_this());
             asio::post((*batch)[at]->raft ? raft_workers : workers, [this, self, batch, at]() {
+                try {
                 auto ctx = (*batch)[at];
                 measurement::scope request(ctx->budget);
                 // this copy runs here, on the pool, so it may stream - TODO 488
@@ -1877,6 +1889,28 @@ namespace barch {
                         run_asynch_batch(batch, at + 1);
                     }
                 });
+                } catch (const std::exception& e) {
+                    ++statistics::exceptions_raised;
+                    ++statistics::repl::request_errors;
+                    try {
+                        barch::err({"closing client", std::to_string(id), "- async batch failed:", e.what()});
+                    } catch (...) {}
+                    abandon_stream();
+                    post_home([this, self]() {
+                        std::error_code ignored;
+                        socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+                        let_go.store(true, std::memory_order_release);
+                    });
+                } catch (...) {
+                    ++statistics::exceptions_raised;
+                    ++statistics::repl::request_errors;
+                    abandon_stream();
+                    post_home([this, self]() {
+                        std::error_code ignored;
+                        socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+                        let_go.store(true, std::memory_order_release);
+                    });
+                }
             });
         }
         /**

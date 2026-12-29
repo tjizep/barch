@@ -3460,6 +3460,12 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestAllocatorAudit PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # RPC, RESP parser, session pipeline, server lifecycle, and io_uring audit - TODO 1233-1242
+        add_test(NAME TestRpcAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/rpcaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestRpcAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag

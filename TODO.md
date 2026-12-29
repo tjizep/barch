@@ -4697,6 +4697,47 @@
 
 1232. [Done] Fix `TestEmptySave` (`cleared_unsaved` flag on `shard`) and `TestSaveMapping` (`pop_last()` keeping the spare extension page) CI regressions [28-12-2026] Nr 1176 328b5ce
 
+1233. `barch_rpc.h` corrupts 64-bit integers and `double`s, underflows bounds checks, and uses connect timeout for writes.
+    `push_size_t<T>` and `get_size_t<T>` call 32-bit `htonl`/`ntohl` for `int64_t`, `uint64_t`, and `double`, truncating negative or >32-bit integers and destroying `double` payloads. `get_size_t` underflows `buffer.size() - at` when `at > buffer.size()`, `get_options` rejects a valid 1-byte no-expiry entry at the end of a buffer, `recv_buffer` has no size cap, and `sock_fun::write(const uint8_t*, size_t)` uses `get_rpc_connect_to_s()`.
+    Settled by width-aware big-endian encoding via fixed-width unsigned integers, overflow-safe bounds checks, write timeout fix, and round-trip tests.
+
+1234. `barch_parser.h` spins on short headers, allocates before size checks, over-reads stale buffer bytes, and desyncs on bad call counts.
+    In `barch_parser::process()`, 1..3 unread header bytes spin `while (remaining() > 0)` forever (same in `default:`). `buffer.resize(buffers_size)` runs before `buffers_size > rpc_max_param_buffer_size`. `buffer` never shrinks to `buffers_size`, so `get_value` checks stale capacity. `calls != 1` leaves the stream desynced.
+    Settled by returning false on short headers, checking `buffers_size` before resizing, resizing `buffer` to exact `buffers_size`, rejecting bad `calls` and oversized frames cleanly, and closing errored `barch_session`s after sending the error reply.
+
+1235. `redis_parser.cpp` bypasses `redis_max_item_len`, stalls on malformed bulk terminators, and deadlocks pipelines after `*0\r\n`.
+    `buffer_get_valid_item()` resets `item.size = 2` before scanning for `\r\n`, bypassing `redis_max_item_len` on unterminated lines and stalling on non-CRLF bulk terminators. `read_whole_request()` and `state_bstr` do not reject bulk lengths over `redis_max_item_len`. `*0\r\n` returns an empty `req`, causing `consume_available()` to stop before later pipelined commands.
+    Settled by setting `item.size = rem` when no `\r\n` is found, throwing immediately on non-CRLF bulk terminators, enforcing `redis_max_item_len` in `read_whole_request()` and `state_bstr`, skipping `*0\r\n` inside `read_new_request()`, and verifying with tests.
+
+1236. `asio_resp_session.h` drops pipelined synchronous error replies after an async command.
+    When an async batch is open in `consume_available()`, unknown commands, unauthorized commands, and caught exceptions write errors into `this->stream` instead of `asynch_calls`. If no later async command absorbs `stream`, `consume_available()` returns without sending `stream` and the next call clears it.
+    Settled by appending a stream-flush entry to `asynch_calls` whenever `!asynch_calls.empty() && !stream.empty()`, and verifying with a pipeline test.
+
+1237. `run_get_batch()` and `prefetch_set_run()` read unloaded keyspaces and `run_get_batch()` can leave partial bytes in `stream` on error.
+    `rpc_caller::plain_space()` does not check `!ks->is_unloaded()`, so pipelined `GET` runs read a dropped or unloaded space instead of following its name. `run_get_batch()` catches exceptions without truncating `stream` back to the pre-iteration offset.
+    Settled by checking `!ks->is_unloaded()` in `plain_space()`, truncating `stream` on exception in `run_get_batch()`, and verifying with a test.
+
+1238. Uncaught exceptions in `run_asynch_batch()` and server pool `run()` loops terminate the server.
+    The worker lambda posted by `run_asynch_batch()` and the `workers.run()` / `raft_workers.run()` / `asio_resp_ios` / `io.run()` loops in `server.cpp` have no `try/catch`, so a `std::bad_alloc` in `stream_out()` escapes `std::thread` and calls `std::terminate()`.
+    Settled by catching exceptions in `run_asynch_batch()` (shutting down and letting go of the session) and in the server thread-pool loops.
+
+1239. `server_context` constructor calls `std::terminate()` or hangs if TLS loading or setup throws.
+    `start_session_collector()` starts a joinable `std::thread` before TLS certificate/key/DH loading. If TLS loading throws, `~server_context()` does not run and `std::thread::~thread()` calls `std::terminate()`. Later throws after `start_uring()` hang joining `uring_pool`.
+    Settled by loading TLS files before starting threads, cleaning up started pools and `session_collector` on constructor failure, and verifying bad-TLS `server::start()` returns an error instead of crashing.
+
+1240. `server.cpp` breaks IPv6 accept handoff, swallows UDS `rpc_impl::do_connect` errors, and stores `repl_node.id` relative to cwd.
+    `handle_assign()` hardcodes `tcp::v4()` and `use_uring` hardcodes `AF_INET` even when bound to an IPv6 address. UDS `rpc_impl::do_connect` catches `std::exception` without setting `this->error`. `consumers::node_id()` uses relative `"repl_node.id"` instead of `barch::data_path("repl_node.id")`.
+    Settled by preserving IPv4/IPv6 protocol/family from the listener endpoint, using non-throwing `sock.connect(ep, ec)` in UDS `do_connect`, using `barch::data_path("repl_node.id")`, and testing IPv6 + UDS failure.
+
+1241. `uring_io.cpp` can spin in `get_sqe()` and `wake_op::complete()`, leak buffers on throw in `recv_op::complete()`, fail sends on `-EINTR`/`-EAGAIN`, and drop replaced timer handlers.
+    `get_sqe()` spins if `io_uring_submit()` fails without reaping. `wake_op::complete()` spins if `wake_fd_ < 0` or on persistent read errors. `recv_op::complete()` invokes the user handler before `give_back(bid)`. `send_op::complete()` does not retry `-EINTR`/`-EAGAIN`. `timer::async_wait()` overwrites an armed handler without aborting it.
+    Settled by fixing all five paths in `src/rpc/uring_io.cpp` and verifying under the test suite.
+
+1242. Huge blocking timeouts overflow `int64_t` and `steady_clock::duration` in `park_core.h`.
+    `parse_block_timeout()` accepts values up to `int64_t::max()` ms, overflowing `now + wait` in `plan_timer()` and `steady_clock` nanoseconds in `expires_after()`.
+    Settled by capping armed waits in `plan_timer()` to a safe maximum (treating larger values as waiting forever) and checking `now + wait` against `int64_t` overflow, plus unit tests in `parkcoretest.cpp`.
+
+
 
 
 

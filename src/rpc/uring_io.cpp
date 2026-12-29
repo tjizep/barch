@@ -87,34 +87,36 @@ namespace barch::uring {
         std::shared_ptr<sock_state> s;
         explicit recv_op(std::shared_ptr<sock_state> s) : s(std::move(s)) {}
 
-        /** hand data to the waiting read, and keep the rest */
-        static void deliver(sock_state& st, const char* data, size_t n) {
-            if (st.rh && st.pending_size() == 0) {
-                size_t take = std::min(n, st.rlen);
-                memcpy(st.rbuf, data, take);
-                st.pending.insert(st.pending.end(), data + take, data + n);
-                auto h = std::move(st.rh);
-                st.rh = nullptr;
-                h({}, take);
-                return;
-            }
-            st.pending.insert(st.pending.end(), data, data + n);
-        }
-
         bool complete(context& ctx, int res, uint32_t flags) override {
             const bool more = (flags & IORING_CQE_F_MORE) != 0;
             auto keep = s; // a handler can drop the socket
             auto& st = *s;
+            io_handler ready_h{};
+            size_t ready_take = 0;
             if (flags & IORING_CQE_F_BUFFER) {
                 const auto bid = (uint16_t) (flags >> IORING_CQE_BUFFER_SHIFT);
-                if (res > 0 && !st.closed)
-                    deliver(st, ctx.buffer(bid), (size_t) res);
+                if (res > 0 && !st.closed) {
+                    const char* data = ctx.buffer(bid);
+                    const size_t n = (size_t) res;
+                    if (st.rh && st.pending_size() == 0) {
+                        ready_take = std::min(n, st.rlen);
+                        memcpy(st.rbuf, data, ready_take);
+                        st.pending.insert(st.pending.end(), data + ready_take, data + n);
+                        ready_h = std::move(st.rh);
+                        st.rh = nullptr;
+                    } else {
+                        st.pending.insert(st.pending.end(), data, data + n);
+                    }
+                }
+                // return the ring buffer before invoking the handler so a throw cannot leak it
                 ctx.give_back(bid);
             } else if (res == 0) {
                 if (!st.read_error) st.read_error = eof();
             } else if (res < 0 && res != -ENOBUFS && res != -ECANCELED) {
                 if (!st.read_error) st.read_error = sys_error(-res);
             }
+            if (ready_h)
+                ready_h({}, ready_take);
             if (!more) {
                 st.recv = nullptr;
                 const bool stopped = st.recv_cancelling;
@@ -161,6 +163,10 @@ namespace barch::uring {
         bool complete(context& ctx, int res, uint32_t) override {
             std::error_code ec;
             if (res < 0) {
+                if ((res == -EINTR || res == -EAGAIN) && !s->closed) {
+                    submit(ctx);
+                    return false;
+                }
                 ec = sys_error(-res);
             } else if (res == 0 && n > done) {
                 ec = sys_error(EPIPE);
@@ -179,8 +185,9 @@ namespace barch::uring {
         }
     };
 
-    bool context::wake_op::complete(context& ctx, int, uint32_t) {
-        if (!ctx.stopping_.load(std::memory_order_acquire))
+    bool context::wake_op::complete(context& ctx, int res, uint32_t) {
+        if (!ctx.stopping_.load(std::memory_order_acquire) && ctx.wake_fd_ >= 0
+            && (res >= 0 || res == -EINTR || res == -EAGAIN))
             ctx.arm_wake();
         return false;
     }
@@ -189,6 +196,8 @@ namespace barch::uring {
 
     context::context(unsigned entries) : entries_(entries) {
         wake_fd_ = eventfd(0, EFD_CLOEXEC);
+        if (wake_fd_ < 0)
+            wake_err_ = errno;
     }
 
     context::~context() {
@@ -200,6 +209,8 @@ namespace barch::uring {
     }
 
     void context::setup() {
+        if (wake_fd_ < 0)
+            throw std::system_error(sys_error(wake_err_ ? wake_err_ : EMFILE), "eventfd");
         int r = make_ring(ring_, entries_);
         if (r < 0)
             throw std::system_error(sys_error(-r), "io_uring_queue_init");
@@ -270,11 +281,21 @@ namespace barch::uring {
 
     io_uring_sqe* context::get_sqe() {
         auto* sqe = io_uring_get_sqe(&ring_);
-        while (!sqe) {
-            io_uring_submit(&ring_);
+        if (sqe) return sqe;
+        for (int tries = 0; tries < 4; ++tries) {
+            int r = io_uring_submit(&ring_);
+            if (r == -EINTR) continue;
             sqe = io_uring_get_sqe(&ring_);
+            if (sqe) return sqe;
+            if (r == -EBUSY || r == -EAGAIN || r == 0) {
+                reap();
+                sqe = io_uring_get_sqe(&ring_);
+                if (sqe) return sqe;
+            } else if (r < 0) {
+                throw std::system_error(sys_error(-r), "io_uring_submit");
+            }
         }
-        return sqe;
+        throw std::runtime_error("io_uring submission queue full");
     }
 
     void context::track(op* o) {
@@ -310,7 +331,7 @@ namespace barch::uring {
         }
         // the loop says it's going to sleep before it looks at the count, and this
         // counts before it looks at sleeping: one of the two sees the other
-        if (sleeping_.load(std::memory_order_seq_cst)) {
+        if (sleeping_.load(std::memory_order_seq_cst) && wake_fd_ >= 0) {
             uint64_t one = 1;
             [[maybe_unused]] auto w = ::write(wake_fd_, &one, sizeof(one));
         }
@@ -318,8 +339,10 @@ namespace barch::uring {
 
     void context::stop() {
         stopping_.store(true, std::memory_order_seq_cst);
-        uint64_t one = 1;
-        [[maybe_unused]] auto w = ::write(wake_fd_, &one, sizeof(one));
+        if (wake_fd_ >= 0) {
+            uint64_t one = 1;
+            [[maybe_unused]] auto w = ::write(wake_fd_, &one, sizeof(one));
+        }
     }
 
     void context::adopt(const std::shared_ptr<sock_state>& s) {
@@ -423,23 +446,31 @@ namespace barch::uring {
         struct done_t { void* ud; int res; uint32_t flags; };
         io_uring_cqe* cqes[256];
         done_t done[256];
+        struct flush_returned {
+            context& ctx;
+            ~flush_returned() {
+                if (ctx.returned_) {
+                    io_uring_buf_ring_advance(ctx.buf_ring_, (int) ctx.returned_);
+                    ctx.returned_ = 0;
+                }
+            }
+        };
         for (;;) {
             const unsigned n = io_uring_peek_batch_cqe(&ring_, cqes, 256);
             if (n == 0) break;
             for (unsigned i = 0; i < n; ++i)
                 done[i] = {io_uring_cqe_get_data(cqes[i]), cqes[i]->res, cqes[i]->flags};
             io_uring_cq_advance(&ring_, n);
-            for (unsigned i = 0; i < n; ++i) {
-                auto* o = static_cast<op*>(done[i].ud);
-                if (!o) continue;
-                if (o->complete(*this, done[i].res, done[i].flags) && o != &wake_) {
-                    untrack(o);
-                    delete o;
+            {
+                flush_returned flush{*this};
+                for (unsigned i = 0; i < n; ++i) {
+                    auto* o = static_cast<op*>(done[i].ud);
+                    if (!o) continue;
+                    if (o->complete(*this, done[i].res, done[i].flags) && o != &wake_) {
+                        untrack(o);
+                        delete o;
+                    }
                 }
-            }
-            if (returned_) {
-                io_uring_buf_ring_advance(buf_ring_, (int) returned_);
-                returned_ = 0;
             }
             if (n < 256) break;
         }
@@ -630,6 +661,11 @@ namespace barch::uring {
     void timer::async_wait(wait_handler h) {
         auto t = t_;
         auto f = [t, h = std::move(h)]() mutable {
+            if (t->h) {
+                auto old = std::move(t->h);
+                t->h = nullptr;
+                t->ctx.post([old = std::move(old)] { old(aborted()); });
+            }
             t->h = std::move(h);
             t->ctx.add_timer(t);
         };

@@ -832,7 +832,7 @@ struct rpc_caller : caller {
      * call(). The session's GET batch asks the same - TODO 851
      */
     [[nodiscard]] bool plain_space() const {
-        return ks && !tx_state->open && !valid_routes && !host && !ks->has_raft()
+        return ks && !ks->is_unloaded() && !tx_state->open && !valid_routes && !host && !ks->has_raft()
             && !ks->tx_used.load(std::memory_order_relaxed)
             && !ks->has_locks.load(std::memory_order_acquire)
             && !barch::cluster::any_bound() && !barch::functions::running_from_log();

@@ -170,7 +170,15 @@ namespace barch {
             guard.reset();
         }
         void run() {
-            io.run();
+            while (!io.stopped()) {
+                try {
+                    io.run();
+                } catch (const std::exception& e) {
+                    barch::err({"resp io exception:", e.what()});
+                } catch (...) {
+                    barch::err({"resp io unknown exception"});
+                }
+            }
         }
         void stop() {
             io.stop();
@@ -239,6 +247,8 @@ namespace barch {
         barch::mutex session_latch;
         bool use_ssl = false;
         bool use_uring = false;
+        bool is_v6 = false;
+        bool cleaned_up = false;
         typedef asio::local::stream_protocol uds;
         std::vector<std::shared_ptr<resp_session<tcp::socket>>> tcp_sessions BARCH_GUARDED_BY(session_latch);
         std::vector<std::shared_ptr<resp_session<uds::socket>>> uds_sessions BARCH_GUARDED_BY(session_latch);
@@ -415,14 +425,16 @@ namespace barch {
         }
 
         void stop() {
-            if ( num_started == 0) {
-                barch::err({"server not started"});
+            if (cleaned_up) {
                 return;
             }
+            cleaned_up = true;
             try {
-                accept.close();
+                if (accept.is_open())
+                    accept.close();
             }catch (std::exception& ) {}
             for (auto &proc: asio_resp_ios) {
+                if (!proc) continue;
                 try {
                     proc->stop();
                 }catch (std::exception& e) {
@@ -432,7 +444,7 @@ namespace barch {
             }
 #ifdef BARCH_URING
             for (auto& c : uring_resp_ios)
-                c->stop();
+                if (c) c->stop();
 #endif
             /*
              * The sockets' threads are stopped, so a worker waiting for one of them
@@ -489,10 +501,11 @@ namespace barch {
 #ifdef BARCH_URING
             uring_pool.stop();
 #endif
-            collector_control.signal(1);
-            collector_exit.wait();
-            if (session_collector.joinable())
+            if (session_collector.joinable()) {
+                collector_control.signal(1);
+                collector_exit.wait();
                 session_collector.join();
+            }
 
             /*
              * Let the sessions go here, with every io_context still alive and the
@@ -561,17 +574,17 @@ namespace barch {
         void handle_ssl(UnknT&) {
             err({"TLS on this socket type is not supported"});
         }
-        static void handle_assign(tcp::socket& socket, tcp::socket& endpoint) {
-            socket.assign(tcp::v4(),endpoint.release());
+        void handle_assign(tcp::socket& socket, tcp::socket& endpoint) const {
+            socket.assign(is_v6 ? tcp::v6() : tcp::v4(), endpoint.release());
             int flag = 1;
             setsockopt(socket.lowest_layer().native_handle(), IPPROTO_TCP, TCP_NODELAY, (const char*) &flag, sizeof(flag));
         }
-        static void handle_assign(asio::local::stream_protocol::socket& socket, asio::local::stream_protocol::socket& endpoint) {
+        void handle_assign(asio::local::stream_protocol::socket& socket, asio::local::stream_protocol::socket& endpoint) const {
             socket.assign(asio::local::stream_protocol(), endpoint.release());
         }
 
         template<typename UnkProto>
-        static void handle_assign(UnkProto::socket& , UnkProto::socket&) {
+        void handle_assign(UnkProto::socket& , UnkProto::socket&) const {
             err({"cannot assign unknown socket type"});
         }
 
@@ -708,7 +721,7 @@ namespace barch {
                     if constexpr (std::is_same_v<Proto, tcp> || std::is_same_v<Proto, uds>) {
                         if (use_uring) {
                             // off asio and onto a ring - TODO 1024
-                            constexpr int family = std::is_same_v<Proto, tcp> ? AF_INET : AF_UNIX;
+                            const int family = std::is_same_v<Proto, tcp> ? (is_v6 ? AF_INET6 : AF_INET) : AF_UNIX;
                             const int fd = endpoint.release();
                             if constexpr (std::is_same_v<Proto, tcp>) {
                                 int flag = 1;
@@ -837,8 +850,10 @@ namespace barch {
 #endif
         ,   ssl_context(asio::ssl::context::tlsv13)
         ,   use_ssl(ssl) {
-
-            start_session_collector();
+            if constexpr (std::is_same_v<Proto, tcp>) {
+                is_v6 = ep.address().is_v6();
+            }
+            // load TLS files before starting any threads so a bad path throws cleanly
             if (use_ssl) {
                 ssl_context.set_options(
                 asio::ssl::context::default_workarounds
@@ -852,78 +867,109 @@ namespace barch {
                 ssl_context.use_tmp_dh_file(get_tls_tmp_dh_file());
             }
 
-            /*
-             * Everything a connection needs is built here, on this thread, before
-             * any thread that reads it exists.
-             *
-             * The accept threads used to be started first, while asio_resp_ios was
-             * still empty, and a connection landing in that window reached
-             * get_asio_unit(). Three ways for that to end, all of them bad: before
-             * the resize the vector is empty and `% asio_resp_ios.size()` is a
-             * divide by zero; during the resize the read walks a buffer that is
-             * being reallocated; after it, the slot is an empty shared_ptr and
-             * process_data dereferences it as `unit->io`. The barrier below did not
-             * help, because `++num_started` was counted before the slot it counts
-             * was written, so it could fall through with slots still empty.
-             *
-             * Filling the vector before creating any reader takes the whole
-             * question away - constructing a thread happens-after everything the
-             * constructing thread did, so get_asio_unit needs no synchronisation of
-             * its own. See TODO 197.
-             */
-            num_started = 0;
+            try {
+                start_session_collector();
+
+                /*
+                 * Everything a connection needs is built here, on this thread, before
+                 * any thread that reads it exists.
+                 *
+                 * The accept threads used to be started first, while asio_resp_ios was
+                 * still empty, and a connection landing in that window reached
+                 * get_asio_unit(). Three ways for that to end, all of them bad: before
+                 * the resize the vector is empty and `% asio_resp_ios.size()` is a
+                 * divide by zero; during the resize the read walks a buffer that is
+                 * being reallocated; after it, the slot is an empty shared_ptr and
+                 * process_data dereferences it as `unit->io`. The barrier below did not
+                 * help, because `++num_started` was counted before the slot it counts
+                 * was written, so it could fall through with slots still empty.
+                 *
+                 * Filling the vector before creating any reader takes the whole
+                 * question away - constructing a thread happens-after everything the
+                 * constructing thread did, so get_asio_unit needs no synchronisation of
+                 * its own. See TODO 197.
+                 */
+                num_started = 0;
 #ifdef BARCH_URING
-            start_uring();
+                start_uring();
 #endif
-            barch::log({"resp pool size",asio_resp_pool.size()});
-            asio_resp_ios.resize(asio_resp_pool.size());
-            for (auto &unit : asio_resp_ios) {
-                unit = std::make_shared<asio_work_unit>();
-            }
-            // run() never returns, so the count has to be taken before it
-            asio_resp_pool.start([this](size_t tid) -> void {
-                ++num_started;
-                asio_resp_ios[tid]->run();
-            });
-            while (num_started != asio_resp_pool.size()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-
-            // workers before accepts: a session posts its asynchronous batches there
-            work_pool.start([this](size_t tid) -> void{
-                workers.run();
-                barch::log({"worker stopped using thread",tid});
-            });
-            raft_pool.start([this](size_t) -> void{
-                raft_workers.run();
-            });
-
-            /*
-             * Accepting comes last. start_accept() only arms the handler on `io`;
-             * nothing completes until a pool thread calls io.run(), so this is the
-             * line that opens the server to traffic and everything above it is
-             * ready by the time it runs.
-             */
-            start_accept();
-            /*
-             * addr and prot_name are worked out here and captured by value. `ep`
-             * is a by-value constructor parameter, so it lives on the stack frame
-             * of whichever thread called the constructor - capturing it by
-             * reference left the accept threads reading that frame long after it
-             * had returned and been reused by the next call on that thread. See
-             * TODO 214.
-             */
-            auto accept_addr = address_off(ep);
-            auto accept_proto = proto_name(ep);
-            pool.start([this,addr = accept_addr,prot_name = accept_proto](size_t tid) -> void{
-                asio::dispatch(io ,[this,tid,addr,prot_name]() {
-                    log({use_ssl ? "TLS/SSL":prot_name,"connections accepted on",addr,"using thread",tid});
+                barch::log({"resp pool size",asio_resp_pool.size()});
+                asio_resp_ios.resize(asio_resp_pool.size());
+                for (auto &unit : asio_resp_ios) {
+                    unit = std::make_shared<asio_work_unit>();
+                }
+                // run() never returns, so the count has to be taken before it
+                asio_resp_pool.start([this](size_t tid) -> void {
+                    ++num_started;
+                    asio_resp_ios[tid]->run();
                 });
-                io.run();
-                log({prot_name,"server stopped on", addr,"using thread",tid});
-            });
+                while (num_started != asio_resp_pool.size()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
 
-            started = true;
+                // workers before accepts: a session posts its asynchronous batches there
+                work_pool.start([this](size_t tid) -> void{
+                    while (!workers.stopped()) {
+                        try {
+                            workers.run();
+                        } catch (const std::exception& e) {
+                            barch::err({"worker exception on thread", tid, e.what()});
+                        } catch (...) {
+                            barch::err({"worker unknown exception on thread", tid});
+                        }
+                    }
+                    barch::log({"worker stopped using thread",tid});
+                });
+                raft_pool.start([this](size_t tid) -> void{
+                    while (!raft_workers.stopped()) {
+                        try {
+                            raft_workers.run();
+                        } catch (const std::exception& e) {
+                            barch::err({"raft worker exception on thread", tid, e.what()});
+                        } catch (...) {
+                            barch::err({"raft worker unknown exception on thread", tid});
+                        }
+                    }
+                });
+
+                /*
+                 * Accepting comes last. start_accept() only arms the handler on `io`;
+                 * nothing completes until a pool thread calls io.run(), so this is the
+                 * line that opens the server to traffic and everything above it is
+                 * ready by the time it runs.
+                 */
+                start_accept();
+                /*
+                 * addr and prot_name are worked out here and captured by value. `ep`
+                 * is a by-value constructor parameter, so it lives on the stack frame
+                 * of whichever thread called the constructor - capturing it by
+                 * reference left the accept threads reading that frame long after it
+                 * had returned and been reused by the next call on that thread. See
+                 * TODO 214.
+                 */
+                auto accept_addr = address_off(ep);
+                auto accept_proto = proto_name(ep);
+                pool.start([this,addr = accept_addr,prot_name = accept_proto](size_t tid) -> void{
+                    asio::dispatch(io ,[this,tid,addr,prot_name]() {
+                        log({use_ssl ? "TLS/SSL":prot_name,"connections accepted on",addr,"using thread",tid});
+                    });
+                    while (!io.stopped()) {
+                        try {
+                            io.run();
+                        } catch (const std::exception& e) {
+                            barch::err({"accept io exception on thread", tid, e.what()});
+                        } catch (...) {
+                            barch::err({"accept io unknown exception on thread", tid});
+                        }
+                    }
+                    log({prot_name,"server stopped on", addr,"using thread",tid});
+                });
+
+                started = true;
+            } catch (...) {
+                stop();
+                throw;
+            }
         }
         ~server_context() {
             std::lock_guard f(srv_mut());
@@ -1137,14 +1183,12 @@ namespace barch {
             template<typename OC>
             void do_connect(asio::local::stream_protocol::socket & sock, OC&& once_connected) {
                 typename Proto::endpoint ep(host);
-                try {
-                    sock.connect(ep);
-                    std::error_code ec{};
-                    once_connected(ec,ep);
-                }catch (std::exception& e) {
-                    barch::err({"error connecting to[",host,"]",e.what()});
+                std::error_code ec{};
+                sock.connect(ep, ec);
+                if (ec) {
+                    barch::err({"error connecting to[",host,"]",ec.message()});
                 }
-
+                once_connected(ec, ep);
             }
 
             template<typename ResultT,typename ParamT>
@@ -1496,18 +1540,18 @@ namespace barch {
                 // PUBLISH and REPLNODE can both be first, and only one id may be made
                 static std::mutex making;
                 std::lock_guard made(making);
-                const char* file = "repl_node.id";
+                const std::string file = barch::data_path("repl_node.id");
                 std::string id;
                 if (std::ifstream in(file); in && (in >> id) && id.size() == 16
                     && id.find_first_not_of("0123456789abcdef") == std::string::npos)
                     return id;
                 id = make_origin();
-                const std::string tmp = std::string(file) + ".tmp";
+                const std::string tmp = file + ".tmp";
                 {
                     std::ofstream out(tmp, std::ios::trunc);
                     out << id << '\n';
                 }
-                if (!arena::sync_file(tmp) || barch::replace_file(tmp.c_str(), file) != 0
+                if (!arena::sync_file(tmp) || barch::replace_file(tmp.c_str(), file.c_str()) != 0
                     || !arena::sync_dir_of(file))
                     barch::err({"could not keep this node's replication id in", file,
                                 "- a restart will look like another primary to its replicas"});

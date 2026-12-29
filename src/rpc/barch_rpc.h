@@ -11,6 +11,7 @@
 #include "../art/iterator.h"
 #include "netstat.h"
 #include "shard.h"
+#include "constants.h"
 
 enum {
     cmd_ping = 1,
@@ -48,20 +49,62 @@ namespace barch {
     }
 
     template<typename T>
-    void push_size_t(heap::vector<uint8_t>& buffer,T s) {
+    void push_size_t(heap::vector<uint8_t>& buffer, T s) {
+        static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
         uint8_t tb[sizeof(T)];
-        T size = htonl(s);
-        memcpy(tb, &size, sizeof(T));
+        if constexpr (sizeof(T) == 1) {
+            memcpy(tb, &s, 1);
+        } else if constexpr (sizeof(T) == 2) {
+            uint16_t u = 0;
+            memcpy(&u, &s, 2);
+            tb[0] = (uint8_t)(u >> 8);
+            tb[1] = (uint8_t)u;
+        } else if constexpr (sizeof(T) == 4) {
+            uint32_t u = 0;
+            memcpy(&u, &s, 4);
+            tb[0] = (uint8_t)(u >> 24);
+            tb[1] = (uint8_t)(u >> 16);
+            tb[2] = (uint8_t)(u >> 8);
+            tb[3] = (uint8_t)u;
+        } else {
+            uint64_t u = 0;
+            memcpy(&u, &s, 8);
+            tb[0] = (uint8_t)(u >> 56);
+            tb[1] = (uint8_t)(u >> 48);
+            tb[2] = (uint8_t)(u >> 40);
+            tb[3] = (uint8_t)(u >> 32);
+            tb[4] = (uint8_t)(u >> 24);
+            tb[5] = (uint8_t)(u >> 16);
+            tb[6] = (uint8_t)(u >> 8);
+            tb[7] = (uint8_t)u;
+        }
         buffer.insert(buffer.end(), tb, tb + sizeof(T));
     }
     template<typename T>
     T get_size_t(size_t at, const heap::vector<uint8_t>& buffer) {
-        if (sizeof(T) > buffer.size()-at) {
+        static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
+        if (at > buffer.size() || sizeof(T) > buffer.size() - at) {
             throw_exception<std::runtime_error>("invalid size");
         }
-        T size = 0;
-        memcpy(&size, buffer.data()+at, sizeof(T));
-        return ntohl(size);
+        const uint8_t* p = buffer.data() + at;
+        T out{};
+        if constexpr (sizeof(T) == 1) {
+            memcpy(&out, p, 1);
+        } else if constexpr (sizeof(T) == 2) {
+            uint16_t u = (uint16_t(p[0]) << 8) | uint16_t(p[1]);
+            memcpy(&out, &u, 2);
+        } else if constexpr (sizeof(T) == 4) {
+            uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16)
+                       | (uint32_t(p[2]) << 8)  | uint32_t(p[3]);
+            memcpy(&out, &u, 4);
+        } else {
+            uint64_t u = (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48)
+                       | (uint64_t(p[2]) << 40) | (uint64_t(p[3]) << 32)
+                       | (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16)
+                       | (uint64_t(p[6]) << 8)  | uint64_t(p[7]);
+            memcpy(&out, &u, 8);
+        }
+        return out;
     }
     template<typename TBF>
     void timeout(TBF&& check, int max_to = 1000) {
@@ -77,7 +120,7 @@ namespace barch {
             push_size_t<uint64_t>(buffer, options.get_expiry());
     }
     inline std::pair<art::key_options,size_t> get_options(size_t at, const heap::vector<uint8_t>& buffer) {
-        if (buffer.size() <= at+sizeof(uint64_t) + 1) {
+        if (at >= buffer.size()) {
             throw_exception<std::runtime_error>("invalid size");
         }
         art::key_options r;
@@ -90,11 +133,12 @@ namespace barch {
     }
     inline std::pair<art::value_type,size_t> get_value(size_t at, const heap::vector<uint8_t>& buffer) {
         auto size = get_size_t<uint32_t>(at, buffer);
-        if (at + sizeof(uint32_t) + size + 1 > buffer.size()) {
+        const size_t body = at + sizeof(uint32_t);
+        if (body >= buffer.size() || size > buffer.size() - body - 1) {
             throw_exception<std::runtime_error>("invalid size");
         }
-        art::value_type r = {buffer.data() + at + sizeof(uint32_t),size};
-        return {r, at+sizeof(size)+size + 1};
+        art::value_type r = {buffer.data() + body, size};
+        return {r, body + size + 1};
     }
 
     inline void push_value(heap::vector<uint8_t>& buffer, art::value_type v) {
@@ -167,7 +211,7 @@ namespace barch {
                 if (at + sizeof(uint64_t) > bsize) {
                     throw_exception<std::runtime_error>("invalid at");
                 }
-                return  {get_size_t<uint64_t>(at, buffer),at+sizeof(int64_t)};
+                return  {get_size_t<uint64_t>(at, buffer),at+sizeof(uint64_t)};
             case var_double:
                 if (at + sizeof(double) > bsize) {
                     throw_exception<std::runtime_error>("invalid at");
@@ -191,7 +235,7 @@ namespace barch {
     bool recv_buffer(Stream& stream, heap::vector<uint8_t>& buffer) {
         uint32_t buffers_size = 0;
         readp(stream,buffers_size);
-        if (buffers_size == 0) {
+        if (buffers_size == 0 || buffers_size > rpc_max_param_buffer_size) {
             return false;
         }
         buffer.clear();
@@ -276,7 +320,7 @@ namespace barch {
         }
         bool write(const uint8_t* data, size_t size) {
             async_write_to( s, asio::buffer(data, size), error);
-            return run_to(io, s, get_rpc_connect_to_s()) && !error;
+            return run_to(io, s, get_rpc_write_to_s()) && !error;
         }
         bool write(const char* data, size_t size) override {
             async_write_to( s, asio::buffer(data, size), error);

@@ -279,28 +279,36 @@ try:
     rebuilding, gnum, _ = trigger_rebuild_held(SPACE, SPACE)
     check(rebuilding is not None, "leader entered rebuild and held at rebuild_copy")
     if rebuilding is not None:
-        new_leader = group_leader(SPACE, SPACE, [n for n in nodes if n is not rebuilding])
+        others = [n for n in nodes if n is not rebuilding]
+        # Leadership may be mid-handoff right as `rebuilding` hits rebuild_copy.hold;
+        # wait for one of the remaining two nodes to lead, and always disarm the hold
+        # so Section 2 never runs with a node permanently frozen - TODO 1263.
+        wait_for(30, lambda: group_leader(SPACE, SPACE, others) is not None)
+        new_leader = group_leader(SPACE, SPACE, others)
         check(new_leader is not None, "another node leads orders while it rebuilds")
-        if new_leader is not None:
-            new_leader.stop()
+        try:
+            if new_leader is not None:
+                new_leader.stop()
+                disarm(rebuilding, "rebuild_copy", "hold")
+                check(wait_for(30, lambda: ("rebuild of group %d failed" % gnum) in open(rebuilding.dir + ".log").read()),
+                      "rebuild logged the copy failure")
+                digest_err = ""
+                try:
+                    rebuilding.client().execute_command("CLUSTER", "DIGEST", SPACE)
+                except redis.ResponseError as e:
+                    digest_err = str(e)
+                check("being rebuilt" in digest_err or "isn't running" in digest_err or "TRYAGAIN" in digest_err,
+                      "CLUSTER DIGEST refuses the node after failed rebuild (%s)" % digest_err)
+                new_leader.start()
+                check(wait_for(60, lambda: leader_of(nodes, SPACE) is not None and all(
+                    "stopped" not in n.group_line(SPACE) and "members 3" in n.group_line(SPACE) for n in nodes)),
+                    "rebuild retried and restarted the group once a leader returned")
+                check(wait_for(60, lambda: len(set(n.digest(SPACE)[0] for n in nodes)) == 1),
+                      "all three members converged to identical digests")
+                missing = sum(1 for i in range(30) if get_following(SPACE, "init-%d" % i) != "v%d" % i)
+                check(missing == 0, "all initial keys survived the failed rebuild (%d missing)" % missing)
+        finally:
             disarm(rebuilding, "rebuild_copy", "hold")
-            check(wait_for(30, lambda: ("rebuild of group %d failed" % gnum) in open(rebuilding.dir + ".log").read()),
-                  "rebuild logged the copy failure")
-            digest_err = ""
-            try:
-                rebuilding.client().execute_command("CLUSTER", "DIGEST", SPACE)
-            except redis.ResponseError as e:
-                digest_err = str(e)
-            check("being rebuilt" in digest_err or "isn't running" in digest_err or "TRYAGAIN" in digest_err,
-                  "CLUSTER DIGEST refuses the node after failed rebuild (%s)" % digest_err)
-            new_leader.start()
-            check(wait_for(60, lambda: leader_of(nodes, SPACE) is not None and all(
-                "stopped" not in n.group_line(SPACE) and "members 3" in n.group_line(SPACE) for n in nodes)),
-                "rebuild retried and restarted the group once a leader returned")
-            check(wait_for(60, lambda: len(set(n.digest(SPACE)[0] for n in nodes)) == 1),
-                  "all three members converged to identical digests")
-            missing = sum(1 for i in range(30) if get_following(SPACE, "init-%d" % i) != "v%d" % i)
-            check(missing == 0, "all initial keys survived the failed rebuild (%d missing)" % missing)
 
     # ---- 2. TODO 1160: paused follower installs snapshot across a split ----
     print("TODO 1160: snapshot across a split updates [from, to) and joins new group")

@@ -54952,3 +54952,16 @@ sent only the rejected `$7000000\r\n` header in `test/respprotoerrclosetest.py` 
 Test: `ci/thread_safety.sh`, `test/rpcaudittest.py` (both `io_uring` and ASIO),
 `test/respoversizetest.py`, `test/respprotoerrclosetest.py`, and `TestMemoryRounds` all
 passed.
+
+## 1207. Fix `TestClusterAudit` leadership handoff race leaving `rebuild_copy.hold` armed [29-12-2026]
+TODO 1263. `TestClusterAudit` timed out at 600 s on both Cluster ASan+UBSan (`930b5a9`)
+and Cluster TSan (`af0f2c4`). Node logs showed `n3` handing group 1 leadership back to
+`n1` 43 ms before `n1` entered `rebuild_copy.hold`, leaving no leader among the other
+two nodes for ~588 ms until `n2` won election. Section 1 called `group_leader()` once
+without `wait_for`, got `None`, skipped `if new_leader is not None:`, and never disarmed
+`rebuild_copy.hold` — leaving `n1` permanently frozen through Section 2.
+
+Updated `test/clusteraudittest.py` to wait up to 30 s for `group_leader()` among the
+other two nodes and to always disarm `rebuild_copy.hold` in a `finally:` block.
+
+Test: `test/clusteraudittest.py` passed all sections locally under ASan+UBSan in 42 s.

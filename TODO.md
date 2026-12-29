@@ -4763,3 +4763,5 @@
 1261. [Done] Drove send and receive concurrently with `select` in `respprotoerrclosetest.py`, `respoversizetest.py`, and `rpcaudittest.py` to fix Coverage `TimeoutError` and Windows TCP RST reply loss [29-12-2026] Nr 1205 930b5a9
 
 1262. [Done] Fixed Windows `TestRespProtoErrClose` TCP RST reply loss (`shutdown_send` + header-only oversized request) and Fedora `TestMemoryRounds` `barch_work_bytes` drain race [29-12-2026] Nr 1206 af0f2c4
+
+1263. [Done] Waited for `new_leader` with `wait_for(30, ...)` and always disarmed `rebuild_copy.hold` in `finally:` in `test/clusteraudittest.py` [29-12-2026] Nr 1207 af0f2c4

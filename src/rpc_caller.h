@@ -1946,12 +1946,15 @@ struct rpc_caller : caller {
         lock_mode = lock_wait::park;
         set_kspace(was);
         if (!lock_busy) {
+            // If a parked tx command errored before re-taking its lock (e.g. TXABORTED
+            // from tx_before), drop its stale wait entry and wake queued readers - TODO 1245.
+            if (p->in_tx && !errors.empty() && tx_state && tx_state->locks)
+                barch::tx_lock_wake(p->space, tx_state->locks->stop_waiting(tx_state->id));
             // call_unblock wakes one waiter at a time; pass the wake on when this
             // command did not keep an exclusive lock on p->key (plain write, shared
             // read, deadlock, or error) so queued readers/waiters do not stall - TODO 1205.
             if (!timed_out) {
-                const bool shared_read = p->name == "GET" || p->name == "MGET" || p->name == "EXISTS"
-                                         || p->name == "STRLEN" || barch::tx_walks(p->name);
+                const bool shared_read = barch::tx_lock_is_shared_read(p->name, p->args);
                 if (!p->in_tx || !errors.empty() || !tx_state->open || shared_read)
                     barch::tx_lock_wake(p->space, {p->key});
             }

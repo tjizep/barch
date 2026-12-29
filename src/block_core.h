@@ -39,11 +39,14 @@ namespace barch::block_core {
     }
 
     /*
-     * A key a write finds by its name. A key that starts with \x01 is the server's own:
-     * CALLF's wake key, which its job wakes through a pointer it kept.
+     * A key a write finds by its name, or a key lock wake that goes with the space.
+     * CALLF's wake key (`\x01function.wake.*`) is woken by pointer when its job ends
+     * and still parks again while its job holds the session's state.
      */
     inline bool by_name(std::string_view key) {
-        return key.empty() || key[0] != '\x01';
+        if (key.empty() || key[0] != '\x01')
+            return true;
+        return key.rfind("\x01txlock:", 0) == 0;
     }
 
     /** what a woken session does once its handler ran */

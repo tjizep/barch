@@ -4717,6 +4717,25 @@
 
 1242. [Done] Cap armed blocking timeouts in `park::plan_timer()` to prevent `int64_t` and `steady_clock` nanosecond overflow [29-12-2026] Nr 1186 e888c48
 
+1243. [Done] `block_core::by_name()` returned false for `"\x01txlock:"` keys, ignoring `DROP` / `UNLOAD` for parked pessimistic waiters [29-12-2026] Nr 1187 6df0a17
+
+1244. [Done] `tx_locks::release()` cleared `span_blocked` unconditionally while other spans still held locks, losing wakes [29-12-2026] Nr 1188 6df0a17
+
+1245. [Done] Stale `waits[owner]` leaked on non-parking timeout in `tx_locks` and on `TXABORTED` in `rpc_caller::lock_woken()` [29-12-2026] Nr 1189 6df0a17
+
+1246. [Done] Parked read-only `GRAPH` commands did not pass wakes to queued `GRAPH` readers in `rpc_caller::lock_woken()` [29-12-2026] Nr 1190 6df0a17
+
+1247. [Done] `BEGINTX` set `tx->open = true` before allocating `reads` and incrementing `statistics::tx_live` [29-12-2026] Nr 1191 6df0a17
+
+1248. [Done] `LOCK` / `UNLOCK` / `LOCKINFO` overflowed `now + ttl`, allowed non-space whitespace in `owner`, and accepted trailing garbage in `ttl` [29-12-2026] Nr 1192 6df0a17
+
+1249. [Done] `debuggable_server_lock` upgrade paths could self-deadlock, leak `upgrade_write_mtx` on timeout, return unlocked in `upgrade_to_write()`, and lacked TSan annotations [29-12-2026] Nr 1193 6df0a17
+
+1250. [Done] `ks_two` skipped locking `b` when two distinct `key_space` instances shared a canonical name [29-12-2026] Nr 1194 6df0a17
+
+1251. [Done] `tx_versions::layer_shard()` bypassed `tx_overlay_pool_bytes` when returning an unused spare shard [29-12-2026] Nr 1195 6df0a17
+
+
 
 
 

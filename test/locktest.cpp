@@ -357,9 +357,39 @@ void test_upgrade_from_shared() {
     r.join();
 }
 
+void test_upgrade_from_shared_timeout_does_not_leak_mutex() {
+    // Another reader keeps the lock busy so draining readers times out.
+    // The failed upgrade from 'R' must unlock upgrade_write_mtx and restore 'R'
+    // so unlocking shared allows a subsequent writer to acquire the lock - TODO 1249.
+    debuggable_server_lock lk;
+    lk.lock_shared();
+    std::atomic<bool> r2_in{false};
+    std::atomic<bool> r2_release{false};
+    std::thread r2([&] {
+        lk.lock_shared();
+        r2_in.store(true, std::memory_order_release);
+        while (!r2_release.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lk.unlock_shared();
+    });
+    while (!r2_in.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    expect(!lk.try_upgrade_to_write_for(std::chrono::milliseconds(20)),
+           "upgrade from shared times out while another reader holds the lock");
+    lk.unlock_shared();
+    r2_release.store(true, std::memory_order_release);
+    r2.join();
+
+    // If upgrade_write_mtx had leaked, this writer lock would time out.
+    expect(lk.try_lock_for(std::chrono::milliseconds(100)),
+           "writer acquires lock after failed shared upgrade (no leaked mutex)");
+    lk.unlock();
+}
+
 void test_upgrade_from_shared_does_not_deadlock_with_writer() {
-    // unique already waiting to drain us: try_upgrade must fail, not wait
-    // on the mutex we are keeping busy as a reader.
+    // unique already waiting to drain us: try_upgrade must fail immediately, not
+    // wait on the mutex we are keeping busy as a reader.
     debuggable_server_lock lk;
     lk.lock_shared();
     std::atomic<bool> writer_in{false};
@@ -369,8 +399,11 @@ void test_upgrade_from_shared_does_not_deadlock_with_writer() {
         lk.unlock();
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    expect(!lk.try_upgrade_to_write_for(std::chrono::milliseconds(20)),
-           "upgrade from shared fails while a unique waiter holds the mutex");
+    auto t0 = std::chrono::steady_clock::now();
+    expect(!lk.try_upgrade_to_write_for(std::chrono::seconds(2)),
+           "upgrade from shared fails immediately while a unique waiter holds the mutex");
+    expect(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500),
+           "upgrade from shared returned without waiting out the 2s timeout");
     expect(!writer_in.load(), "unique still waiting on our reader");
     lk.unlock_shared();
     w.join();
@@ -425,6 +458,7 @@ int main() {
     test_writer_blocked_during_upgradable();
     test_upgrade_to_write_excludes_readers();
     test_upgrade_from_shared();
+    test_upgrade_from_shared_timeout_does_not_leak_mutex();
     test_upgrade_from_shared_does_not_deadlock_with_writer();
 #ifdef BARCH_LOCK_DEBUG
     test_snapshot();

@@ -904,6 +904,14 @@ namespace barch {
         s->since = now;
     }
 
+    bool tx_lock_is_shared_read(const std::string& name, const std::vector<std::string>& args) {
+        if (name == "GET" || name == "MGET" || name == "EXISTS" || name == "STRLEN" || tx_walks(name))
+            return true;
+        if (name == "GRAPH" && args.size() >= 2)
+            return !graph::writes(upper(args[1]));
+        return false;
+    }
+
     namespace {
         /*
          * XXH64 - TODO 910. FNV-1a took a byte at a time, so the hash of a 128 KiB value

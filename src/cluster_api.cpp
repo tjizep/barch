@@ -884,15 +884,31 @@ extern "C" {
         auto overlay = barch::key_space::make_overlay(space, why);
         if (!overlay)
             return call.push_error(("ERR " + why).c_str());
-        tx->open = true;
-        tx->by_run = tx->run_next;
-        tx->run_next = false;
-        tx->failed.clear();
-        tx->began = std::chrono::steady_clock::now();
-        tx->id = tx_id();
-        tx->space = space;
-        tx->overlay = overlay;
-        tx->reads = std::make_shared<barch::tx_overlay_reads>(overlay);
+        // Prepare all state in locals so an allocation throw cannot leave
+        // tx->open == true with null reads or underflow statistics::tx_live - TODO 1247.
+        const auto began = std::chrono::steady_clock::now();
+        const std::string id = tx_id();
+        std::shared_ptr<barch::tx_overlay_reads> reads;
+        std::shared_ptr<barch::tx_locks> locks;
+        std::shared_ptr<barch::tx_versions> versions;
+        uint64_t snapshot = 0;
+        struct begin_rollback {
+            barch::key_space_ptr& overlay;
+            std::shared_ptr<barch::tx_overlay_reads>& reads;
+            std::shared_ptr<barch::tx_versions>& versions;
+            uint64_t& snapshot;
+            bool committed{false};
+            ~begin_rollback() {
+                if (committed)
+                    return;
+                reads.reset();
+                if (overlay)
+                    barch::key_space::give_back(std::move(overlay));
+                if (versions && snapshot)
+                    versions->end(snapshot);
+            }
+        } guard{overlay, reads, versions, snapshot};
+        reads = std::make_shared<barch::tx_overlay_reads>(overlay);
         /*
          * A snapshot of the space, which its reads are answered as of - TODO 701. In a Raft
          * space it's this node's: what it has applied, whose before-images it keeps as it
@@ -905,12 +921,9 @@ extern "C" {
          * as it is until the transaction ends, and a snapshot would only be older.
          */
         if (pessimistic) {
-            tx->pessimistic = true;
-            tx->locks = space->locks_for_tx();
+            locks = space->locks_for_tx();
         } else {
-            tx->versions = space->versions_for_tx(space);
-        }
-        if (!pessimistic) {
+            versions = space->versions_for_tx(space);
             std::shared_lock whole(space->tx_gate);
             if (space->tx_partial.load() > 0) {
                 const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -923,23 +936,42 @@ extern "C" {
                     whole.lock();
                 }
             }
-            if (space->tx_partial.load() > 0) {
-                tx->open = false;
-                tx->by_run = false;
-                tx->overlay.reset();
-                tx->reads.reset();
-                tx->space.reset();
-                tx->versions.reset();
-                barch::key_space::give_back(std::move(overlay));
+            if (space->tx_partial.load() > 0)
                 return call.push_error("TRYAGAIN a transaction is landing in this space's groups");
-            }
-            tx->snapshot = tx->versions->begin();
+            snapshot = versions->begin();
+            reads->versions = versions;
+            reads->snapshot = snapshot;
+            reads->clears_at = versions->clears_now();
         }
-        if (tx->versions) {
-            tx->reads->versions = tx->versions;
-            tx->reads->snapshot = tx->snapshot;
-            tx->reads->clears_at = tx->versions->clears_now();
+        // listed in INFO transactions until it ends - TODO 720
+        auto st = std::make_shared<barch::tx_status>();
+        {
+            // no other thread has it yet, but every field is under m
+            barch::lock_guard l(st->m);
+            st->id = id;
+            st->space = space->get_canonical_name();
+            st->who = tx->who.empty() ? "unknown" : tx->who;
+            st->began = began;
+            st->since = began;
         }
+        barch::tx_list(st);
+        guard.committed = true;
+        tx->open = true;
+        tx->by_run = tx->run_next;
+        tx->run_next = false;
+        tx->failed.clear();
+        tx->began = began;
+        tx->id = id;
+        tx->space = space;
+        tx->overlay = std::move(overlay);
+        tx->reads = std::move(reads);
+        tx->pessimistic = pessimistic;
+        tx->locks = std::move(locks);
+        tx->versions = std::move(versions);
+        tx->snapshot = snapshot;
+        tx->status = std::move(st);
+        ++statistics::tx_live;
+        ++statistics::tx_begins;
         // test knob, TODO 758: a slow BEGINTX, so a function's deadline runs out just
         // after it opens the transaction
         static const long begin_pause_ms = [] {
@@ -948,23 +980,6 @@ extern "C" {
         }();
         if (begin_pause_ms > 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(begin_pause_ms));
-        // listed in INFO transactions until it ends - TODO 720
-        {
-            auto st = std::make_shared<barch::tx_status>();
-            {
-                // no other thread has it yet, but every field is under m
-                barch::lock_guard l(st->m);
-                st->id = tx->id;
-                st->space = space->get_canonical_name();
-                st->who = tx->who.empty() ? "unknown" : tx->who;
-                st->began = tx->began;
-                st->since = tx->began;
-            }
-            tx->status = st;
-            barch::tx_list(st);
-        }
-        ++statistics::tx_live;
-        ++statistics::tx_begins;
         return call.push_simple("OK");
     }
 

@@ -85,6 +85,21 @@ try:
     except redis.ResponseError as e:
         check("Raft" in str(e), "LOCK in a space without Raft is refused")
 
+    for bad_owner, label in [("al\tice", "tab"), ("al\nice", "newline"), ("al ice", "space")]:
+        try:
+            c.execute_command("LOCK", "badown", bad_owner, "60000")
+            check(False, "LOCK rejects owner with %s" % label)
+        except redis.ResponseError:
+            check(True, "LOCK rejects owner with %s" % label)
+    for bad_ttl, label in [("100abc", "trailing garbage"), ("9223372036854775807", "int64 overflow")]:
+        try:
+            c.execute_command("LOCK", "badttl", "alice", bad_ttl)
+            check(False, "LOCK rejects ttl with %s" % label)
+        except redis.ResponseError:
+            check(True, "LOCK rejects ttl with %s" % label)
+    check(c.execute_command("LOCKINFO", "badown") is None and c.execute_command("LOCKINFO", "badttl") is None,
+          "rejected LOCK arguments leave no lock")
+
     print("a lock whose time is up")
     check(c.execute_command("LOCK", "b", "alice", "300") > 0, "alice takes it for 300ms")
     check(c.execute_command("LOCK", "b", "bob", "60000") == 0, "bob can't yet")

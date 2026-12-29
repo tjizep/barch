@@ -351,6 +351,8 @@ namespace barch {
     void tx_lock_recheck(const key_space_ptr& ks, const std::string& owner, const std::string& key);
     /** INFO transactions for a parked one: waiting on `busy`, or null when it's woken */
     void tx_lock_waiting(tx_status* s, const std::string& command, const tx_lock_busy* busy);
+    /** true when a pessimistic tx command only takes shared locks (including read-only GRAPH) */
+    bool tx_lock_is_shared_read(const std::string& name, const std::vector<std::string>& args);
 
     /** the commands a transaction takes: they run on its overlay */
     bool tx_takes(const std::string& name);

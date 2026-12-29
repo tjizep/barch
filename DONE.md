@@ -54656,3 +54656,128 @@ or above it (or where `now + wait` would overflow `int64_t`) as waiting forever.
 Test: added unit checks in `test/parkcoretest.cpp` and live `BLPOP k 10000000000`
 regression test in `test/rpcaudittest.py` (section 8); both passed alongside
 `test/popparktest.py`.
+
+## 1187. Refuse parked pessimistic key-lock waiters on `KSPACE DROP` / `UNLOAD` [29-12-2026]
+TODO 1243. `tx_lock_wake_key()` prefixes parked key-lock keys with `"\x01txlock:"`.
+`block_core::by_name()` returned false for every key starting with `'\x01'`, treating
+pessimistic lock parks like `CALLF` wake keys (`"\x01function.wake."`). On `DROP` or
+`UNLOAD`, `block_core::after()` returned `park_again` instead of `refuse`, keeping
+parked transactions stuck until timeout and making the TODO 1205 wait-state cleanup in
+`rpc_caller.h` unreachable.
+
+Updated `block_core::by_name()` in `src/block_core.h` to return true for `"\x01txlock:"`
+keys while still returning false for other `'\x01'` wake keys.
+
+Test: added unit assertions in `test/blocktest.cpp` and a live `KSPACE DROP` test in
+`test/txlocksaudittest.py` (section 1). Both `blocktest`, `txlocksaudittest.py`,
+`txaudittest.py`, `blockspacetest.py`, and `usedroptest.py` passed.
+
+## 1188. Preserve `span_blocked` entries still covered by other spans in `tx_locks::release()` [29-12-2026]
+TODO 1244. When a transaction holding spans released its locks, `tx_locks::release()`
+moved every key in `span_blocked` into `wake` and cleared `span_blocked` unconditionally.
+If another transaction still held an overlapping span, or if a disjoint span released,
+queued waiters could lose their wake when the last covering span released.
+
+Updated `tx_locks::release()` in `src/tx_locks.cpp` to wake only keys in `span_blocked`
+covered by the releasing owner's `gone_spans`, and to keep any key in `span_blocked`
+while another active span in `spans` still covers it.
+
+Test: added overlapping and disjoint span tests in `test/txlockstest.cpp`; `txlockstest`
+and `test/txrangelocktest.py` passed.
+
+## 1189. Clear `waits[owner]` on non-parking timeouts and expired parked `TXABORTED` errors [29-12-2026]
+TODO 1245. In `src/tx_locks.cpp`, `take()` and `take_span()` left `waits[owner]` behind
+when a non-parking caller (`parks == false`) timed out. In `src/rpc_caller.h`, when a
+parked pessimistic transaction woke after exceeding `tx_max_age_ms`, `tx_before()` set
+`TXABORTED` before `tx_lock()` ran, leaving its exclusive wait entry in `waits` and
+blocking subsequent readers until the client sent `ABORTTX` or disconnected.
+
+Updated `take()` to call `unwait(owner)` and `freed.notify_all()` on non-parking timeout,
+updated `take_span()` to erase `waits[owner]` on non-parking timeout, and updated
+`rpc_caller::lock_woken()` to call `tx_lock_wake(p->space, tx_state->locks->stop_waiting(tx_state->id))`
+whenever a parked transaction command returns an error without setting `lock_busy`.
+
+Test: added unit checks in `test/txlockstest.cpp` and a live expired-waiter test in
+`test/txlocksaudittest.py` (section 2); both passed along with `test/txlockparktest.py`
+and `test/txdeadlocktest.py`.
+
+## 1190. Pass wakes across queued read-only `GRAPH` waiters in `rpc_caller::lock_woken()` [29-12-2026]
+TODO 1246. Read-only `GRAPH` subcommands take shared span locks, but `shared_read` in
+`rpc_caller::lock_woken()` only checked string/range/hash/ordered/list/count read
+commands. When a `GRAPH` writer released its lock, the first woken `GRAPH` reader did
+not wake the next parked `GRAPH` reader, leaving it stalled until timeout.
+
+Added `barch::tx_lock_is_shared_read()` in `src/tx_session.h` and `src/tx_api.cpp`
+(treating `GRAPH` as a shared read when `!graph::writes(upper(args[1]))`) and called it
+from `rpc_caller::lock_woken()` in `src/rpc_caller.h`.
+
+Test: added a live two-reader `GRAPH LS` test in `test/txlocksaudittest.py` (section 3);
+both `txlocksaudittest.py` and `test/txluaugraphtest.py` passed.
+
+## 1191. Make `BEGINTX` exception-safe before setting `tx->open` and `statistics::tx_live` [29-12-2026]
+TODO 1247. `BEGINTX` in `src/cluster_api.cpp` set `tx->open = true` before allocating
+`tx->reads`, acquiring locks/versions/snapshot, and registering `tx_status`, and only
+incremented `statistics::tx_live` at the end. An OOM exception mid-`BEGINTX` left
+`tx->open = true` with null `tx->reads` (causing a null dereference in `COMMITTX`) and
+underflowed `statistics::tx_live` on abort or close.
+
+Refactored `BEGINTX` to construct `reads`, `locks`/`versions`, `snapshot`, and
+`tx_status` into local variables guarded by an RAII rollback guard, committing into `*tx`
+and setting `tx->open = true` + incrementing `statistics::tx_live` only after all
+fallible steps succeed.
+
+Test: `ci/thread_safety.sh`, `test/txaudittest.py`, `test/txlocksaudittest.py`, and
+`test/txexectest.py` passed.
+
+## 1192. Validate `LOCK` owner whitespace, strict `ttl` parsing, and `now + ttl` overflow [29-12-2026]
+TODO 1248. `src/lock_api.cpp` only rejected `' '` in `owner` while `lock_state()` parsed
+`"<owner> <token> <until>"` with `std::istringstream` (splitting on any ASCII
+whitespace such as `\t` or `\n`). `std::stoll()` accepted trailing garbage like
+`"100abc"`, and `now + ttl` could overflow `int64_t` for large TTL values.
+
+Updated `src/lock_api.cpp` to reject any `std::isspace` byte in `owner`, require
+`pos == ttl_str.size()` from `std::stoll()`, and reject `ttl > INT64_MAX - now`.
+
+Test: added invalid-owner (`\t`, `\n`, `' '`) and invalid-TTL (`100abc`, `INT64_MAX`)
+checks to `test/clusterlocktest.py`; all checks passed.
+
+## 1193. Fix `debuggable_server_lock` upgrade self-deadlock, mutex leak on timeout, unchecked upgrade, and missing TSan hooks [29-12-2026]
+TODO 1249. In `src/debuggable_server_lock.h`:
+1. `try_upgrade_to_write_for()` from `'R'` blocked on `upgrade_write_mtx` while still
+   holding a reader slot (deadlocking against a holder waiting for readers to drain),
+   and returned false on reader-drain timeout without unlocking `upgrade_write_mtx`.
+2. `upgrade_to_write()` ignored a false return from `try_lock_upgradable_for(0)` and
+   returned unlocked when called without `'U'`.
+3. `unlock_upgrade_without_writing()` ignored `pop_hold()` and missed `BARCH_TSAN_RELEASE`;
+   upgrade paths missed `BARCH_TSAN_ACQUIRE`.
+
+Used non-blocking `upgrade_write_mtx.try_lock()` when upgrading from `'R'`, kept
+`upgrade_write_mtx` owned by a local `std::unique_lock` until reader-draining succeeds
+(restoring the reader slot and releasing the mutex on timeout), made `upgrade_to_write()`
+throw `std::runtime_error` if `our_hold() != 'U'`, checked `pop_hold()` in
+`unlock_upgrade_without_writing()`, and added the missing TSan acquire/release hooks.
+
+Test: added `test_upgrade_from_shared_timeout_does_not_leak_mutex()` and tightened
+`test_upgrade_from_shared_does_not_deadlock_with_writer()` in `test/locktest.cpp`;
+`locktest` and `ci/thread_safety.sh` passed.
+
+## 1194. Fix `ks_two` equal-canonical-name lock skip in `src/keyspace_locks.h` [29-12-2026]
+TODO 1250. `ks_two` treated `a == b || a->get_canonical_name() == b->get_canonical_name()`
+as identical spaces, leaving `b` unlocked when two distinct `key_space` instances shared
+a canonical name (for example, an old dropped instance and a newly created one).
+
+Changed the identity check to `a == b` only and broke equal-name ordering ties by pointer
+address (`a.get() < b.get()`).
+
+Test: `ci/thread_safety.sh`, `test/usedroptest.py`, and `test/txaudittest.py` passed.
+
+## 1195. Enforce `tx_overlay_pool_bytes` cap in `tx_versions::layer_shard()` [29-12-2026]
+TODO 1251. When two threads raced to allocate the same overlay shard, `layer_shard()` in
+`src/key_space.cpp` returned the losing shard `made` to `spare[n]` unconditionally,
+bypassing `tx_overlay_pool_bytes` and `most == 0`.
+
+Added the same `most > 0 && bytes <= most && spare_bytes + bytes <= most` check used in
+`recycle()`, letting excess shards drop when the pool is disabled or full.
+
+Test: `ci/thread_safety.sh`, `test/txaudittest.py`, `test/txlocksaudittest.py`, and
+`test/txexectest.py` passed.

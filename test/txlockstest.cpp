@@ -170,6 +170,44 @@ int main() {
         check(!l.waiting("c"), "deadlocked span wait is not left in waits");
     }
 
+    std::printf("overlapping spans keep span_blocked until the last covering span releases - TODO 1244\n");
+    {
+        barch::tx_locks l;
+        barch::tx_locks::span s1{"a", "z", false};
+        barch::tx_locks::span s2{"a", "z", false};
+        barch::tx_locks::span disjoint{"0", "9", false};
+        check(l.take_span("a", s1, never()).ok, "a takes span [a, z]");
+        check(l.take_span("b", s2, never()).ok, "b takes span [a, z]");
+        check(l.take_span("d", disjoint, never()).ok, "d takes disjoint span [0, 9]");
+        auto r = l.take("c", "m", true, past());
+        check(!r.ok && !r.deadlock, "c is blocked on m by the spans");
+        // releasing disjoint span must not clear m from span_blocked or spuriously wake m
+        auto w0 = l.release("d", {});
+        check(w0.count("m") == 0, "releasing disjoint span leaves m untouched");
+        // releasing a wakes m once, but b still covers m so m stays in span_blocked
+        auto w1 = l.release("a", {});
+        check(w1.count("m") == 1, "releasing a wakes m");
+        // even without c re-entering blocker(), releasing b must still wake m for queued waiters
+        auto w2 = l.release("b", {});
+        check(w2.count("m") == 1, "releasing last covering span b still wakes m");
+        l.stop_waiting("c");
+    }
+
+    std::printf("non-parking timeout clears waits in take() and take_span() - TODO 1245\n");
+    {
+        barch::tx_locks l;
+        check(l.take("a", "k", true, never()).ok, "a holds k exclusively");
+        auto short_to = clock_type::now() + std::chrono::milliseconds(15);
+        auto r = l.take("b", "k", true, short_to);
+        check(!r.ok && !r.deadlock && !l.waiting("b"),
+              "non-parking take() timeout clears b from waits");
+        auto short_to2 = clock_type::now() + std::chrono::milliseconds(15);
+        auto r2 = l.take_span("c", {"a", "z", false}, short_to2);
+        check(!r2.ok && !r2.deadlock && !l.waiting("c"),
+              "non-parking take_span() timeout clears c from waits");
+        l.release("a", {"k"});
+    }
+
     std::printf("\n%s\n", failures == 0 ? "all key lock checks pass" : "FAILURES above");
     return failures == 0 ? 0 : 1;
 }

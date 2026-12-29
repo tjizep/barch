@@ -21,7 +21,9 @@
 #include "cluster_hooks.h"
 #include "meta_keys.h"
 
+#include <cctype>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <sstream>
 
@@ -69,19 +71,29 @@ extern "C" {
             return call.push_error("ERR LOCK needs a space replicated with Raft (<space>.raft on)");
         const std::string name = argv[1].to_string();
         const std::string owner = argv[2].to_string();
+        const std::string ttl_str = argv[3].to_string();
         int64_t ttl = 0;
         try {
-            ttl = std::stoll(argv[3].to_string());
+            size_t pos = 0;
+            ttl = std::stoll(ttl_str, &pos);
+            if (pos != ttl_str.size())
+                return call.push_error("ERR the ttl is a number of milliseconds");
         } catch (...) {
             return call.push_error("ERR the ttl is a number of milliseconds");
         }
-        if (owner.empty() || owner.find(' ') != std::string::npos || ttl <= 0)
+        bool owner_bad = owner.empty();
+        for (unsigned char ch : owner)
+            if (std::isspace(ch))
+                owner_bad = true;
+        if (owner_bad || ttl <= 0)
             return call.push_error("ERR the owner is one word and the ttl above 0");
         auto& ks = call.kspace();
         std::lock_guard l(lock_grants());
         std::string holder;
         int64_t expires = 0;
         const int64_t now = lock_now_ms();
+        if (ttl > std::numeric_limits<int64_t>::max() - now)
+            return call.push_error("ERR ttl is out of range");
         if (lock_state(ks, name, holder, expires) && holder != owner && expires > now)
             return call.push_ll(0);
         std::string err;

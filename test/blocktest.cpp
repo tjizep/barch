@@ -318,6 +318,9 @@ int main() {
 
     std::printf("two clients against every order of parks, pushes, unloads and wakes\n");
     {
+        check(barch::block_core::by_name("k"), "plain key is found by name");
+        check(barch::block_core::by_name("\x01txlock:k"), "tx_lock wake key is refused when space goes - TODO 1243");
+        check(!barch::block_core::by_name(wake_key), "CALLF wake key still parks while its job runs");
         size_t states = 0;
         const auto got = all(now, &states);
         if (!got.empty())

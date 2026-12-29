@@ -2488,14 +2488,18 @@ static size_t shards_on_disk(const std::string& decorated_name) {
             }
         }
         if (made) {
-            // not needed after all, and empty: back with the spares
-            barch::lock_guard lock(spare_mu);
-            const size_t n = made->get_shard_number();
-            if (spare.size() <= n)
-                spare.resize(n + 1);
-            if (spare[n].size() < 2) {
-                spare_bytes += shard_bytes(made);
-                spare[n].push_back(std::move(made));
+            // not needed after all, and empty: back with the spares within the pool cap
+            const size_t most = (size_t) barch::get_tx_overlay_pool_bytes();
+            const size_t bytes = shard_bytes(made);
+            if (most > 0 && bytes <= most) {
+                barch::lock_guard lock(spare_mu);
+                const size_t n = made->get_shard_number();
+                if (spare.size() <= n)
+                    spare.resize(n + 1);
+                if (spare[n].size() < 2 && spare_bytes + bytes <= most) {
+                    spare_bytes += bytes;
+                    spare[n].push_back(std::move(made));
+                }
             }
         }
         return out;

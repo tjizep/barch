@@ -78,16 +78,19 @@ struct ks_two {
         if (!a) { take(b, mb); return; }
         if (!b) { take(a, ma); return; }
 
-        // the same space twice: one set of locks, and the stronger mode wins. Taking it
-        // twice would wait on itself
-        if (a == b || a->get_canonical_name() == b->get_canonical_name()) {
+        // the same space instance twice: one set of locks, and the stronger mode wins.
+        // Two distinct instances sharing a canonical name (e.g. dropped vs recreated)
+        // must both be locked, breaking ties by pointer address - TODO 1250.
+        if (a == b) {
             take(a, (ma == ks_mode::unique || mb == ks_mode::unique)
                         ? ks_mode::unique : ks_mode::shared);
             return;
         }
 
         // canonical order, not argument order. This is the whole point of the type
-        if (a->get_canonical_name() < b->get_canonical_name()) {
+        const auto& na = a->get_canonical_name();
+        const auto& nb = b->get_canonical_name();
+        if (na < nb || (na == nb && a.get() < b.get())) {
             take(a, ma);
             take(b, mb);
         } else {

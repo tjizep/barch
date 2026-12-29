@@ -181,6 +181,8 @@ namespace barch {
                 if (!still.empty()) {
                     taken out{false, still, key};
                     out.behind_parked = parked_writer(still, key);
+                    if (!parks && unwait(owner))
+                        freed.notify_all();
                     return out;
                 }
             }
@@ -219,8 +221,11 @@ namespace barch {
             }
             if (freed.wait_until(l.std_lock(), until) == std::cv_status::timeout) {
                 auto still = span_blocker(s, owner);
-                if (!still.second.empty())
+                if (!still.second.empty()) {
+                    if (!parks)
+                        waits.erase(owner);
                     return {false, std::move(still.second), std::move(still.first)};
+                }
             }
         }
     }
@@ -236,12 +241,40 @@ namespace barch {
             wake.insert(writer_left.begin(), writer_left.end());
             writer_left.clear();
             if (had != spans.end()) {
-                span_count -= had->second.size();
+                auto gone_spans = std::move(had->second);
+                span_count -= gone_spans.size();
                 spans.erase(had);
-                // all of them, not only the ones in this owner's spans: one still held
-                // by another span parks again, and says so again
-                wake.insert(span_blocked.begin(), span_blocked.end());
-                span_blocked.clear();
+                // wake keys covered by the released spans, and keep any key still
+                // covered by another transaction's span so later releases wake it
+                for (auto it = span_blocked.begin(); it != span_blocked.end();) {
+                    const std::string& k = *it;
+                    bool covered_by_gone = false;
+                    for (const auto& sp : gone_spans)
+                        if (sp.covers(k)) {
+                            covered_by_gone = true;
+                            break;
+                        }
+                    if (!covered_by_gone) {
+                        ++it;
+                        continue;
+                    }
+                    wake.insert(k);
+                    bool covered_by_other = false;
+                    for (const auto& [o, list] : spans) {
+                        (void) o;
+                        for (const auto& sp : list)
+                            if (sp.covers(k)) {
+                                covered_by_other = true;
+                                break;
+                            }
+                        if (covered_by_other)
+                            break;
+                    }
+                    if (!covered_by_other)
+                        it = span_blocked.erase(it);
+                    else
+                        ++it;
+                }
             }
             for (const auto& k : keys) {
                 auto at = held.find(k);

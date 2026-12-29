@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1101,36 +1102,41 @@ public:
         int64_t started = now_ns();
 #endif
 
+        // When upgrading from shared 'R', keep upgrade_write_mtx owned by `acquired`
+        // until draining succeeds so a timeout unlocks it and leaves our 'R' hold intact.
+        // Never block on upgrade_write_mtx while holding a reader slot: a writer holding
+        // it is draining us, so waiting would deadlock - TODO 1249.
+        std::unique_lock<std::timed_mutex> acquired(upgrade_write_mtx, std::defer_lock);
         if (have == 'R') {
-            std::unique_lock<std::timed_mutex> lock(upgrade_write_mtx, std::defer_lock);
-            if (!annotated_try_lock_until(lock, deadline)) {
+            if (!acquired.try_lock()) {
 #ifdef BARCH_LOCK_DEBUG
                 log_if_slow_timeout(timeout_duration, "Upgrade Mutex Contention", started);
 #endif
                 return false;
             }
-            set_our_hold('U');
-#ifdef BARCH_LOCK_DEBUG
-            diags.active_upgrader_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
-#endif
-            lock.release();
         }
 
         write_intent.store(true, std::memory_order_seq_cst);
         backoff_reader(slot());
 
+        auto restore_reader = [&](std::unique_lock<std::mutex>& cv_lock) {
+            write_intent.store(false, std::memory_order_seq_cst);
+            cv.notify_all();
+            cv_lock.unlock();
+            // put our reader count back before releasing upgrade_write_mtx (if acquired here)
+            const size_t s = slot();
+            core_slots[s].reader_count.fetch_add(1, std::memory_order_seq_cst);
+#ifdef BARCH_LOCK_DEBUG
+            mark_reader(s);
+#endif
+        };
+
         std::unique_lock<std::mutex> cv_lock(cv_mtx);
         while (!readers_drained()) {
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
-                write_intent.store(false, std::memory_order_seq_cst);
-                cv.notify_all();
-                cv_lock.unlock();
-                // still upgradable: put our reader count back
-                const size_t s = slot();
-                core_slots[s].reader_count.fetch_add(1, std::memory_order_seq_cst);
+                restore_reader(cv_lock);
 #ifdef BARCH_LOCK_DEBUG
-                mark_reader(s);
                 log_if_slow_timeout(timeout_duration, "Draining Readers During Upgrade Escalation", started);
 #endif
                 return false;
@@ -1141,12 +1147,7 @@ public:
                 slice = deadline;
             if (!cv.wait_until(cv_lock, slice, [this] { return readers_drained(); })) {
                 if (std::chrono::steady_clock::now() >= deadline) {
-                    write_intent.store(false, std::memory_order_seq_cst);
-                    cv.notify_all();
-                    cv_lock.unlock();
-                    const size_t s = slot();
-                    core_slots[s].reader_count.fetch_add(1, std::memory_order_seq_cst);
-                    mark_reader(s);
+                    restore_reader(cv_lock);
                     log_if_slow_timeout(timeout_duration, "Draining Readers During Upgrade Escalation", started);
                     return false;
                 }
@@ -1154,20 +1155,20 @@ public:
             }
 #else
             if (!cv.wait_until(cv_lock, deadline, [this] { return readers_drained(); })) {
-                write_intent.store(false, std::memory_order_seq_cst);
-                cv.notify_all();
-                cv_lock.unlock();
-                core_slots[slot()].reader_count.fetch_add(1, std::memory_order_seq_cst);
+                restore_reader(cv_lock);
                 return false;
             }
 #endif
         }
 
+        if (acquired.owns_lock())
+            acquired.release();
 #ifdef BARCH_LOCK_DEBUG
         note_writer();
         diags.active_upgrader_id.store(std::thread::id(), std::memory_order_relaxed);
 #endif
         set_our_hold('W');
+        BARCH_TSAN_ACQUIRE(this);
         return true;
     }
 
@@ -1177,7 +1178,7 @@ public:
         if (our_hold() == 'R')
             try_lock_upgradable_for(std::chrono::nanoseconds(0));
         if (our_hold() != 'U')
-            return;
+            throw std::runtime_error("cannot upgrade lock to write without upgradable hold");
 #ifdef BARCH_LOCK_DEBUG
         int64_t started = now_ns();
 #endif
@@ -1199,6 +1200,7 @@ public:
         diags.active_upgrader_id.store(std::thread::id(), std::memory_order_relaxed);
 #endif
         set_our_hold('W');
+        BARCH_TSAN_ACQUIRE(this);
     }
 
     void unlock_write() noexcept {
@@ -1206,7 +1208,9 @@ public:
     }
 
     void unlock_upgrade_without_writing() noexcept {
-        pop_hold();
+        if (!pop_hold())
+            return;
+        BARCH_TSAN_RELEASE(this);
         backoff_reader(slot());
 #ifdef BARCH_LOCK_DEBUG
         diags.active_upgrader_id.store(std::thread::id(), std::memory_order_relaxed);

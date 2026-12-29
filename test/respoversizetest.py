@@ -34,7 +34,11 @@ def bulk(b):
 
 big = b"x" * 7_000_000                 # over the 6,400,000 limit
 s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
-s.sendall(b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big))
+try:
+    s.sendall(b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big))
+except (BrokenPipeError, ConnectionResetError):
+    # server rejects the $7000000 header immediately and closes before all 7 MB go out
+    pass
 got = b""
 closed = False
 deadline = time.time() + 20

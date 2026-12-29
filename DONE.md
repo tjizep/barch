@@ -54490,3 +54490,169 @@ TODO 1232. Two regressions appeared in CI after TODOs 1225–1226:
 Test: built `barchd` under ASan+UBSan; `ci/thread_safety.sh`, `emptysavetest.py`,
 `savemappingtest.py`, `allocatoraudittest.py`, `failedloadsavetest.py`, and
 `retrievetest.py` all passed.
+
+## 1177. Fix 64-bit integer and `double` serialization, bounds checks, and write timeout in `src/rpc/barch_rpc.h` [29-12-2026]
+TODO 1233. `push_size_t<T>` and `get_size_t<T>` in `src/rpc/barch_rpc.h` used 32-bit
+`htonl()` and `ntohl()` for `int64_t`, `uint64_t`, and `double`. Negative `int64_t`
+values (such as `-1` or `-2` from `TTL`) came back as `4294967295` / `4294967294`,
+values over 32 bits lost their high half, and `double` values lost their fractional
+part or hit UB.
+
+Replaced both helpers with width-aware big-endian encoding via `memcpy` and fixed-width
+unsigned integers (`1`, `2`, `4`, and `8` bytes). Fixed `at > buffer.size()` underflow
+in `get_size_t()`, fixed `get_options()` rejecting a 1-byte no-expiry entry at the end
+of a buffer, fixed overflow-prone bounds math in `get_value()`, capped `recv_buffer()`
+at `rpc_max_param_buffer_size`, and changed `sock_fun::write(const uint8_t*, size_t)`
+to use `get_rpc_write_to_s()` instead of `get_rpc_connect_to_s()`.
+
+Test: `TestRpcAudit` (`test/rpcaudittest.py`, section 1) verifies binary RPC round-trips
+for negative `int64_t` (`-2`, `-1`, `-5000000000`), `int64_t > 2^32`, and positive and
+negative `double` (`ZSCORE`). `replreconnecttest.py`, `replsynctest.py`, and
+`repltest.py` all passed.
+
+## 1178. Fix short-header spin, pre-check OOM resize, stale-buffer over-read, and bad-call desync in `src/rpc/barch_parser.h` and `barch_session.h` [29-12-2026]
+TODO 1234. `barch_parser::process()` spun in `while (remaining() > 0)` when 1..3 header
+bytes arrived (and in `default:`). It also resized `buffer` to `buffers_size` before
+checking `buffers_size > rpc_max_param_buffer_size`, never shrank `buffer` between
+requests (letting a malformed smaller request read stale bytes from an earlier larger
+request), and left the stream desynced when `calls != 1`.
+
+Added a `barch_error` state and `has_error()` helper. `barch_wait_for_header` now
+returns `out.tellg() > 0` when `remaining() < header_size`, and errors cleanly on
+`calls != 1`. `barch_wait_for_buffer_size` rejects `buffers_size == 0` or
+`buffers_size > rpc_max_param_buffer_size` before resizing, sends the error reply on
+oversized frames, and resizes `buffer` to exact `buffers_size`. `barch_session` stops
+reading once `parser.has_error()` is set (after writing any queued error reply).
+
+Test: `test/rpcaudittest.py` (section 2) verifies split 2-byte headers, `0xFFFFFFFF`
+`buffers_size` rejection without OOM, `calls != 1` clean close, and stale-buffer
+over-read rejection.
+
+## 1179. Fix `redis_max_item_len` bypass, non-CRLF bulk stall, and `*0\r\n` pipeline deadlock in `src/rpc/redis_parser.cpp` [29-12-2026]
+TODO 1235. `buffer_get_valid_item()` reset `item.size = 2` before scanning for `\r\n`,
+so `read_next_item()` checked `item.size > redis_max_item_len` against `2` and never
+rejected unterminated lines. When `hint >= 0` and the declared bulk bytes plus two
+terminator bytes were present without `\r\n`, it fell through to the `memchr` scan and
+stalled. `read_whole_request()` and `state_bstr` did not reject bulk lengths over
+`redis_max_item_len`. `*0\r\n` returned an empty `req`, causing `consume_available()`
+to break before later pipelined commands.
+
+Fixed `buffer_get_valid_item()` to throw `"Bulk string not terminated by CRLF"` when
+`hint >= 0` has non-CRLF bytes at `hint`, and to set `item.size = rem` when no `\r\n`
+is found. Enforced `redis_max_item_len` in `read_whole_request()` and `state_bstr`.
+Skipped `*0\r\n` inside `read_new_request()` so later pipelined commands still parse.
+
+Actual finding during testing: because `state_bstr` now rejects `$7000000\r\n` right on
+the header line and closes the socket immediately, `s.sendall(7_000_000 bytes)` in
+`test/respoversizetest.py` and `test/respprotoerrclosetest.py` hits `BrokenPipeError`.
+Updated both tests to catch `(BrokenPipeError, ConnectionResetError)` on `sendall`
+while keeping all protocol-error and close assertions intact.
+
+Test: `test/rpcaudittest.py` (section 3), `test/respoversizetest.py`,
+`test/respprotoerrclosetest.py`, `test/pipelinereplytest.py`, and
+`test/respclienttest.py` all passed under ASan+UBSan.
+
+## 1180. Flush trailing synchronous error replies behind async batches in `src/rpc/asio_resp_session.h` [29-12-2026]
+TODO 1236. When an async batch was open in `consume_available()`, unknown commands,
+unauthorized commands, and caught exceptions wrote their errors into `this->stream`
+instead of `asynch_calls`. If no later async command moved `stream` into a batch entry,
+`consume_available()` returned without sending `stream` and the next call cleared it,
+dropping the error reply and hanging or desyncing the pipeline.
+
+In `consume_available()`, when `!asynch_calls.empty() && !stream.empty()`, appended a
+stream-only `asynch_call_context` carrying `std::move(stream)` so trailing synchronous
+error replies flush in order behind the async batch.
+
+Test: `test/rpcaudittest.py` (section 4) verifies `KEYS` + `NOSUCHCMD` and `KEYS` +
+`NOSUCHCMD` + `MULTI` + `PING` + `EXEC`. `test/batchstatetest.py` also passed.
+
+## 1181. Check `!ks->is_unloaded()` in `rpc_caller::plain_space()` and truncate `stream` on error in `run_get_batch()` [29-12-2026]
+TODO 1237. `rpc_caller::plain_space()` did not check `!ks->is_unloaded()`, so a
+pipelined run of two or more `GET`s hit `run_get_batch()` and read from a dropped or
+unloaded space instead of following the space name like `run_params()`. In addition,
+`run_get_batch()` caught exceptions without truncating `stream` back to the start of
+the failed command's reply.
+
+Added `&& !ks->is_unloaded()` to `rpc_caller::plain_space()` (`src/rpc_caller.h`) and
+saved `reply_at = stream.tellp()` per iteration in `run_get_batch()` with
+`stream.truncate(reply_at)` in the catch block (`src/rpc/asio_resp_session.h`).
+
+Test: `test/rpcaudittest.py` (section 5), `test/usedroptest.py`, and
+`test/replyframingtest.py` all passed.
+
+## 1182. Catch exceptions in `run_asynch_batch()` and server `io_context::run()` loops [29-12-2026]
+TODO 1238. The worker lambda in `run_asynch_batch()` (`src/rpc/asio_resp_session.h`)
+and the `asio_work_unit::run()`, `workers.run()`, `raft_workers.run()`, and `io.run()`
+loops in `src/rpc/server.cpp` had no `try/catch`, so an allocation failure in
+`stream_out()` or another uncaught exception escaped `std::thread` and called
+`std::terminate()`.
+
+Wrapped the `run_asynch_batch()` worker lambda in `try/catch` that logs, increments
+error counters, calls `abandon_stream()`, and posts socket shutdown + `let_go` to the
+home thread. Wrapped each server `io_context::run()` loop in
+`while (!ctx.stopped()) { try { ctx.run(); } catch (...) { ... } }`.
+
+Test: built with ASan+UBSan and verified with `ci/thread_safety.sh`,
+`test/batchwritetest.py`, `test/replyframingtest.py`, and `test/rpcaudittest.py`.
+
+## 1183. Load TLS files before starting threads and clean up on `server_context` constructor failure [29-12-2026]
+TODO 1239. `server_context` started `std::thread session_collector` before loading TLS
+cert, key, and DH files. When TLS loading threw, `~server_context()` did not run and
+`session_collector`'s destructor called `std::terminate()`. Throws after `start_uring()`
+also hung joining `uring_pool` because `stop()` returned early when `num_started == 0`.
+
+Moved TLS file loading ahead of all thread starts, wrapped the startup block in
+`try { ... } catch (...) { stop(); throw; }`, made `server_context::stop()` idempotent
+via `cleaned_up` instead of gating on `num_started == 0`, and guarded
+`session_collector` signalling/joining on `session_collector.joinable()`.
+
+Test: `test/rpcaudittest.py` (section 6) verifies `barchd --tls` with a missing cert
+exits cleanly with a non-zero status rather than `SIGABRT`. `test/sessionendtest.py`
+and `test/barchdtest.py` also passed.
+
+## 1184. Preserve IPv6 protocol/family on accept handoff, report UDS `rpc_impl::do_connect` errors, and use `data_path()` for `repl_node.id` [29-12-2026]
+TODO 1240. `server_context::handle_assign()` hardcoded `tcp::v4()` and the `io_uring`
+accept path hardcoded `AF_INET`, breaking IPv6 listeners (`--bind ::1`).
+`rpc_impl::do_connect` for Unix domain sockets caught exceptions without calling
+`once_connected(ec, ep)`, leaving `this->error` empty. `consumers::node_id()` used
+relative `"repl_node.id"` instead of `barch::data_path("repl_node.id")`.
+
+Recorded `is_v6` from the listener endpoint on `server_context` and used `tcp::v6()` /
+`AF_INET6` when set. Switched UDS `do_connect` to non-throwing `sock.connect(ep, ec)`
+and always invoked `once_connected(ec, ep)`. Updated `consumers::node_id()` to use
+`barch::data_path("repl_node.id")`.
+
+Test: `test/rpcaudittest.py` (section 7) verifies `--bind ::1` (`PING`, `SET`/`GET`,
+`CLIENT LIST`) under both `io_uring` and `BARCH_IO_URING=0` (ASIO). `test/barchdsockettest.py`
+and `test/replsynctest.py` also passed.
+
+## 1185. Fix `uring_io.cpp` `get_sqe()` and `wake_op` spins, `recv_op` buffer leak on throw, `send_op` `-EINTR`/`-EAGAIN` retry, and `timer::async_wait()` overwrite [29-12-2026]
+TODO 1241. Fixed five `io_uring` edge cases in `src/rpc/uring_io.h` and
+`src/rpc/uring_io.cpp`:
+1. `context::get_sqe()` now checks `io_uring_submit()` return values, retries `-EINTR`,
+   reaps CQEs on `-EBUSY`/`-EAGAIN`/0, and throws instead of spinning forever on error.
+2. `context::context()` records `eventfd()` failure in `wake_err_`, `setup()` throws if
+   `wake_fd_ < 0`, `post()`/`stop()` guard `wake_fd_ >= 0`, and `wake_op::complete()`
+   only re-arms on `res >= 0 || res == -EINTR || res == -EAGAIN`.
+3. `recv_op::complete()` copies data out of the provided buffer and calls
+   `ctx.give_back(bid)` before invoking the read handler, and `reap()` flushes
+   `returned_` via an RAII scope guard so throws cannot leak ring buffers.
+4. `send_op::complete()` resubmits on `-EINTR` or `-EAGAIN` when `!s->closed`.
+5. `timer::async_wait()` aborts any existing `t->h` before replacing it.
+
+Test: `ci/thread_safety.sh`, `test/rpcaudittest.py` (under both `io_uring` and ASIO),
+`test/sessionendtest.py`, `test/readchaintest.py`, `test/popparktest.py`, and
+`test/pipelinereplytest.py` all passed.
+
+## 1186. Cap armed blocking timeouts in `park::plan_timer()` to prevent `int64_t` and `steady_clock` nanosecond overflow [29-12-2026]
+TODO 1242. `parse_block_timeout()` accepted waits up to `int64_t::max()` ms. In
+`park::plan_timer()`, `now + wait` overflowed `int64_t`, and `expires_after()`
+overflowed `steady_clock` nanoseconds for waits over ~292 years, wrapping the deadline
+into the past so `BLPOP k 10000000000` timed out immediately.
+
+Added `park::max_wait_ms` (100 years in ms) in `src/rpc/park_core.h`, treating waits at
+or above it (or where `now + wait` would overflow `int64_t`) as waiting forever.
+
+Test: added unit checks in `test/parkcoretest.cpp` and live `BLPOP k 10000000000`
+regression test in `test/rpcaudittest.py` (section 8); both passed alongside
+`test/popparktest.py`.

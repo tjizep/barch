@@ -289,7 +289,9 @@ try:
         # Drive send and recv concurrently so the client drains the Protocol error
         # reply before any server-side close/RST can discard unread reply bytes.
         s.setblocking(False)
-        payload = b"*" + (b"A" * (65536 * 105))
+        # Just past the 6,400,000-byte limit in 16 KB chunks (< 32 KB rpc_io_buffer_size)
+        # so no excess unread tail sits in the kernel buffer on Windows - TODO 1262.
+        payload = b"*" + (b"A" * (6_400_000 + 8192))
         view = memoryview(payload)
         offset = 0
         send_done = False
@@ -318,7 +320,7 @@ try:
                         send_done = True
             if not closed and not send_done and s in w:
                 try:
-                    n = s.send(view[offset:offset + 65536])
+                    n = s.send(view[offset:offset + 16384])
                     if n > 0:
                         offset += n
                 except BlockingIOError:

@@ -987,7 +987,10 @@ namespace barch {
                         send(stream);
                         when_sent([this, self]() {
                             std::error_code ignored;
-                            socket_.lowest_layer().shutdown(asio::socket_base::shutdown_both, ignored);
+                            // half-close write side only so in-flight client bytes do not
+                            // trigger a premature TCP RST on Windows before the client reads
+                            // the Protocol error reply - TODO 1262
+                            socket_.lowest_layer().shutdown(asio::socket_base::shutdown_send, ignored);
                             let_go.store(true, std::memory_order_release);
                         });
                     }

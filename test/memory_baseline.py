@@ -295,7 +295,18 @@ def measure(binary, name, count, size, iterations, profile, rounds=1, save=False
                 jobs.append(pool.submit(background))
             # Every client has read its last reply and SAVE has returned: the round is drained.
             runs = [j.result() for j in jobs][:clients]
-            after = snapshot(r, pid)
+            # The last server I/O handler may still be unwinding its work_memory
+            # guard for a moment after writing the final reply; wait briefly for
+            # it to settle before asserting exact equality (TODO 1262).
+            settle_deadline = time.perf_counter() + 2.0
+            while True:
+                after = snapshot(r, pid)
+                if all(after.get(k) == before.get(k)
+                       for k in ('barch_work_bytes', 'barch_output_bytes') if k in before):
+                    break
+                if time.perf_counter() >= settle_deadline:
+                    break
+                time.sleep(0.01)
             stats = {k[8:]: v for k, v in r.info('commandstats').items()
                      if k not in ('cmdstat_info', 'cmdstat_config', 'cmdstat_client')}
             if name not in ('http', 'websocket'):

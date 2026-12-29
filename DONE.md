@@ -54929,3 +54929,26 @@ once `Protocol error` is seen or sending fails.
 
 Test: `test/rpcaudittest.py` (under `io_uring` and `BARCH_IO_URING=0`),
 `test/respoversizetest.py`, and `test/respprotoerrclosetest.py` all passed.
+
+## 1206. Fix Windows `TestRespProtoErrClose` TCP RST reply loss and Fedora `TestMemoryRounds` drain race [29-12-2026]
+TODO 1262. Two CI failures remained on `af0f2c4`:
+1. Windows CI (`TestRespProtoErrClose`): 1 of 5 connections still received `b''`. The
+   first `s.send()` sent 64 KB while `rpc_io_buffer_size` is 32 KB, leaving 32 KB unread
+   in the server's kernel receive buffer after `$7000000\r\n` failed. Calling
+   `shutdown_both` or closing the socket on Windows with unread bytes sent a TCP RST
+   that wiped the client's unread `-Protocol error:` reply.
+2. Fedora CI (`TestMemoryRounds`): failed with
+   `AssertionError: ('set', 1, 'barch_work_bytes', 0, 34)` because `snapshot()` ran
+   immediately after clients read their last `+OK`, before the server's last I/O handler
+   unwound its 34-byte `work::charge`.
+
+Changed the protocol-error shutdown in `src/rpc/asio_resp_session.h` from
+`shutdown_both` to `shutdown_send` (clean TCP FIN without resetting the receive side),
+sent only the rejected `$7000000\r\n` header in `test/respprotoerrclosetest.py` and
+`test/respoversizetest.py` (and 16 KB chunks with minimal overshoot in
+`test/rpcaudittest.py` 3d), and waited briefly (up to 2 s) for `barch_work_bytes` and
+`barch_output_bytes` to settle in `test/memory_baseline.py`.
+
+Test: `ci/thread_safety.sh`, `test/rpcaudittest.py` (both `io_uring` and ASIO),
+`test/respoversizetest.py`, `test/respprotoerrclosetest.py`, and `TestMemoryRounds` all
+passed.

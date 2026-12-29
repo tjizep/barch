@@ -112,12 +112,14 @@ def send_and_read_until_close(s, data, timeout=20):
     return bytes(got), closed
 
 
-big = b"x" * 7_000_000                 # over the 6,400,000 limit
+# The server rejects a bulk header above redis_max_item_len (6,400,000) upfront
+# without waiting for the 7 MB body. Sending only the header avoids leaving
+# megabytes unread in the server receive buffer, which triggers TCP RST on
+# Windows close and wipes the unread Protocol error reply - TODO 1262.
+oversized_req = b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + b"$7000000\r\n"
 for i in range(CONNECTIONS):
     s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
-    got, closed = send_and_read_until_close(
-        s, b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big), timeout=20
-    )
+    got, closed = send_and_read_until_close(s, oversized_req, timeout=20)
     s.close()
     check(b"Protocol error" in got, "connection %d gets a protocol error: %r" % (i, got[:120]))
     check(closed, "connection %d is ended by the server" % i)

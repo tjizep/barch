@@ -76,10 +76,11 @@ def send_and_read_until_close(s, data, timeout=20):
     return bytes(got), closed
 
 
-big = b"x" * 7_000_000                 # over the 6,400,000 limit
+# Rejects $7000000\r\n (> 6,400,000) upfront; sending only the header avoids
+# unread trailing bytes causing TCP RST on Windows - TODO 1262.
 s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
 got, closed = send_and_read_until_close(
-    s, b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + bulk(big),
+    s, b"*1\r\n" + bulk(b"PING") + b"*3\r\n" + bulk(b"SET") + bulk(b"oversized") + b"$7000000\r\n",
     timeout=20,
 )
 s.close()

@@ -55200,3 +55200,17 @@ under ASan+UBSan: `raftgrouptest`, `ci/thread_safety.sh`, `test/endianaudittest.
 `test/rpcaudittest.py`, `test/retrievesilenttest.py`, `test/acceptstalltest.py`,
 `test/retrievetest.py`, `test/clusterlogicalcopytest.py`, and `test/clusteraudittest.py`
 all passed.
+
+
+## 1219. Fix TSan CI race in `test/allocatoraudittest.py` section 3 [30-12-2026]
+TODO 1275. `TestAllocatorAudit` failed on Ubuntu 24.04 TSan (`2ce22d2`):
+`active defrag ran on unordered space under memory pressure (9 -> 9)`.
+`active_defrag` stayed enabled while section 3 populated and deleted 300 keys in
+`udefrag`. Under TSan's slower pipeline execution, the background maintenance pass
+defragged all fragmented pages before `max_memory_bytes` was lowered and
+`defrag_before` was sampled, leaving nothing left to defrag during the 5 s wait.
+
+Disabled `active_defrag` during section 3 setup, lowered `max_memory_bytes` and
+recorded `defrag_before`, then re-enabled `active_defrag` with a 10 s wait.
+
+Test: `test/allocatoraudittest.py` passed under ASan+UBSan (`4 -> 7`).

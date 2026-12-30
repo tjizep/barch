@@ -215,6 +215,9 @@ try:
     ctl.execute_command("KSPACE", "DROP", "fb")
 
     print("3. Unordered defrag under max_memory_bytes preserves all live keys (TODO 1223)")
+    # Hold active_defrag off while populating and deleting so the background pass
+    # cannot compact udefrag before max_memory_bytes is lowered and defrag_before is sampled.
+    ctl.execute_command("CONFIG", "SET", "active_defrag", "off")
     cfg = conn("configuration")
     cfg.execute_command("SET", "udefrag.shards", "1")
     cfg.close()
@@ -235,13 +238,15 @@ try:
             pipe.execute_command("udefrag:DEL", "u%04d" % i)
     pipe.execute()
 
-    # Lower max_memory_bytes BELOW current logical usage so over_memory_limit() is true.
+    # Lower max_memory_bytes BELOW current logical usage so over_memory_limit() is true,
+    # then re-enable active_defrag so defrag runs under OOM pressure.
     cur_logical = get_stats(ctl)["logical_allocated"]
     orig_max_res = ctl.execute_command("CONFIG", "GET", "max_memory_bytes")
     orig_max = orig_max_res["max_memory_bytes"] if isinstance(orig_max_res, dict) else orig_max_res[1]
     defrag_before = get_stats(ctl)["pages_defragged"]
     ctl.execute_command("CONFIG", "SET", "max_memory_bytes", str(max(1024, cur_logical // 4)))
-    deadline = time.time() + 5.0
+    ctl.execute_command("CONFIG", "SET", "active_defrag", "on")
+    deadline = time.time() + 10.0
     defragged = False
     while time.time() < deadline:
         if get_stats(ctl)["pages_defragged"] > defrag_before:

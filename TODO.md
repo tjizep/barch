@@ -4791,3 +4791,6 @@
 
 
 1274. [Done] Added endianness checks to binary RPC connections (`rpc_server_version` 22), `RETRIEVE`, Raft learner join/ADMIT/reconcile, snapshot catchup, and normal Raft messaging [30-12-2026] Nr 1218 5a6756b
+
+
+1275. [Done] Held `active_defrag` off during setup in `test/allocatoraudittest.py` section 3 so defrag cannot finish before `max_memory_bytes` is lowered and `defrag_before` is sampled [30-12-2026] Nr 1219 2ce22d2

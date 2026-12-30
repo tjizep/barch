@@ -132,16 +132,22 @@ static void keys() {
     for (int i = 0; i < 200; ++i)
         pacc.set(num(i), "v" + std::to_string(i), err);
     barch::key_filter only_late = [](art::value_type k) {
-        return memmem(k.bytes, k.size, "0015", 4) != nullptr;
+        return memmem(k.bytes, k.size, "k0015", 5) != nullptr;
     };
     std::vector<std::string> late;
     barch::text_range(plain_space, art::value_type{"k", 1}, art::value_type{"l", 1}, 5, into(late), only_late, 2);
-    check(late.size() == 5, "filtered plain-only range with LIMIT+OFFSET finds matches past raw limit (" + std::to_string(late.size()) + ")");
+    check(late.size() == 5
+              && late.front().find("k00152") != std::string::npos
+              && late.back().find("k00156") != std::string::npos,
+          "filtered plain-only range with LIMIT+OFFSET finds matches past raw limit (" + std::to_string(late.size()) + ")");
     // huge limit + offset must not overflow signed int64_t
     std::vector<std::string> huge;
     barch::text_range(plain_space, art::value_type{"k", 1}, art::value_type{"l", 1},
                       std::numeric_limits<int64_t>::max(), into(huge), only_late, 1);
-    check(huge.size() == 9, "filtered range with INT64_MAX limit + offset does not overflow (" + std::to_string(huge.size()) + ")");
+    check(huge.size() == 9
+              && huge.front().find("k00151") != std::string::npos
+              && huge.back().find("k00159") != std::string::npos,
+          "filtered range with INT64_MAX limit + offset does not overflow (" + std::to_string(huge.size()) + ")");
 }
 
 static void values() {

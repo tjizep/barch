@@ -55095,3 +55095,24 @@ range bounds as `unsigned char`, and used `fold_eq()` for escaped literals insid
 Test: added bracket-escape `nocase`, `0xff`, unsigned range `[\x7e-\x81]`, and
 `*\x80*` checks to `test/globpatterntest.cpp` (passed under ASan+UBSan) and high-bit
 UTF-8 `KEYS` bracket-range check in `test/artaudittest.py` (section 5).
+
+
+## 1215. Fix `TestTextRange` filter predicate and `TestBpopThread` park-ordering race [30-12-2026]
+TODO 1271. Two test failures on `fe0fd64`:
+1. `TestTextRange` failed on Ubuntu 24.04, Ubuntu 22.04, Arch, and Fedora on the new
+   `INT64_MAX` check (`got 10`, expected `9`). The predicate
+   `memmem(k.bytes, k.size, "0015", 4)` matched `k00015` as well as `k00150..k00159`
+   (11 keys total, so `offset = 1` left 10).
+2. `TestBpopThread` failed once on Fedora (`the live waiter got b'' - the wake went
+   to the dead registration`). `test/bstartest.py` closed `dead`, then immediately
+   parked `live` and polled `_wait_blocked(rp, base + 1)`, which returned immediately
+   while `dead` was still counted in `blocked_clients`, letting `RPUSH` wake `dead`
+   before its disconnect watch fired.
+
+Updated `test/textrangetest.cpp` to match `"k0015"` (exact 10 keys `k00150..k00159`)
+and check both the first and last returned keys. Updated `test/bstartest.py` to park
+`live` behind `dead` (`blocked_clients == base + 2`), then close `dead` and wait for
+`blocked_clients == base + 1` before calling `RPUSH`.
+
+Test: compiled and ran `test/textrangetest.cpp` directly against the ASan+UBSan
+`barchd` objects (`all passed`), and syntax-checked `test/bstartest.py`.

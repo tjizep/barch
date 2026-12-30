@@ -4779,3 +4779,6 @@
 1269. [Done] Fixed `dictionary_compressor` error cleanup, empty dictionary guard, `dSize` return, tombstone check in `load_holding_lock()`, and `dictionary::set()` serialization [30-12-2026] Nr 1213 5b11d5a
 
 1270. [Done] Cast `char` to `unsigned char` in `src/glob.cpp` `tolower()`/range comparisons and applied `nocase` to bracket escapes [30-12-2026] Nr 1214 5b11d5a
+
+
+1271. [Done] Fixed `TestTextRange` `"k0015"` filter predicate and `TestBpopThread` `dead`/`live` park ordering race in `test/bstartest.py` [30-12-2026] Nr 1215 fe0fd64

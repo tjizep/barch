@@ -128,9 +128,13 @@ assert _blocked(rp) == base, "blocked_clients stayed up after the socket closed"
 print("and does not take the wake from a live waiter", flush=True)
 dead = _park(PORT, ["blpop", "deadkey", "0"])
 assert _wait_blocked(rp, base + 1), "the client never parked"
-dead.close()
 live = _park(PORT, ["blpop", "deadkey", "0"])
-assert _wait_blocked(rp, base + 1), "the live client never parked"
+assert _wait_blocked(rp, base + 2), "the live client never parked"
+dead.close()
+end = time.time() + 5
+while time.time() < end and _blocked(rp) > base + 1:
+    time.sleep(0.01)
+assert _blocked(rp) == base + 1, "blocked_clients stayed up after dead closed behind live"
 rp.execute_command("RPUSH", "deadkey", "v")
 live.settimeout(5.0)
 got = b""

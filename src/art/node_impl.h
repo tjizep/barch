@@ -620,6 +620,8 @@ namespace art {
                     }
                 }
 
+                statistics::node256_occupants -= dat.occupants;
+                owned_content_stats::bump(this->get_logical().owned.occupants, -(int64_t) dat.occupants);
                 free_node(this);
             }
         }

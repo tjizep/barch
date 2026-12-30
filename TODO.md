@@ -4765,3 +4765,17 @@
 1262. [Done] Fixed Windows `TestRespProtoErrClose` TCP RST reply loss (`shutdown_send` + header-only oversized request) and Fedora `TestMemoryRounds` `barch_work_bytes` drain race [29-12-2026] Nr 1206 af0f2c4
 
 1263. [Done] Waited for `new_leader` with `wait_for(30, ...)` and always disarmed `rebuild_copy.hold` in `finally:` in `test/clusteraudittest.py` [29-12-2026] Nr 1207 af0f2c4
+
+1264. [Done] Spilled `inner_lower_bound_notrace()` past 64 levels and checked `path_increment()`/`increment_trace()` return values [30-12-2026] Nr 1208 5b11d5a
+
+1265. [Done] Fixed `copy_from()` and `set_children()` for sparse `node48`/`node256` layouts, `node256::remove()` occupant leak, `destroy_node()`, and `zip_update()` [30-12-2026] Nr 1209 5b11d5a
+
+1266. [Done] Guarded `depth >= key_len` in `check_prefix()`, `prefix_mismatch()`, and `longest_common_prefix()`, and fixed `index(c, operbits)` bitmasks and null `memchr` [30-12-2026] Nr 1210 5b11d5a
+
+1267. [Done] Fixed `art::raw_iterator(shard)` initialization, `distance()` bugs, `art::values()` decompression, and page-walk step bounds [30-12-2026] Nr 1211 5b11d5a
+
+1268. [Done] Fixed filtered `text_range`/`text_entries` `LIMIT` on plain-only spaces and clamped `limit + offset` against `int64_t` overflow [30-12-2026] Nr 1212 5b11d5a
+
+1269. [Done] Fixed `dictionary_compressor` error cleanup, empty dictionary guard, `dSize` return, tombstone check in `load_holding_lock()`, and `dictionary::set()` serialization [30-12-2026] Nr 1213 5b11d5a
+
+1270. [Done] Cast `char` to `unsigned char` in `src/glob.cpp` `tolower()`/range comparisons and applied `nocase` to bracket escapes [30-12-2026] Nr 1214 5b11d5a

@@ -54965,3 +54965,133 @@ Updated `test/clusteraudittest.py` to wait up to 30 s for `group_leader()` among
 other two nodes and to always disarm `rebuild_copy.hold` in a `finally:` block.
 
 Test: `test/clusteraudittest.py` passed all sections locally under ASan+UBSan in 42 s.
+
+
+## 1208. Spill `inner_lower_bound_notrace()` past 64 levels and check increment failure [30-12-2026]
+TODO 1264. `inner_lower_bound_notrace()` in `src/art/art.cpp` used a fixed 64-entry
+stack array and called `abort_with("search path too deep")` on any ART path deeper
+than 64 nodes (for example, 66 keys `"b"`, `"ab"`, ..., `"a"*65+"b"`). Its helper
+`path_extend_min()` also silently stopped at depth 64. Both
+`inner_lower_bound_notrace()` and `inner_lower_bound()` ignored a `false` return from
+`path_increment()` / `increment_trace()` when `te.child` was null.
+
+Kept the 64-entry stack fast path and spilled to a `thread_local` vector when depth
+reaches 64, and returned `nullptr` from both lower-bound walks when stepping to the
+next child fails.
+
+Test: `test/artaudittest.py` (section 1) inserted, read, missed, ranged, and deleted
+80-level deep keys under ASan+UBSan without aborting.
+
+## 1209. Fix `copy_from()` and `set_children()` for sparse `node48`/`node256`, `node256::remove()` occupant leak, `destroy_node()`, and `zip_update()` [30-12-2026]
+TODO 1265. Four ART node defects:
+1. `encoded_node_content::copy_from()` in `src/art/node_content.h` copied only
+   `0..occupants-1` keys and slots for all node sizes, dropping sparse `node48` keys
+   and slots (including mid-growth in `node48::add_child()` where `occupants == 0`)
+   and sparse `node256` slots during `expand_pointers()`. `set_children()` also
+   checked the wrong bound and ignored `spos`/`dpos`.
+2. `node256::remove()` in `src/art/node_impl.h` freed the `node256` on shrink to
+   `node48` without subtracting the remaining 37 occupants from
+   `statistics::node256_occupants` and `owned.occupants`.
+3. `destroy_node()` in `src/art/art.cpp` did not recurse and indexed `node48`/`node256`
+   wrong.
+4. `zip_update()` in `src/art/art.cpp` passed `te.child` instead of the current local
+   node pointer to `expand_pointers()`.
+
+Updated `copy_from()` to copy all 256 key-map bytes and all `SIZE` slots for `node48`
+and all `SIZE` slots for `node256`, fixed `set_children()` bounds and offsets,
+subtracted `dat.occupants` before `free_node(this)` in `node256::remove()`, fixed
+`destroy_node()` recursion and node-type indexing, and passed local `p1` in
+`zip_update()`.
+
+Test: `test/artaudittest.py` (section 2), `test/leafstatetest.py`, and
+`test/rangeshardaudittest.py` passed under ASan+UBSan.
+
+## 1210. Guard `depth >= key_len` in prefix helpers and fix `index(c, operbits)` [30-12-2026]
+TODO 1266. `node::check_prefix()` in `src/art/node_impl.cpp` computed
+`unsigned max_cmp = std::min<int>(..., (int)key_len - (int)depth)`, wrapping negative
+results to `UINT_MAX` and reading past `d.partial[10]`. `longest_common_prefix()` and
+`prefix_mismatch()` in `src/art/art.cpp` had the same unsigned underflow risk when
+`depth >= key.length()`. In `src/art/node_content.h`, `index(c, operbits)` tested
+`(eq & gt)` and `(eq & lt)` (always zero) and subtracted `dat.keys` from a null
+`memchr()` result.
+
+Added `depth >= key_len` / `depth >= min_len` guards in all three prefix helpers,
+changed `(eq & gt)` / `(eq & lt)` to `(eq | gt)` / `(eq | lt)`, and guarded `memchr()`
+against `nullptr`.
+
+Test: built and verified under ASan+UBSan with `test/artaudittest.py` and existing
+range/shard tests.
+
+## 1211. Fix `art::raw_iterator(shard)`, `distance()`, `art::values()` decompression, and page-walk bounds [30-12-2026]
+TODO 1267. Four ART iteration and scan bugs in `src/art/art.cpp` and
+`src/art/node_impl.cpp`:
+1. `art::raw_iterator::iterator(barch::shard_ptr)` left `tl` empty and set `c` to
+   `nullptr`, always constructing an end iterator.
+2. `raw_iterator::distance(const iterator&)` called `a.key()` after `a.next()` hit
+   end, and `distance(value_type, bool)` never incremented `r` and checked `a.key()`
+   before `a.ok()`.
+3. `art::values()` matched compressed leaves against `raw_value()` without
+   decompressing.
+4. `art::glob()`, `art::values()`, and `page_iterator_ptr_()` looped `while (i != e)`
+   without checking remaining bytes against `sizeof(leaf)` or `step == 0`.
+
+Initialized `raw_iterator(shard)` with `extend_trace_min(root, tl)`, fixed both
+`distance()` overloads, decompressed compressed leaves in `art::values()`, and
+bounded all three page-walk loops with `while (i < e)` and step checks.
+
+Test: `test/artaudittest.py`, `test/leafstatetest.py`, `test/keysdefragtest.py`, and
+`test/mgetcompressedtest.py` passed under ASan+UBSan.
+
+## 1212. Fix filtered `text_range`/`text_entries` `LIMIT` on plain-only spaces and `limit + offset` overflow [30-12-2026]
+TODO 1268. On the `!has_comp` fast path in `src/key_range.cpp`, `text_walk()` passed
+`keep ? want : limit` as `store.range()`'s raw walk limit, stopping after `want`
+unfiltered keys even when matching keys existed later in the range. `limit + offset`
+also overflowed signed `int64_t` for large `LIMIT`/`OFFSET`.
+
+Clamped `limit + offset` against `INT64_MAX`, switched the `!has_comp` path to use
+the batching `cursor<values>` when `keep` is set with a positive `limit` (and passed
+`0` when `keep` is set with `limit <= 0`), and kept cursor batch sizing bounded when
+`keep` is active.
+
+Test: added filtered plain-only `LIMIT` + `OFFSET` and `INT64_MAX` checks to
+`test/textrangetest.cpp` (syntax-checked with `g++ -fsyntax-only`), and verified live
+`RANGE ... LIMIT 5 9223372036854775807` in `test/artaudittest.py` (section 3) plus
+`test/rangevaluestest.py` under ASan+UBSan.
+
+## 1213. Harden `dictionary_compressor` error paths, `load_holding_lock()`, and `dictionary::set()` [30-12-2026]
+TODO 1269. Six issues in `src/dictionary_compressor.cpp`:
+1. `compress()` returned `ZSTD_compressBound` bytes of uninitialized buffer when
+   `ZSTD_isError(cSize)` fired.
+2. `train_dictionary()` called `ZDICT_trainFromBuffer()` with empty or `< 10`-byte
+   samples.
+3. `decompress()` returned `decompressed.size()` instead of the actual `dSize`.
+4. `create_from_dictionary({})` installed an empty zstd dictionary with
+   `dict_ready = true` and leaked the first handle if the second creation failed.
+5. `load_holding_lock()` accepted tombstones and expired meta keys.
+6. `dictionary::set()` released `get_dc_mut()` before `store_durably()`, allowing
+   concurrent calls to race on different dictionaries.
+
+Cleared `compressed` on error, guarded `sample_sizes.empty() || training_samples.size() < 10`,
+resized/returned `dSize` in `decompress()`, cleared on empty input and cleaned up on
+partial failure in `create_from_dictionary()`, added `!is_tomb() && !expired()` in
+`load_holding_lock()`, and serialized `dictionary::set()` with a dedicated mutex
+outside shard latches (avoiding lock-order cycles with `get_dc_mut()`).
+
+Test: `ci/thread_safety.sh`, `test/artaudittest.py` (section 4),
+`test/dictdurabilitytest.py`, `test/retrievedicttest.py`,
+`test/retrievepartialdicttest.py`, and `test/crossspacestatetest.py` all passed under
+ASan+UBSan.
+
+## 1214. Fix signed `char` UB in `src/glob.cpp` and honor `nocase` on bracket escapes [30-12-2026]
+TODO 1270. `src/glob.cpp` passed signed `char` values to `tolower((int)...)` in six
+places (undefined behavior for bytes `>= 0x80` on signed-`char` platforms), compared
+`[a-z]` endpoints as signed `char`, and checked `pattern[0] == string[0]` without
+`nocase` for escaped literals inside `[...]`.
+
+Replaced all six calls with `unsigned char` casts / `fold_eq()`, compared bracket
+range bounds as `unsigned char`, and used `fold_eq()` for escaped literals inside
+`[...]`.
+
+Test: added bracket-escape `nocase`, `0xff`, unsigned range `[\x7e-\x81]`, and
+`*\x80*` checks to `test/globpatterntest.cpp` (passed under ASan+UBSan) and high-bit
+UTF-8 `KEYS` bracket-range check in `test/artaudittest.py` (section 5).

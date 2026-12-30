@@ -3478,6 +3478,12 @@ else()
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
         set_tests_properties(TestAuthHttpAudit PROPERTIES LABELS "short" ENVIRONMENT
                 "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+        # ART core, node expansion, key_range, dictionary_compressor, and glob audit - TODO 1264-1270
+        add_test(NAME TestArtAudit
+                COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/artaudittest.py
+                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(TestArtAudit PROPERTIES LABELS "short" ENVIRONMENT
+                "BARCHD=${CMAKE_BINARY_DIR}/barchd")
         # KEYS over DEPENDS takes the latch to look in the space on top, so defrag
         # can't hide a tomb from it - TODO 1157
         add_test(NAME TestKeysDefrag

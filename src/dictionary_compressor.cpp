@@ -90,7 +90,7 @@ const dictionary_compressor::buffer_type& dictionary_compressor::compress(art::v
         );
 
         if (ZSTD_isError(cSize)) {
-            // Handle error, for now returning empty
+            compressed.clear();
             return compressed;
         }
 
@@ -124,6 +124,10 @@ bool dictionary_compressor::add_sample(art::value_type data, buffer_type& traine
 }
 
 bool dictionary_compressor::train_dictionary(buffer_type& dictionary_data) {
+    if (sample_sizes.empty() || training_samples.size() < 10) {
+        dictionary_data.clear();
+        return false;
+    }
     dictionary_data.resize(training_samples.size()/10);
 
     // ZSTD_trainFromBuffer requires samples to be concatenated in a single buffer
@@ -203,32 +207,48 @@ art::value_type dictionary_compressor::decompress(art::value_type compressed_dat
     if (ZSTD_isError(dSize)) {
         fail(ZSTD_getErrorName(dSize));
     }
+    if (dSize != rSize) {
+        decompressed.resize(dSize);
+    }
 
-    return {decompressed.data(), decompressed.size()};
+    return {decompressed.data(), dSize};
 }
 
 void dictionary_compressor::create_from_dictionary(const buffer_type& other_dictionary_data) {
+    if (other_dictionary_data.empty()) {
+        clear();
+        return;
+    }
 
     if (cdict) ZSTD_freeCDict(cdict);
     if (ddict) ZSTD_freeDDict(ddict);
+    cdict = nullptr;
+    ddict = nullptr;
     dict_ready = false;
+    current_id.store(0, std::memory_order_release);
 
     // Create Contexts
     cdict = ZSTD_createCDict(other_dictionary_data.data(), other_dictionary_data.size(), 3); // Compression level 3
     ddict = ZSTD_createDDict(other_dictionary_data.data(), other_dictionary_data.size());
+    if (!cdict || !ddict) {
+        if (cdict) ZSTD_freeCDict(cdict);
+        if (ddict) ZSTD_freeDDict(ddict);
+        cdict = nullptr;
+        ddict = nullptr;
+        dictionary_data.clear();
+        count_dicts();
+        return;
+    }
     count_dicts();
 
-    if (cdict && ddict) {
-        dictionary_data = other_dictionary_data;
-        current_id.store(id_of(dictionary_data), std::memory_order_release);
-        dict_ready = true;
-        // Clear training data to free memory
-        training_samples.clear();
-        training_samples.shrink_to_fit();
-        sample_sizes.clear();
-        sample_sizes.shrink_to_fit();
-    }
-
+    dictionary_data = other_dictionary_data;
+    current_id.store(id_of(dictionary_data), std::memory_order_release);
+    dict_ready = true;
+    // Clear training data to free memory
+    training_samples.clear();
+    training_samples.shrink_to_fit();
+    sample_sizes.clear();
+    sample_sizes.shrink_to_fit();
 }
 void dictionary_compressor::clear() {
     dict_ready = false;
@@ -238,6 +258,8 @@ void dictionary_compressor::clear() {
     cdict = nullptr;
     ddict = nullptr;
     count_dicts();
+    dictionary_data.clear();
+    dictionary_data.shrink_to_fit();
     sample_sizes.clear();
     training_samples.clear();
 }
@@ -771,6 +793,10 @@ namespace dictionary {
             err = "an empty dictionary";
             return false;
         }
+        // Serialize concurrent DICTIONARY SET calls without holding get_dc_mut()
+        // across store_durably() (which takes shard latches) - TODO 1269.
+        static std::mutex set_mu;
+        std::lock_guard set_guard(set_mu);
         const std::string name = space->get_name();
         dictionary_compressor::buffer_type want(data.begin(), data.end());
         {
@@ -832,7 +858,7 @@ namespace dictionary {
         dictionary_compressor::buffer_type bytes;
         if (auto t = store.shard_for(k)) {
             auto n = t->search(k);
-            if (!n.null() && n.is_leaf) {
+            if (!n.null() && n.is_leaf && !n.const_leaf()->is_tomb() && !n.const_leaf()->expired()) {
                 auto v = n.const_leaf()->raw_value();
                 bytes.assign(v.begin(), v.end());
             }

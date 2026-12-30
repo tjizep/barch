@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -124,6 +125,23 @@ static void keys() {
     check((int64_t) whole.size() == kept, "a filter in both regions keeps what it should (" + std::to_string(whole.size()) + ")");
     check(pages == whole, "and its pages by offset add up to it");
     check(barch::text_held_peak() <= most_held, "holding a bounded number");
+
+    // TODO 1268: filtered text_range with LIMIT on a plain-only space (!has_comp)
+    auto plain_space = barch::key_space::make_scratch();
+    auto pacc = barch::functions::store_for_owner(plain_space);
+    for (int i = 0; i < 200; ++i)
+        pacc.set(num(i), "v" + std::to_string(i), err);
+    barch::key_filter only_late = [](art::value_type k) {
+        return memmem(k.bytes, k.size, "0015", 4) != nullptr;
+    };
+    std::vector<std::string> late;
+    barch::text_range(plain_space, art::value_type{"k", 1}, art::value_type{"l", 1}, 5, into(late), only_late, 2);
+    check(late.size() == 5, "filtered plain-only range with LIMIT+OFFSET finds matches past raw limit (" + std::to_string(late.size()) + ")");
+    // huge limit + offset must not overflow signed int64_t
+    std::vector<std::string> huge;
+    barch::text_range(plain_space, art::value_type{"k", 1}, art::value_type{"l", 1},
+                      std::numeric_limits<int64_t>::max(), into(huge), only_late, 1);
+    check(huge.size() == 9, "filtered range with INT64_MAX limit + offset does not overflow (" + std::to_string(huge.size()) + ")");
 }
 
 static void values() {

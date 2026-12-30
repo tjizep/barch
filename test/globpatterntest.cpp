@@ -71,6 +71,14 @@ int main() {
     exact({"a[", "ab[", "a[bc"}, "ab");
     exact({"*["}, "abc");
 
+    // TODO 1270: unsigned char handling for high-bit bytes and nocase bracket escapes
+    check(match("[\\a]", "A", 1) == 1, "escaped literal inside [...] obeys nocase");
+    check(match("[\\a]", "A", 0) == 0, "escaped literal inside [...] stays case-sensitive");
+    check(match("\xff", "\xff", 1) == 1, "high-bit 0xff matches under nocase without UB");
+    check(match("[\x7e-\x81]", "\x80", 0) == 1, "bracket range across 0x7f/0x80 uses unsigned byte order");
+    check(match("[\x7e-\x81]", "a", 0) == 0, "bracket range across 0x7f/0x80 does not wrap negatively");
+    check(match("*\x80*", "abc\x80xyz", 1) == 1, "star pattern with high-bit byte under nocase");
+
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

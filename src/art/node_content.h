@@ -476,25 +476,25 @@ namespace art {
             if (KEYS < dat.occupants) {
                 return dat.occupants;
             }
-            if (operbits & (eq & gt)) {
+            if ((operbits & (eq | gt)) == (eq | gt)) {
                 for (i = 0; i < dat.occupants; ++i) {
                     if (dat.keys[i] >= c)
                         return i;
                 }
-                if (operbits == (eq & gt)) return data().occupants;
+                if (operbits == (eq | gt)) return data().occupants;
             }
             if (operbits & eq) {
                 if (KEYS > 0) {
                     auto at = (const uint8_t*)memchr(dat.keys, c, dat.occupants);
-                    return at - dat.keys;
+                    return at ? static_cast<unsigned>(at - dat.keys) : dat.occupants;
                 }
             }
-            if (operbits & (eq & lt) && KEYS > 0) {
+            if ((operbits & (eq | lt)) == (eq | lt) && KEYS > 0) {
                 for (i = 0; i < dat.occupants; ++i) {
                     if (dat.keys[i] <= c)
                         return i;
                 }
-                if (operbits == (eq & lt)) return data().occupants;
+                if (operbits == (eq | lt)) return data().occupants;
             }
 
             if (operbits & gt && KEYS > 0) {
@@ -632,15 +632,15 @@ namespace art {
 
         void set_children(unsigned dpos, const node *other, unsigned spos, unsigned count) override {
             check_object();
-            if (dpos < SIZE && count <= SIZE) {
+            if (dpos <= SIZE && count <= SIZE - dpos) {
                 auto &dat = nd();
 
-                for (unsigned d = dpos; d < count; ++d) {
+                for (unsigned d = 0; d < count; ++d) {
                     auto n = other->get_child(d + spos);
                     if (n.is_leaf) {
-                        dat.leaves[d] = n.logical;
+                        dat.leaves[d + dpos] = n.logical;
                     } else
-                        dat.children[d] = n;
+                        dat.children[d + dpos] = n;
                 }
                 for (unsigned t = 0; t < count; ++t) {
                     dat.types[t + dpos] = other->child_type(t + spos);
@@ -708,8 +708,17 @@ namespace art {
                 abort_with("invalid occupant count");
             }
             this->copy_header(s);
-            set_keys(s->get_keys(), s->data().occupants);
-            set_children(0, (node *) s, 0, s->data().occupants);
+            if constexpr (KEYS == 256) {
+                // node48: sparse 256-byte key map and sparse 48 child slots
+                set_keys(s->get_keys(), KEYS);
+                set_children(0, (node *) s, 0, SIZE);
+            } else if constexpr (KEYS == 0) {
+                // node256: direct-indexed 256 child slots (occupants may be 0 mid-growth)
+                set_children(0, (node *) s, 0, SIZE);
+            } else {
+                set_keys(s->get_keys(), s->data().occupants);
+                set_children(0, (node *) s, 0, s->data().occupants);
+            }
             if (data().occupants != s->data().occupants) {
                 abort();
             }

@@ -228,9 +228,10 @@ namespace art {
 
 
 unsigned art::node::check_prefix(const unsigned char *key, unsigned key_len, unsigned depth) const {
+    if (depth >= key_len) return 0;
     auto &d = data();
-    unsigned max_cmp = std::min<int>(std::min<int>(d.prefix_len(), max_prefix_llength),
-                                     (int) key_len - (int) depth);
+    unsigned max_cmp = std::min<unsigned>(std::min<unsigned>(d.prefix_len(), max_prefix_llength),
+                                          key_len - depth);
     unsigned idx;
 
     for (idx = 0; idx < max_cmp; idx++) {
@@ -251,7 +252,10 @@ static void page_iterator_ptr_(const uint8_t* page_data, unsigned size, unsigned
     size_t deleted = 0;
     size_t pos = from;
     for (auto i = page_data+from; i < e;) {
+        if ((size_t) (e - i) < sizeof(art::leaf)) break;
         const art::leaf *l = (art::leaf *) i;
+        const size_t step = l->next_leaf();
+        if (step == 0 || (size_t) (e - i) < step) break;
         if (l->deleted()) {
             deleted++;
         } else {
@@ -259,8 +263,8 @@ static void page_iterator_ptr_(const uint8_t* page_data, unsigned size, unsigned
                 return;
             }
         }
-        pos += l->next_leaf();
-        i += l->next_leaf();
+        pos += step;
+        i += step;
     }
 }
 void art::page_iterator_ptr(const uint8_t* page_data, unsigned size, std::function<bool(const leaf *, uint32_t pos)> cb, unsigned from) {

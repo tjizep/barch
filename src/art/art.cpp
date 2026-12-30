@@ -25,21 +25,25 @@ static void destroy_node(const art::node_ptr& n) {
         return;
     }
     // Handle each node type
-    int i, idx;
     switch (n->type()) {
         case art::node_4:
         case art::node_16:
-        case art::node_256:
-            for (i = 0; i < n->data().occupants; i++) {
-                free_node(n->get_node(i));
+            for (int i = 0; i < n->data().occupants; i++) {
+                destroy_node(n->get_node(i));
             }
             break;
         case art::node_48:
-            for (i = 0; i < 256; i++) {
-                idx = n->get_key(i);
+            for (int i = 0; i < 256; i++) {
+                int idx = n->get_key(i);
                 if (!idx) continue;
 
-                free_node(n->get_node(i));
+                destroy_node(n->get_node(idx - 1));
+            }
+            break;
+        case art::node_256:
+            for (int i = 0; i < 256; i++) {
+                if (!n->has_child(i)) continue;
+                destroy_node(n->get_node(i));
             }
             break;
         default:
@@ -217,7 +221,8 @@ static bool zip_update
     art::node_ptr p = te.parent;
     if (!p.null() && p != new_node) {
 
-        art::node_ptr p1 = p.modify()->expand_pointers(te.child, {new_node});
+        art::node_ptr p1 = p;
+        p1 = p.modify()->expand_pointers(p1, {new_node});
         p1.modify()->set_child(te.child_ix, new_node);
         if (p1 != p) {
             return zip_update(++it, rend, p1);
@@ -361,40 +366,61 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
     constexpr unsigned k_path = 64;
     struct search_path {
         art::trace_element el[k_path];
+        std::vector<art::trace_element> dyn;
         unsigned n{0};
+        void clear() {
+            n = 0;
+            dyn.clear();
+        }
+        void push(const art::trace_element& te) {
+            if (dyn.empty()) {
+                if (n < k_path) [[likely]] {
+                    el[n++] = te;
+                    return;
+                }
+                dyn.assign(el, el + k_path);
+            }
+            dyn.push_back(te);
+            ++n;
+        }
+        art::trace_element& back() {
+            return dyn.empty() ? el[n - 1] : dyn[n - 1];
+        }
+        void pop() {
+            if (!dyn.empty())
+                dyn.pop_back();
+            --n;
+        }
     };
     static thread_local search_path sp;
-    auto *path = sp.el;
-    unsigned &np = sp.n;
-    np = 0;
+    sp.clear();
 
     auto path_extend_min = [&]() -> bool {
-        if (np == 0) {
+        if (sp.n == 0) {
             auto te = first_child_off(t->root);
             if (te.empty()) return false;
-            path[np++] = te;
+            sp.push(te);
         }
-        while (np < k_path) {
-            auto c = path[np - 1].child;
+        for (;;) {
+            auto c = sp.back().child;
             if (c.null()) return false;
             if (c.is_leaf) return true;
             auto u = first_child_off(c);
             if (u.empty()) return false;
-            path[np++] = u;
+            sp.push(u);
         }
-        return false;
     };
     auto path_increment = [&]() -> bool {
-        while (np) {
-            auto npt = increment_te(path[np - 1]);
+        while (sp.n) {
+            auto npt = increment_te(sp.back());
             if (!npt.valid()) {
-                --np;
+                sp.pop();
             } else {
-                path[np - 1] = npt;
+                sp.back() = npt;
                 break;
             }
         }
-        if (np == 0) return false;
+        if (sp.n == 0) return false;
         return path_extend_min();
     };
 
@@ -405,10 +431,10 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
     while (!n.null()) {
         if (n.is_leaf) {
             auto l = n.peek_leaf();
-            if (np == 0)
+            if (sp.n == 0)
                 return (l->get_key() < key || l->expired()) ? nullptr : n;
             for (uint64_t i = 0;; ++i) {
-                auto c = path[np - 1].child;
+                auto c = sp.back().child;
                 if (!c.is_leaf) return nullptr;
                 l = c.peek_leaf();
                 if (l->get_key() < key || l->expired()) {
@@ -420,7 +446,7 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
                     statistics::max_spin = i;
                 }
             }
-            return path[np - 1].child;
+            return sp.back().child;
         }
         auto &d = n->data();
         if (d.prefix_len()) {
@@ -462,13 +488,10 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
             if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
                 return nullptr;
             }
-            path_increment();
+            if (!path_increment()) return nullptr;
             break;
         }
-        if (np >= k_path) {
-            abort_with("search path too deep");
-        }
-        path[np++] = te;
+        sp.push(te);
         /*
          * `lower_bound_child` is a true lower bound, so a child that is not equal
          * is strictly greater - and the path to here matched the key byte for
@@ -488,7 +511,7 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
     }
     if (!path_extend_min()) return nullptr;
     for (uint64_t i = 0;; ++i) {
-        auto c = path[np - 1].child;
+        auto c = sp.back().child;
         if (!c.is_leaf) return nullptr;
         auto l = c.peek_leaf();
         if (l->get_key() < key || l->expired()) {
@@ -500,7 +523,7 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
             statistics::max_spin = i;
         }
     }
-    return path[np - 1].child;
+    return sp.back().child;
 }
 
 /*
@@ -579,7 +602,7 @@ static art::node_ptr inner_lower_bound(art::trace_list &trace, const art::tree *
             if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
                 return nullptr;
             }
-            increment_trace(t->root, trace);
+            if (!increment_trace(t->root, trace)) return nullptr;
             break;
             //return nullptr;
         }
@@ -896,14 +919,21 @@ art::node_ptr art::find(const tree* t, value_type key) {
 #include "iterator.h"
 
 art::raw_iterator::iterator(barch::shard_ptr t) : t(t) {
-    if (!t) return;
-    auto lb = t->raw_minimum(); //inner_min_bound(tl, t, key);
-    if (lb.null()) return;
-    const art::leaf *al = lb.peek_leaf();
-    if (!al) {
+    if (!t || !t->get_tree_size()) return;
+    auto root = t->get_root();
+    if (root.null()) return;
+    if (root.is_leaf) {
+        c = root;
+        return;
+    }
+    if (!extend_trace_min(root, tl)) {
         tl.clear();
-    } else {
-        c = last_node(tl);
+        return;
+    }
+    c = last_node(tl);
+    if (!c.is_leaf) {
+        tl.clear();
+        c = nullptr;
     }
 }
 
@@ -1168,15 +1198,16 @@ int64_t art::fast_distance(const trace_list &ia, const trace_list &b) {
 }
 
 int64_t art::raw_iterator::distance(const iterator &other) const {
+    if (!ok() || !other.ok()) return 0;
     iterator a = *this;
-    iterator b = other;
+    const auto end_key = other.key();
     int64_t r = 0;
-    while (a.ok() && a.key() <= b.key()) {
+    while (a.ok() && a.key() <= end_key) {
         //log_encoded_key(a.key());
         ++r;
         auto kprev = a.key();
         a.next();
-        if (a.key() < kprev) {
+        if (a.ok() && a.key() < kprev) {
             abort_with("invalid key order");
         }
     }
@@ -1184,6 +1215,7 @@ int64_t art::raw_iterator::distance(const iterator &other) const {
 }
 
 int64_t art::raw_iterator::distance(value_type other, bool traced) const {
+    if (!ok()) return 0;
     iterator a = *this;
     int64_t r = 0;
     auto prev = a.key();
@@ -1196,7 +1228,7 @@ int64_t art::raw_iterator::distance(value_type other, bool traced) const {
             abort_with("invalid key order");
         }
         prev = a.key();
-
+        ++r;
         a.next();
     }
     return r;
@@ -1327,7 +1359,10 @@ art::node_ptr art::maximum(const art::tree *t) {
 }
 
 static unsigned longest_common_prefix(const art::leaf *l1, const art::leaf *l2, int depth) {
-    unsigned max_cmp = std::min<unsigned>(l1->key_len(), l2->key_len()) - depth;
+    const unsigned min_len = std::min<unsigned>(l1->key_len(), l2->key_len());
+    if (depth < 0 || (unsigned) depth >= min_len)
+        return 0;
+    unsigned max_cmp = min_len - (unsigned) depth;
     unsigned idx;
     for (idx = 0; idx < max_cmp; idx++) {
         if (l1->key()[depth + idx] != l2->key()[depth + idx])
@@ -1343,26 +1378,31 @@ static unsigned longest_common_prefix(const art::leaf *l1, const art::leaf *l2, 
 ;
 
 static int prefix_mismatch(const art::node_ptr &n, art::value_type key, unsigned depth) {
-    int kd = key.length() - depth; // this can be negative ?
-    int max_cmp = std::min<int>(std::min<int>(art::max_prefix_llength, n->data().prefix_len()), kd);
-    int idx;
+    if (depth >= key.length())
+        return 0;
+    unsigned kd = key.length() - depth;
+    unsigned max_cmp = std::min<unsigned>(std::min<unsigned>(art::max_prefix_llength, n->data().prefix_len()), kd);
+    unsigned idx;
     auto &dat = n->data();
     for (idx = 0; idx < max_cmp; idx++) {
         if (dat.partial[idx] != key[depth + idx])
-            return idx;
+            return (int) idx;
     }
 
     // If the prefix is short we can avoid finding a leaf
     if (dat.prefix_len() > art::max_prefix_llength) {
         // Prefix is longer than what we've checked, find a leaf
         const art::leaf *l = inner_minimum(n).const_leaf();
-        max_cmp = std::min<unsigned>(l->key_len(), key.length()) - depth; // may be negative
+        const unsigned min_len = std::min<unsigned>(l->key_len(), key.length());
+        if (depth >= min_len)
+            return (int) idx;
+        max_cmp = min_len - depth;
         for (; idx < max_cmp; idx++) {
             if (l->key()[idx + depth] != key[depth + idx])
-                return idx;
+                return (int) idx;
         }
     }
-    return idx;
+    return (int) idx;
 }
 
 /**
@@ -2092,9 +2132,13 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                 auto e = i + size;
                 uint64_t misses = 0;
                 std::string tmp;
-                while (i != e) {
+                while (i < e) {
+                    if ((size_t) (e - i) < sizeof(leaf)) {
+                        throw std::runtime_error("art::glob: truncated leaf");
+                    }
                     const leaf *l = (const leaf *) i;
-                    if (l->key_len() > size) {
+                    const size_t step = l->next_leaf();
+                    if (l->key_len() > size || step == 0 || (size_t) (e - i) < step) {
                         throw std::runtime_error("art::glob: key too long");
                     }
                     // what a GET sees and nothing else - TODO 915, 1127
@@ -2119,7 +2163,7 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                                 } catch (const std::exception&) {
                                     unreadable.fetch_add(1, std::memory_order_relaxed);
                                     ++misses;
-                                    i += l->next_leaf();
+                                    i += step;
                                     continue;
                                 }
                             }
@@ -2143,7 +2187,7 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                                 if (tmp.empty()) {
                                     if (art::is_container_lead(*l->get_key().bytes)) {
                                         ++misses;      // the member index names nothing
-                                        i += l->next_leaf();
+                                        i += step;
                                         continue;
                                     }
                                     tmp = encoded_key_as_string(l->get_key());
@@ -2159,7 +2203,7 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                             ++misses;
                         }
                     }
-                    i += l->next_leaf();
+                    i += step;
                 }
 
                 return true;
@@ -2185,6 +2229,7 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
         // count every one of them bumps is atomic - TODO 500. As a plain int64_t the
         // increments raced, lost some, and max_count cut off in the wrong place
         std::atomic<int64_t> counter{0};
+        std::atomic<uint64_t> unreadable{0};
         // this is a multi-threaded iterator and care should be taken
         t->get_leaves().iterate_pages(t->latch,
             [&](size_t size, size_t unused(padd), const heap::buffer<uint8_t> &page)-> bool {
@@ -2192,9 +2237,13 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                 auto i = page.begin();
                 auto e = i + size;
                 uint64_t misses = 0;
-                while (i != e) {
+                while (i < e) {
+                    if ((size_t) (e - i) < sizeof(leaf)) {
+                        throw std::runtime_error("art::values: truncated leaf");
+                    }
                     const leaf *l = (const leaf *) i;
-                    if (l->key_len() > size) {
+                    const size_t step = l->next_leaf();
+                    if (l->key_len() > size || step == 0 || (size_t) (e - i) < step) {
                         throw std::runtime_error("art::glob: key too long");
                     }
                     // a tomb holds no value to match - TODO 1127
@@ -2204,7 +2253,18 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                             return false;
                         }
 
-                        if (1 == glob::stringmatchlen(pattern, l->raw_value(), 0)) {
+                        value_type td = l->raw_value();
+                        if (l->is_compressed()) {
+                            try {
+                                td = dictionary::decompress(t->name, td);
+                            } catch (const std::exception&) {
+                                unreadable.fetch_add(1, std::memory_order_relaxed);
+                                ++misses;
+                                i += step;
+                                continue;
+                            }
+                        }
+                        if (1 == glob::stringmatchlen(pattern, td, 0)) {
                             if (!cb(*l)) {
                                 return false;
                             }
@@ -2212,11 +2272,15 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                             ++misses;
                         }
                     }
-                    i += l->next_leaf();
+                    i += step;
                 }
 
                 return true;
             });
+        if (const auto n = unreadable.load(std::memory_order_relaxed)) {
+            barch::err({"a value match in", t->name, "skipped", n,
+                        "compressed values it could not read"});
+        }
     } catch (const std::bad_alloc& e) {
         no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {

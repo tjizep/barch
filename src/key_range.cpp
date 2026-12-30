@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <string_view>
 
 namespace {
@@ -111,7 +112,7 @@ struct cursor {
     cursor(barch::sharded_store& store, art::value_type lo, art::value_type hi, bool plain,
            const barch::key_filter& keep, int64_t want)
         : store(store), hi(hi), plain(plain), keep(keep),
-          most(want > 0 ? std::min(want, batch) : batch), from(lo.chars(), lo.size) {}
+          most(!keep && want > 0 ? std::min(want, batch) : batch), from(lo.chars(), lo.size) {}
 
     /** whether a key is held, walking batches until one is or the region ends */
     bool fill() {
@@ -214,7 +215,11 @@ static void text_walk(const key_space_ptr& space, art::value_type lo, art::value
     if (offset < 0)
         offset = 0;
     // what a region need hand out at most: the skipped keys and the ones sent
-    const int64_t want = limit > 0 ? limit + offset : limit;
+    const int64_t want = limit > 0
+        ? (offset > std::numeric_limits<int64_t>::max() - limit
+               ? std::numeric_limits<int64_t>::max()
+               : limit + offset)
+        : limit;
     lo = checked_bound(lo);
     hi = checked_bound(hi);
     sharded_store store(space);
@@ -234,6 +239,26 @@ static void text_walk(const key_space_ptr& space, art::value_type lo, art::value
     const bool has_comp = comp.fill();
     note_held(comp.held.size());
     if (!has_comp) {
+        if (keep && limit > 0) {
+            // sharded_store::range counts unfiltered keys against its limit, so a
+            // filtered bounded walk pages through cursor<values> instead - TODO 1268
+            cursor<values> flat(store, plain_l, plain_h, true, keep, want);
+            int64_t sent = 0;
+            int64_t drop = offset;
+            while (sent < limit && flat.fill()) {
+                note_held(flat.held.size());
+                const found& f = flat.top();
+                if (drop > 0) {
+                    --drop;
+                } else {
+                    cb(art::value_type{f.encoded.data(), f.encoded.size()},
+                       art::value_type{f.value.data(), f.value.size()});
+                    ++sent;
+                }
+                ++flat.at;
+            }
+            return;
+        }
         int64_t sent = 0;
         // with a filter the offset counts what the filter lets through, which the
         // node counts can't know, so the skipped keys are walked and dropped here
@@ -251,11 +276,11 @@ static void text_walk(const key_space_ptr& space, art::value_type lo, art::value
             ++sent;
         };
         if constexpr (values)
-            store.range_entries(plain_l, plain_h, keep ? want : limit,
+            store.range_entries(plain_l, plain_h, keep ? 0 : limit,
                                 [&](art::value_type key, const art::node_ptr& n) { each(key, &n); },
                                 keep ? 0 : offset);
         else
-            store.range(plain_l, plain_h, keep ? want : limit,
+            store.range(plain_l, plain_h, keep ? 0 : limit,
                         [&](art::value_type key) { each(key, nullptr); }, keep ? 0 : offset);
         return;
     }

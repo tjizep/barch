@@ -150,11 +150,7 @@ static int asterisk_impl(const char *pattern,
                 }
                 /* fall through */
             default:
-                if (!nocase) {
-                    if (pattern[0] != string[0]) return 0; /* no match */
-                } else {
-                    if (tolower((int) pattern[0]) != tolower((int) string[0])) return 0; /* no match */
-                }
+                if (!fold_eq(pattern[0], string[0], nocase)) return 0; /* no match */
                 string++;
                 stringLen--;
                 break;
@@ -239,32 +235,28 @@ int glob::stringmatchlen_impl(const char *pattern,
                     } else if (pattern[0] == '\\' && patternLen >= 2) {
                         pattern++;
                         patternLen--;
-                        if (pattern[0] == string[0]) match = 1;
+                        if (fold_eq(pattern[0], string[0], nocase)) match = 1;
                     } else if (pattern[0] == ']') {
                         break;
                     } else if (patternLen >= 3 && pattern[1] == '-') {
-                        int start = pattern[0];
-                        int end = pattern[2];
-                        int c = string[0];
+                        int start = (unsigned char) pattern[0];
+                        int end = (unsigned char) pattern[2];
+                        int c = (unsigned char) string[0];
                         if (start > end) {
                             int t = start;
                             start = end;
                             end = t;
                         }
                         if (nocase) {
-                            start = tolower(start);
-                            end = tolower(end);
-                            c = tolower(c);
+                            start = tolower((unsigned char) start);
+                            end = tolower((unsigned char) end);
+                            c = tolower((unsigned char) c);
                         }
                         pattern += 2;
                         patternLen -= 2;
                         if (c >= start && c <= end) match = 1;
                     } else {
-                        if (!nocase) {
-                            if (pattern[0] == string[0]) match = 1;
-                        } else {
-                            if (tolower((int) pattern[0]) == tolower((int) string[0])) match = 1;
-                        }
+                        if (fold_eq(pattern[0], string[0], nocase)) match = 1;
                     }
                     pattern++;
                     patternLen--;
@@ -282,11 +274,7 @@ int glob::stringmatchlen_impl(const char *pattern,
                 }
             /* fall through */
             default:
-                if (!nocase) {
-                    if (pattern[0] != string[0]) return 0; /* no match */
-                } else {
-                    if (tolower((int) pattern[0]) != tolower((int) string[0])) return 0; /* no match */
-                }
+                if (!fold_eq(pattern[0], string[0], nocase)) return 0; /* no match */
                 string++;
                 stringLen--;
                 break;

@@ -54,21 +54,6 @@ std::string past(const std::string& prefix) {
     return {};
 }
 
-std::string field_str(const std::string& raw, const char* name) {
-#ifdef BARCH_HAS_SIMDJSON
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(raw).get(doc) != simdjson::SUCCESS)
-        return {};
-    std::string_view v;
-    if (doc[name].get(v) == simdjson::SUCCESS)
-        return std::string(v);
-#else
-    (void) raw; (void) name;
-#endif
-    return {};
-}
-
 bool parse_record(const std::string& raw, barch::fs::entry& into, bool& is_dir) {
     is_dir = false;
 #ifdef BARCH_HAS_SIMDJSON

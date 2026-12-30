@@ -251,11 +251,11 @@ elseif (NOT _nk_vector MATCHES "#if defined\\(_WIN32\\)\n        return static_c
     message(FATAL_ERROR "numkong's vector.hpp has moved; the MinGW aligned_alloc patch no longer applies")
 endif ()
 add_library(numkong INTERFACE)
-target_include_directories(numkong INTERFACE ${numkong_SOURCE_DIR}/include)
+target_include_directories(numkong SYSTEM INTERFACE ${numkong_SOURCE_DIR}/include)
 file(GLOB _numkong_dispatch_srcs "${numkong_SOURCE_DIR}/c/numkong.c"
         "${numkong_SOURCE_DIR}/c/dispatch_*.c")
 add_library(numkong_dispatch STATIC ${_numkong_dispatch_srcs})
-target_include_directories(numkong_dispatch PUBLIC ${numkong_SOURCE_DIR}/include)
+target_include_directories(numkong_dispatch SYSTEM PUBLIC ${numkong_SOURCE_DIR}/include)
 target_compile_definitions(numkong_dispatch PUBLIC NK_DYNAMIC_DISPATCH=1
         # NumKong's dispatch functions are built for a dll, and since v7.8.5 a
         # Windows consumer gets __declspec(dllimport) for them - which a static
@@ -277,7 +277,7 @@ if (NOT simdjson_POPULATED)
     FetchContent_Populate(simdjson)
 endif ()
 add_library(simdjson_amalg OBJECT ${simdjson_SOURCE_DIR}/singleheader/simdjson.cpp)
-target_include_directories(simdjson_amalg PUBLIC ${simdjson_SOURCE_DIR}/singleheader)
+target_include_directories(simdjson_amalg SYSTEM PUBLIC ${simdjson_SOURCE_DIR}/singleheader)
 target_compile_options(simdjson_amalg PRIVATE -w)
 
 FetchContent_Declare(
@@ -413,7 +413,8 @@ function(barch_win32_settings tgt)
             ${luau_SOURCE_DIR}/CodeGen/include)
     target_include_directories(${tgt} PRIVATE
             ${CMAKE_CURRENT_BINARY_DIR}/generated
-            ${BARCH_ROOT}/src
+            ${BARCH_ROOT}/src)
+    target_include_directories(${tgt} SYSTEM PRIVATE
             ${BARCH_ROOT}/external/include
             ${asio_SOURCE_DIR}/asio/include
             ${fast_float_SOURCE_DIR}/include

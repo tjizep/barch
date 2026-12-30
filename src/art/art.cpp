@@ -2130,7 +2130,6 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                 if (!size) return true;
                 auto i = data.begin();
                 auto e = i + size;
-                uint64_t misses = 0;
                 std::string tmp;
                 while (i < e) {
                     if ((size_t) (e - i) < sizeof(leaf)) {
@@ -2162,7 +2161,6 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                                     td = dictionary::decompress(t->name, td);
                                 } catch (const std::exception&) {
                                     unreadable.fetch_add(1, std::memory_order_relaxed);
-                                    ++misses;
                                     i += step;
                                     continue;
                                 }
@@ -2186,8 +2184,7 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                                 tmp = encoded_container_name(l->get_key());
                                 if (tmp.empty()) {
                                     if (art::is_container_lead(*l->get_key().bytes)) {
-                                        ++misses;      // the member index names nothing
-                                        i += step;
+                                        i += step;      // the member index names nothing
                                         continue;
                                     }
                                     tmp = encoded_key_as_string(l->get_key());
@@ -2199,8 +2196,6 @@ void art::glob(tree * t, const keys_spec &spec, value_type pattern, bool value,
                             if (!cb(*l)) {
                                 return false;
                             }
-                        } else {
-                            ++misses;
                         }
                     }
                     i += step;
@@ -2236,7 +2231,6 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                 if (!size) return true;
                 auto i = page.begin();
                 auto e = i + size;
-                uint64_t misses = 0;
                 while (i < e) {
                     if ((size_t) (e - i) < sizeof(leaf)) {
                         throw std::runtime_error("art::values: truncated leaf");
@@ -2259,7 +2253,6 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                                 td = dictionary::decompress(t->name, td);
                             } catch (const std::exception&) {
                                 unreadable.fetch_add(1, std::memory_order_relaxed);
-                                ++misses;
                                 i += step;
                                 continue;
                             }
@@ -2268,8 +2261,6 @@ void art::values(tree * t, const keys_spec &spec, value_type pattern,
                             if (!cb(*l)) {
                                 return false;
                             }
-                        } else {
-                            ++misses;
                         }
                     }
                     i += step;

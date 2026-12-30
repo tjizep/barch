@@ -55116,3 +55116,44 @@ and check both the first and last returned keys. Updated `test/bstartest.py` to 
 
 Test: compiled and ran `test/textrangetest.cpp` directly against the ASan+UBSan
 `barchd` objects (`all passed`), and syntax-checked `test/bstartest.py`.
+
+
+## 1216. Remove build warnings from third-party headers and barch sources [30-12-2026]
+TODO 1272. Builds across Ubuntu 22.04/24.04, Fedora, and Arch emitted hundreds of
+warnings from third-party headers (`simdjson.h` `-Wundef`, `numkong` `-Wunknown-pragmas`
+and `-Wunused-local-typedefs`, `crow/TinySHA1.hpp` `-Wstringop-overflow`), upstream
+FetchContent targets (`Luau`, `zstd`), and several barch source files.
+
+Changes:
+- `CMakeLists.txt` and `win32/CMakeLists.txt`: marked third-party include directories
+  `SYSTEM` (`simdjson_amalg`, `numkong`, `numkong_dispatch`, `crow`, `cofetch`,
+  `liburing`, `asio`, `fast_float`, `fmt`, `zstd`, `external/include`), dropped the
+  single-file `-Wno-undef` workaround on `simdjson_luau.cpp`, and passed `-w` to
+  upstream `Luau.*` and `libzstd_static` targets.
+- `src/foreign/driver.h`: converted the `/** ... */` comment containing `/static/*`
+  to `///` lines, eliminating 167 `-Wcomment` warnings per build.
+- `src/foreign/nk_luau.cpp`: replaced `b->rows * b->cols && bc.empty()` with
+  `b->rows > 0 && b->cols > 0 && bc.empty()` (`-Wint-in-bool-context`).
+- `src/ordered_api.cpp`: removed unused `remove_ordered(shard_ptr, ordered_keys&)`
+  and unused-but-set `responses`/`r` in `ZADD` and `ZREM`.
+- `src/fs.cpp`: removed unused `field_str()`.
+- `src/art/node_impl.cpp` and `src/art/art.cpp`: removed unused-but-set `deleted` in
+  `page_iterator_ptr_()` and `misses` in `art::glob()` / `art::values()`.
+- `src/range_index.cpp`: passed an explicit `uint32_t`-bounded `memcmp` comparator to
+  `std::sort()` in `sample_boundaries()` to eliminate GCC 13 `-Wstringop-overread`
+  in `stl_algobase.h:1848`.
+
+Test: full ASan+UBSan `barchd` rebuild completed with zero warnings from barch,
+`simdjson`, `numkong`, `crow`, `Luau`, or `zstd`; `ci/thread_safety.sh`,
+`test/artaudittest.py`, `test/rangeshardaudittest.py`, `test/zpopmaxtest.py`,
+`test/zincrbysametest.py`, and `test/fsmisstest.py` all passed.
+
+
+## 1217. Ignore `*.passed`, `*.held`, and `*.at` in `.gitignore` [30-12-2026]
+TODO 1273. Test failpoint marker files (`*.passed`, `*.held`, `*.at`) were unignored
+and easy to add by accident.
+
+Added `*.passed`, `*.held`, and `*.at` to `.gitignore`.
+
+Test: verified `git check-ignore` matches all three patterns. Noted four already-tracked
+files under `t/clusteraudittest/` that will stay tracked until removed with `git rm`.

@@ -4782,3 +4782,9 @@
 
 
 1271. [Done] Fixed `TestTextRange` `"k0015"` filter predicate and `TestBpopThread` `dead`/`live` park ordering race in `test/bstartest.py` [30-12-2026] Nr 1215 fe0fd64
+
+
+1272. [Done] Marked third-party include directories `SYSTEM`, silenced upstream `Luau`/`zstd` targets, and fixed all barch build warnings across GCC 11/13/15 [30-12-2026] Nr 1216 ea09dab
+
+
+1273. [Done] Added `*.passed`, `*.held`, and `*.at` to `.gitignore` [30-12-2026] Nr 1217 ea09dab

@@ -866,7 +866,7 @@ int matrix_matmul(lua_State* L) {
     // contiguous row-major matrix even though matrix_ud already is one -
     // try_pack takes a view, and the view over the copy outlives the call.
     auto bc = nk::matrix<T>::try_zeros({b->rows, b->cols});
-    if (b->rows * b->cols && bc.empty())
+    if (b->rows > 0 && b->cols > 0 && bc.empty())
         luaL_error(L, "nk matrix: out of memory");
     std::memcpy(bc.data(), b->v.values_data(), b->rows * b->cols * sizeof(T));
     auto packed = nk::packed_matrix<T>::try_pack(bc.as_matrix_view());

@@ -169,10 +169,6 @@ static void insert_ordered(const barch::shard_ptr& t, ordered_keys &thing, bool 
     insert_ordered(t, thing.score_key, thing.member_key, thing.value, update);
 }
 
-static void remove_ordered(const barch::shard_ptr& t, ordered_keys &thing) {
-    remove_ordered(t, thing.score_key, thing.member_key);
-}
-
 // encoded member bytes plus score, copied out of the tree for ZRANGESTORE
 using zrange_row = std::pair<std::string, double>;
 
@@ -288,8 +284,6 @@ int ZADD(caller& call, const arg_t &argv) {
 
     if (argv.size() < 4)
         return call.wrong_arity();
-    int responses = 0;
-    int r = call.ok();
     art::zadd_spec zspec(argv);
     if (zspec.parse_options() != call.ok()) {
         return call.syntax_error();
@@ -358,8 +352,7 @@ int ZADD(caller& call, const arg_t &argv) {
             return call.push_error("value is not a valid float");
         }
         if (key_ok(k) != 0 || key_ok(v) != 0) {
-            r |= call.push_null();
-            ++responses;
+            call.push_null();
             continue;
         }
 
@@ -416,8 +409,7 @@ int ZADD(caller& call, const arg_t &argv) {
         // two behaved differently
         auto score = conversion::comparable_key(sc);
         if (score.ctype() != art::tfloat && score.ctype() != art::tdouble) {
-            r |= call.push_null();
-            ++responses;
+            call.push_null();
             continue;
         }
 
@@ -427,7 +419,6 @@ int ZADD(caller& call, const arg_t &argv) {
             ++fkadded;
         }
         t->insert({}, qkey, {}, true, fc);
-        ++responses;
     }
     // a waiter on BZMPOP needs to know the set now has a member. Cheap when nobody is
     // waiting, and the only way a blocking pop on a zset ever wakes
@@ -451,8 +442,6 @@ int ZREM(caller& call, const arg_t& argv) {
 
     if (argv.size() < 3)
         return call.wrong_arity();
-    int responses = 0;
-    int r = call.ok();
     int64_t removed = 0;
     auto key = argv[1];
     if (key_ok(key) != 0) {
@@ -483,14 +472,12 @@ int ZREM(caller& call, const arg_t& argv) {
     for (size_t n = 2; n < argv.size(); ++n) {
         auto mem = argv[n];
         if (key_ok(mem) != 0) {
-            r |= call.push_null();
-            ++responses;
+            call.push_null();
             continue;
         }
         auto member = conversion::convert(mem);
         qmember->push(member);
         art::value_type wanted = qmember->create();
-        ++responses;
         auto leaf = t->search(wanted);
         if (!leaf.null() && leaf.is_leaf) {
             auto l = leaf.const_leaf();

@@ -65,6 +65,10 @@ __pycache__/
 *.id
 *.raft
 *.strace
+# test failpoint marker files
+*.passed
+*.held
+*.at
 
 # fetched by examples/browser/setup.sh, not checked in
 examples/browser/app/vue.js

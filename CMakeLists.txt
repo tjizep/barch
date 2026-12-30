@@ -382,7 +382,7 @@ if (USE_LIBURING)
             WORKING_DIRECTORY ${liburing_SOURCE_DIR})
     execute_process(COMMAND make -j4
             WORKING_DIRECTORY ${liburing_SOURCE_DIR})
-    include_directories(${liburing_SOURCE_DIR}/src/include)
+    include_directories(SYSTEM ${liburing_SOURCE_DIR}/src/include)
     set(LIBURING_LIB_PATH ${liburing_SOURCE_DIR}/src/liburing.a)
 else ()
     message("Liburing not used")
@@ -397,7 +397,7 @@ if (USE_ASIO)
             URL "https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-36-0.tar.gz"
     )
     FetchContent_MakeAvailable(asio)
-    include_directories(${asio_SOURCE_DIR}/asio/include)
+    include_directories(SYSTEM ${asio_SOURCE_DIR}/asio/include)
 else ()
     message("asio not used use -USE_ASIO=ON")
 endif()
@@ -532,7 +532,7 @@ if (ADD_FAST_FLOAT)
             GIT_TAG 517e6b8e008341fc4ebf80cc709d8b51610a888e # v8.4.0
     )
     FetchContent_MakeAvailable(fast_float)
-    include_directories(${fast_float_SOURCE_DIR}/include)
+    include_directories(SYSTEM ${fast_float_SOURCE_DIR}/include)
 endif ()
 if (ADD_FMT)
 
@@ -543,12 +543,15 @@ if (ADD_FMT)
     SET(BUILD_SHARED_LIBS FALSE)
     SET(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
     FetchContent_MakeAvailable(fmt)
-    include_directories(${fmt_SOURCE_DIR}/include)
+    include_directories(SYSTEM ${fmt_SOURCE_DIR}/include)
 endif ()
 
 if (ADD_ZSTD_COMPRESSION)
     FetchContent_MakeAvailable(zstd)
-    include_directories(${zstd_SOURCE_DIR}/lib)
+    include_directories(SYSTEM ${zstd_SOURCE_DIR}/lib)
+    if (TARGET libzstd_static)
+        target_compile_options(libzstd_static PRIVATE -w)
+    endif ()
 endif ()
 
 if (ADD_LUAU)
@@ -577,9 +580,7 @@ if (ADD_LUAU)
             Luau.Config Luau.Analysis Luau.Inliner
             Luau.Require Luau.CLI.lib isocline)
         if (TARGET ${_luau_tgt})
-            target_compile_options(${_luau_tgt} PRIVATE
-                    -Wno-unused -Wno-unused-parameter -Wno-unused-variable
-                    -Wno-error=unused-parameter -Wno-error=unused-variable)
+            target_compile_options(${_luau_tgt} PRIVATE -w)
         endif ()
     endforeach ()
     set(BARCH_HAS_LUAU ON)
@@ -610,7 +611,7 @@ if (ADD_LUAU)
     endif ()
     if (NOT TARGET numkong)
         add_library(numkong INTERFACE)
-        target_include_directories(numkong INTERFACE ${numkong_SOURCE_DIR}/include)
+        target_include_directories(numkong SYSTEM INTERFACE ${numkong_SOURCE_DIR}/include)
         # NumKong picks the native `__bf16` when the compiler is gcc or clang and
         # the target has bf16, which it tests with `__AVX512BF16__`. gcc only grew
         # the `__bf16` scalar type in 13; 11 and 12 define `__AVX512BF16__` for the
@@ -650,7 +651,7 @@ if (ADD_LUAU)
         file(GLOB _numkong_dispatch_srcs "${numkong_SOURCE_DIR}/c/numkong.c"
                 "${numkong_SOURCE_DIR}/c/dispatch_*.c")
         add_library(numkong_dispatch STATIC ${_numkong_dispatch_srcs})
-        target_include_directories(numkong_dispatch PUBLIC ${numkong_SOURCE_DIR}/include)
+        target_include_directories(numkong_dispatch SYSTEM PUBLIC ${numkong_SOURCE_DIR}/include)
         target_compile_definitions(numkong_dispatch PUBLIC NK_DYNAMIC_DISPATCH=1)
         # The kernels gate on -march, so x86-64-v3 would drop every AVX-512
         # one. barch_numkong_probes turns on each one the compiler can emit;
@@ -709,10 +710,8 @@ if (ADD_LUAU)
     endif ()
     add_library(simdjson_amalg OBJECT ${simdjson_SOURCE_DIR}/singleheader/simdjson.cpp)
     set_target_properties(simdjson_amalg PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(simdjson_amalg PUBLIC ${simdjson_SOURCE_DIR}/singleheader)
+    target_include_directories(simdjson_amalg SYSTEM PUBLIC ${simdjson_SOURCE_DIR}/singleheader)
     target_compile_options(simdjson_amalg PRIVATE -w)
-    set_source_files_properties(src/foreign/simdjson_luau.cpp PROPERTIES
-            COMPILE_OPTIONS "-Wno-undef")
     set(BARCH_HAS_SIMDJSON ON)
     message("Using simdjson for Luau simdjson.parse")
 
@@ -818,7 +817,7 @@ if (ADD_LUAU)
             add_library(cofetch INTERFACE)
             # external/include is already on the include path globally, but the
             # target carries it too so anything linking cofetch alone still works
-            target_include_directories(cofetch INTERFACE ${CMAKE_SOURCE_DIR}/external/include)
+            target_include_directories(cofetch SYSTEM INTERFACE ${CMAKE_SOURCE_DIR}/external/include)
             # consumers of a static curl must say so, or the headers declare the
             # entry points dllimport-style and the link fails on some platforms
             target_compile_definitions(cofetch INTERFACE CURL_STATICLIB)
@@ -925,7 +924,7 @@ endif ()
 
 
 include_directories(src)
-include_directories(external/include)
+include_directories(SYSTEM external/include)
 
 if (NOT TEST_OD)
     message("Testing not enabled Use -DTEST_OD=ON")
@@ -1292,7 +1291,7 @@ if (BARCH_HAS_LUAU)
                 # /static/* prefix away from anyone who wants it. See TODO 222.
                 target_compile_definitions(${tgt} PRIVATE BARCH_HAS_CROW ASIO_STANDALONE
                         CROW_DISABLE_STATIC_DIR)
-                target_include_directories(${tgt} PRIVATE ${crow_SOURCE_DIR}/include)
+                target_include_directories(${tgt} SYSTEM PRIVATE ${crow_SOURCE_DIR}/include)
                 if (USE_OPENSSL)
                     target_compile_definitions(${tgt} PRIVATE CROW_ENABLE_SSL)
                 endif ()
@@ -1315,7 +1314,7 @@ if (BARCH_HAS_LUAU)
         endif ()
         if (BARCH_HAS_CROW)
             target_compile_definitions(barchlua PRIVATE BARCH_HAS_CROW ASIO_STANDALONE CROW_DISABLE_STATIC_DIR)
-            target_include_directories(barchlua PRIVATE ${crow_SOURCE_DIR}/include)
+            target_include_directories(barchlua SYSTEM PRIVATE ${crow_SOURCE_DIR}/include)
             if (USE_OPENSSL)
                 target_compile_definitions(barchlua PRIVATE CROW_ENABLE_SSL)
             endif ()
@@ -1345,7 +1344,7 @@ if (TARGET barchlua)
         endif ()
         if (BARCH_HAS_CROW)
             target_compile_definitions(barch_luau_driver PRIVATE BARCH_HAS_CROW ASIO_STANDALONE CROW_DISABLE_STATIC_DIR)
-            target_include_directories(barch_luau_driver PRIVATE ${crow_SOURCE_DIR}/include)
+            target_include_directories(barch_luau_driver SYSTEM PRIVATE ${crow_SOURCE_DIR}/include)
             if (USE_OPENSSL)
                 target_compile_definitions(barch_luau_driver PRIVATE CROW_ENABLE_SSL)
             endif ()

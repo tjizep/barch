@@ -286,12 +286,19 @@ static heap::vector<heap::vector<uint8_t>> sample_boundaries(
             sample.push_back(std::move(k));
         }
     }
-    std::sort(sample.begin(), sample.end());
+    auto key_lt = [](const heap::vector<uint8_t>& a, const heap::vector<uint8_t>& b) {
+        const uint32_t na = static_cast<uint32_t>(a.size());
+        const uint32_t nb = static_cast<uint32_t>(b.size());
+        const uint32_t n = na < nb ? na : nb;
+        const int cmp = n ? std::memcmp(a.data(), b.data(), n) : 0;
+        return cmp != 0 ? cmp < 0 : na < nb;
+    };
+    std::sort(sample.begin(), sample.end(), key_lt);
     heap::vector<heap::vector<uint8_t>> out;
     if (sample.size() < n) return out;
     for (size_t s = 1; s < n; ++s) {
         auto at = sample[(sample.size() * s) / n];
-        if (out.empty() || out.back() < at) out.push_back(at);
+        if (out.empty() || key_lt(out.back(), at)) out.push_back(at);
     }
     return out;
 }

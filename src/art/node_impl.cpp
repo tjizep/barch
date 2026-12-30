@@ -249,16 +249,13 @@ static void page_iterator_ptr_(const uint8_t* page_data, unsigned size, unsigned
     if (!size) return;
 
     auto e = page_data + size;
-    size_t deleted = 0;
     size_t pos = from;
     for (auto i = page_data+from; i < e;) {
         if ((size_t) (e - i) < sizeof(art::leaf)) break;
         const art::leaf *l = (art::leaf *) i;
         const size_t step = l->next_leaf();
         if (step == 0 || (size_t) (e - i) < step) break;
-        if (l->deleted()) {
-            deleted++;
-        } else {
+        if (!l->deleted()) {
             if (!cb(l,pos)) {
                 return;
             }

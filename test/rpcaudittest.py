@@ -120,16 +120,26 @@ def decode_barch_variables(buf):
     return out
 
 
+WIRE_ENDIAN = b"L" if sys.byteorder == "little" else b"B"
+_barch_rpc_fresh = set()
+
+
 def barch_rpc_open():
     s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
-    # 0x00 + native-endian uint32 cmd_barch_call (4)
-    s.sendall(b"\x00" + struct.pack("=I", 4))
+    # 0x00 + 1-byte endian marker ('L'/'B') + native-endian uint32 cmd_barch_call (4)
+    s.sendall(b"\x00" + WIRE_ENDIAN + struct.pack("=I", 4))
+    _barch_rpc_fresh.add(s.fileno())
     return s
 
 
 def barch_rpc_call(s, params):
     body = encode_barch_params(params)
     s.sendall(struct.pack("=II", 1, len(body)) + body)
+    if s.fileno() in _barch_rpc_fresh:
+        _barch_rpc_fresh.discard(s.fileno())
+        peer_endian = recv_exact(s, 1)
+        if peer_endian != WIRE_ENDIAN:
+            raise AssertionError("binary RPC endianness mismatch: got %r, want %r" % (peer_endian, WIRE_ENDIAN))
     r, rsz = struct.unpack("=iI", recv_exact(s, 8))
     payload = recv_exact(s, rsz) if rsz else b""
     return r, decode_barch_variables(payload)
@@ -227,11 +237,13 @@ try:
     print("2. binary RPC parser hardening (TODO 1234)", flush=True)
     # 2a. split 2-byte header must not spin and must complete once rest arrives
     with barch_rpc_open() as s:
+        _barch_rpc_fresh.discard(s.fileno())
         body = encode_barch_params(["PING"])
         hdr = struct.pack("=II", 1, len(body))
         s.sendall(hdr[:2])
         time.sleep(0.1)
         s.sendall(hdr[2:] + body)
+        check(recv_exact(s, 1) == WIRE_ENDIAN, "first binary RPC reply starts with matching endian marker")
         r, rsz = struct.unpack("=iI", recv_exact(s, 8))
         vals = decode_barch_variables(recv_exact(s, rsz))
         check(r == 0 and vals == [("string", b"PONG")],
@@ -239,7 +251,9 @@ try:
 
     # 2b. buffers_size = 0xFFFFFFFF rejected before resize
     with barch_rpc_open() as s:
+        _barch_rpc_fresh.discard(s.fileno())
         s.sendall(struct.pack("=II", 1, 0xFFFFFFFF))
+        check(recv_exact(s, 1) == WIRE_ENDIAN, "error reply starts with matching endian marker")
         r, rsz = struct.unpack("=iI", recv_exact(s, 8))
         vals = decode_barch_variables(recv_exact(s, rsz))
         check(r == -1 and vals and vals[0][0] == "error" and "too large" in vals[0][1],
@@ -249,6 +263,7 @@ try:
 
     # 2c. bad calls != 1 closes cleanly without spinning
     with barch_rpc_open() as s:
+        _barch_rpc_fresh.discard(s.fileno())
         s.sendall(struct.pack("=I", 2))
         _, closed = read_until_close(s, timeout=5)
         check(closed, "calls != 1 closes barch_session cleanly")

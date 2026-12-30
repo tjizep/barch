@@ -75,20 +75,23 @@ try:
     print("PING behind a silent client answered in %.2fs" % (time.perf_counter() - began))
 
     # --- 2. the binary protocol, its command split over two packets --------------
+    endian = b"L" if sys.byteorder == "little" else b"B"
     b = socket.create_connection(("127.0.0.1", PORT), 5)
     b.settimeout(5)
-    b.sendall(b"\x00" + struct.pack("<I", 1)[:2])
+    hdr = b"\x00" + endian + struct.pack("=I", 1)
+    b.sendall(hdr[:3])
     time.sleep(0.3)
-    b.sendall(struct.pack("<I", 1)[2:])
-    version = b""
-    while len(version) < 4:
-        chunk = b.recv(4 - len(version))
-        assert chunk, "the binary ping closed after %d bytes" % len(version)
-        version += chunk
+    b.sendall(hdr[3:])
+    reply = b""
+    while len(reply) < 5:
+        chunk = b.recv(5 - len(reply))
+        assert chunk, "the binary ping closed after %d bytes" % len(reply)
+        reply += chunk
     b.close()
-    assert struct.unpack("<I", version)[0] > 0, "binary ping answered %r" % (version,)
+    assert reply[:1] == endian, "binary ping endian marker wrong: %r" % (reply[:1],)
+    assert struct.unpack("=I", reply[1:])[0] > 0, "binary ping answered %r" % (reply[1:],)
     silent.close()
-    print("binary ping answered version %d" % struct.unpack("<I", version)[0])
+    print("binary ping answered version %d" % struct.unpack("=I", reply[1:])[0])
 
     # --- 3. running out of fds doesn't end accepting ------------------------------
     for _ in range(FDS + 100):

@@ -50,7 +50,8 @@ N = 50
 CMD_PING = 1
 CMD_STREAM_SPACE = 5            # src/rpc/barch_rpc.h
 BIG = 64                        # 256 KiB values for part 4: 16 MiB
-RPC_SERVER_VERSION = 21         # src/rpc/constants.h
+RPC_SERVER_VERSION = 22         # src/rpc/constants.h
+WIRE_ENDIAN = b"L" if sys.byteorder == "little" else b"B"
 
 
 def start(port, data):
@@ -111,16 +112,16 @@ class FakeSource:
     def serve(self, conn):
         if self.mode == "mute":
             return
-        head = read_exact(conn, 5)          # 0x00, then the u32 command
+        head = read_exact(conn, 6)          # 0x00, 1-byte endian, then the u32 command
         if head is None:
             return
-        cmd = struct.unpack("<I", head[1:])[0]
+        cmd = struct.unpack("=I", head[2:])[0]
         if cmd == CMD_PING:
-            conn.sendall(struct.pack("<i", RPC_SERVER_VERSION))
+            conn.sendall(WIRE_ENDIAN + struct.pack("=i", RPC_SERVER_VERSION))
             return
         if self.mode == "partial":
-            # status ok, the shard count, then two bytes of the first shard
-            conn.sendall(struct.pack("<II", 0, SHARDS) + b"\x01\x00")
+            # endian marker, status ok, the shard count, then two bytes of the first shard
+            conn.sendall(WIRE_ENDIAN + struct.pack("=II", 0, SHARDS) + b"\x01\x00")
         # "after_ping" and "partial" both hold here
 
     def close(self):
@@ -187,11 +188,11 @@ try:
     rx = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     rx.connect(("127.0.0.1", LOCAL))
-    rx.sendall(b"\x00" + struct.pack("<I", CMD_STREAM_SPACE)
-               + b"".join(struct.pack("<I", len(s)) + s for s in (SPACE.encode(), b"default", b"empty")))
-    # status 0 and the shard count: the shards are frozen once these arrive
-    head = read_exact(rx, 8)
-    check(head is not None and struct.unpack("<II", head) == (0, SHARDS),
+    rx.sendall(b"\x00" + WIRE_ENDIAN + struct.pack("=I", CMD_STREAM_SPACE)
+               + b"".join(struct.pack("=I", len(s)) + s for s in (SPACE.encode(), b"default", b"empty")))
+    # endian marker, status 0 and the shard count: the shards are frozen once these arrive
+    head = read_exact(rx, 9)
+    check(head is not None and head[:1] == WIRE_ENDIAN and struct.unpack("=II", head[1:]) == (0, SHARDS),
           "a receiver that stops reading: the copy starts")
     try:
         saved = cmd(r, "SAVE")

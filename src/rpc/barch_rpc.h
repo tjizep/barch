@@ -12,6 +12,7 @@
 #include "netstat.h"
 #include "shard.h"
 #include "constants.h"
+#include "endian_check.h"
 
 enum {
     cmd_ping = 1,
@@ -377,6 +378,7 @@ namespace barch {
                 uint32_t buffers_size = to_send.size();
                 uint32_t name_size = name.size();
                 writep(stream, uint8_t{0x00});
+                writep(stream, barch::wire_endian_byte());
                 writep(stream, cmd);
                 writep(stream, message_count);
                 writep(stream, name_size);

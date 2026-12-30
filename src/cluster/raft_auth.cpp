@@ -66,9 +66,10 @@ namespace barch::cluster {
         }
     }
 
-    std::string sign_request(const std::string& secret, nuraft::req_msg& req, uint32_t group) {
+    std::string sign_request(const std::string& secret, nuraft::req_msg& req, uint32_t group, uint8_t endian) {
         hmac h(secret);
-        h.text("barch raft request 2");
+        h.text("barch raft request 3");
+        h.bytes(&endian, 1);
         h.u64(group);
         header(h, req);
         auto& entries = req.log_entries();
@@ -80,13 +81,16 @@ namespace barch::cluster {
             h.u64(b.size());
             h.bytes(b.data_begin(), b.size());
         }
-        return h.done();
+        std::string out(1, (char) endian);
+        out += h.done();
+        return out;
     }
 
     std::string sign_response(const std::string& secret, nuraft::req_msg& req, nuraft::resp_msg& resp,
-                              uint32_t group) {
+                              uint32_t group, uint8_t endian) {
         hmac h(secret);
-        h.text("barch raft response 2");
+        h.text("barch raft response 3");
+        h.bytes(&endian, 1);
         h.u64(group);
         header(h, req);
         h.u64(resp.get_term());
@@ -95,7 +99,9 @@ namespace barch::cluster {
         h.u64((uint64_t) (uint32_t) resp.get_dst());
         h.u64(resp.get_next_idx());
         h.u64(resp.get_accepted() ? 1 : 0);
-        return h.done();
+        std::string out(1, (char) endian);
+        out += h.done();
+        return out;
     }
 
     std::string sign_words(const std::string& secret, const char* what, const std::vector<std::string>& words) {

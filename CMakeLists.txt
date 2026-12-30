@@ -4319,6 +4319,13 @@ if (BARCH_CLUSTER AND TEST_OD)
     set_tests_properties(TestClusterRangeLogicalCopy PROPERTIES LABELS "short;cluster"
             ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
 
+    # endianness checks on binary RPC, RETRIEVE, Raft learner join, and Raft messaging - TODO 1274
+    add_test(NAME TestEndianAudit
+            COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/endianaudittest.py
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(TestEndianAudit PROPERTIES LABELS "short;cluster"
+            ENVIRONMENT "BARCHD=${CMAKE_BINARY_DIR}/barchd")
+
     # Raft plain writes vs pending transaction intents and Raft tx_gate exclusions - TODO 1200, 1208
     add_test(NAME TestClusterTxAudit
             COMMAND ${PYTHON3_EXEC} ${TEST_SOURCE_PATH}/clustertxaudittest.py

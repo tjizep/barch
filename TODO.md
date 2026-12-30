@@ -4788,3 +4788,6 @@
 
 
 1273. [Done] Added `*.passed`, `*.held`, and `*.at` to `.gitignore` [30-12-2026] Nr 1217 ea09dab
+
+
+1274. [Done] Added endianness checks to binary RPC connections (`rpc_server_version` 22), `RETRIEVE`, Raft learner join/ADMIT/reconcile, snapshot catchup, and normal Raft messaging [30-12-2026] Nr 1218 5a6756b

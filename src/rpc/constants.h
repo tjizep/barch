@@ -6,7 +6,7 @@
 #define BARCH_CONSTANTS_H
 // constants for rpc
 enum {
-    rpc_server_version = 21,
+    rpc_server_version = 22,
     rpc_max_param_buffer_size = 1024 * 1024 * 10,
     asynch_proccess_workers = 4,
     // threads for calls that wait on a Raft commit, and do little else meanwhile:

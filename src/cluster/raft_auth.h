@@ -4,6 +4,7 @@
 #ifndef BARCH_CLUSTER_RAFT_AUTH_H
 #define BARCH_CLUSTER_RAFT_AUTH_H
 
+#include "../endian_check.h"
 #include "nuraft.hxx"
 
 #include <string>
@@ -24,9 +25,10 @@ namespace barch::cluster {
      * passing on another group's port (TODO 1168); raft_tls covers response
      * context and replays.
      */
-    std::string sign_request(const std::string& secret, nuraft::req_msg& req, uint32_t group);
+    std::string sign_request(const std::string& secret, nuraft::req_msg& req, uint32_t group,
+                             uint8_t endian = barch::wire_endian_byte());
     std::string sign_response(const std::string& secret, nuraft::req_msg& req, nuraft::resp_msg& resp,
-                              uint32_t group);
+                              uint32_t group, uint8_t endian = barch::wire_endian_byte());
     /**
      * Hex HMAC-SHA256 of a list of words, for a RESP call one node makes to another
      * that has to show it holds the secret: CLUSTER ADMIT. `what` keeps a signature

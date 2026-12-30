@@ -209,7 +209,7 @@ namespace barch {
              * TODO 521. The received files' compressed values need it.
              */
             std::string dictionary{};
-            [[nodiscard]] bool ping() const;
+            [[nodiscard]] bool ping(std::string* err = nullptr) const;
 
         };
 

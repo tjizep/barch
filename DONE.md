@@ -55157,3 +55157,46 @@ Added `*.passed`, `*.held`, and `*.at` to `.gitignore`.
 
 Test: verified `git check-ignore` matches all three patterns. Noted four already-tracked
 files under `t/clusteraudittest/` that will stay tracked until removed with `git rm`.
+
+
+## 1218. Check endianness on binary RPC connections, Raft learners, catchup, and Raft messaging [30-12-2026]
+TODO 1274. Binary RPC connections (`cmd_ping`, `cmd_barch_call`, `cmd_stream_space` /
+`RETRIEVE`, `cmd_art_fun`) exchanged raw host-endian integers with no endianness check
+on connect. In the cluster, `CLUSTER ADMIT` stored the joiner's `layout` without
+checking endianness, `copy_from()` fell back to `logical_copy()` across different
+endianness instead of refusing, snapshot objects carried no endianness tag, and NuRaft
+messages carried no endianness check in `raft_auth`.
+
+Changes:
+- `src/endian_check.h`: added shared helpers (`native_endian_byte()`,
+  `wire_endian_byte()` with `BARCH_TEST_ENDIAN=le|be` test override,
+  `is_valid_endian_byte()`, `endian_name()`, `endian_short()`, `layout_endian()`).
+- Binary RPC (`src/rpc/constants.h`, `src/rpc/server.h`, `src/rpc/server.cpp`,
+  `src/rpc/barch_session.h`, `src/rpc/barch_rpc.h`): bumped `rpc_server_version` to 22.
+  Every binary RPC connection now sends `0x00` + 1-byte endian marker (`'L'`/`'B'`) +
+  `u32 cmd`; `process_data()` rejects invalid or mismatched markers immediately on
+  connect before dispatching. Server replies on `cmd_ping`, `cmd_barch_call` (first
+  reply of a `barch_session`), and `cmd_stream_space` also lead with the server's
+  1-byte endian marker, which clients verify before reading any native-endian integer.
+  Updated raw-binary test clients in `test/rpcaudittest.py`,
+  `test/retrievesilenttest.py`, and `test/acceptstalltest.py`.
+- Raft learners, catchup, and normal messaging (`src/cluster/cluster.cpp`,
+  `src/cluster/raft_auth.h`, `src/cluster/raft_auth.cpp`, `src/cluster/raft_group.cpp`):
+  - `copy_from()` (used by `CLUSTER JOIN` and snapshot catchup) refuses immediately on
+    endianness mismatch in `CLUSTER LAYOUT` while preserving `logical_copy()` fallback
+    for same-endian different-layout peers (e.g. `BARCH_TEST_LAYOUT="test-other-layout"`).
+  - `CLUSTER ADMIT` refuses opposite-endian joiners on the leader side.
+  - `reconcile()` refuses to add an opposite-endian cluster node as a learner to a
+    space group.
+  - `read_logical_snp_obj()` appends `le`/`be` to snapshot objects 0 and 1, and
+    `save_logical_snp_obj()` rejects mismatches before starting a copy.
+  - `sign_request()` and `sign_response()` bind the 1-byte endian marker into the
+    HMAC (`"barch raft request 3"` / `"barch raft response 3"`) and prefix the metadata
+    with it; `raft_group` rejects and logs endianness mismatches on every Raft request
+    and response.
+
+Test: added `test/endianaudittest.py` (`TestEndianAudit` in `CMakeLists.txt`). Verified
+under ASan+UBSan: `raftgrouptest`, `ci/thread_safety.sh`, `test/endianaudittest.py`,
+`test/rpcaudittest.py`, `test/retrievesilenttest.py`, `test/acceptstalltest.py`,
+`test/retrievetest.py`, `test/clusterlogicalcopytest.py`, and `test/clusteraudittest.py`
+all passed.

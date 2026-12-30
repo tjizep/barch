@@ -6,6 +6,7 @@
 // cluster_hooks when it's linked in.
 //
 #include "../antithesis_hooks.h"
+#include "../endian_check.h"
 #include "../tx_session.h"
 #include "../leaf_state.h"
 #include "auth_api.h"
@@ -373,9 +374,8 @@ namespace barch::cluster {
         std::string layout_tag() {
             if (const char* forced = std::getenv("BARCH_TEST_LAYOUT"); forced && *forced)
                 return forced;
-            const uint16_t one = 1;
-            const bool little = *(const uint8_t*) &one == 1;
-            return std::string(little ? "le" : "be") + "-l" + std::to_string(sizeof(long))
+            return std::string(barch::endian_short(barch::wire_endian_byte())) + "-l"
+                   + std::to_string(sizeof(long))
                    + "-p" + std::to_string(sizeof(void*)) + "-s" + std::to_string((uint64_t) storage_version);
         }
 
@@ -594,6 +594,7 @@ namespace barch::cluster {
             std::string rpc;        // host:port, RESP and the replication protocol
             std::string raft;       // host:raft_port
             std::string role;
+            std::string layout;
         };
 
         /*
@@ -664,6 +665,7 @@ namespace barch::cluster {
                 n.rpc = m["rpc"];
                 n.raft = m["raft"];
                 n.role = m["role"];
+                n.layout = m["layout"];
                 nodes.push_back(n);
             }
             return nodes;
@@ -1814,7 +1816,8 @@ namespace barch::cluster {
             if (auto* r = g.live.load())
                 r->hold_for_snapshot(s.get_last_log_idx());
             std::string what;
-            const std::string where = " " + g.rt.my_rpc() + " " + std::to_string(s.get_last_log_idx());
+            const std::string where = " " + g.rt.my_rpc() + " " + std::to_string(s.get_last_log_idx())
+                                      + " " + barch::endian_short(barch::wire_endian_byte());
             if (obj_id == 0) {
                 what = snapshot_tag + where;
                 // the batches across groups it holds, after a newline - TODO 666. A
@@ -1852,9 +1855,22 @@ namespace barch::cluster {
                     body.resize(nl);
             }
             std::istringstream in(body);
-            std::string tag, from;
+            std::string tag, from, endian_tok;
             uint64_t at = 0;
             const bool where = (bool) (in >> tag >> from >> at);
+            if (where && (in >> endian_tok) && !endian_tok.empty()) {
+                const uint8_t peer_endian = barch::layout_endian(endian_tok);
+                const uint8_t local_endian = barch::wire_endian_byte();
+                if (peer_endian != 0 && peer_endian != local_endian) {
+                    g.received_ok = false;
+                    g.received_unread = true;
+                    barch::err({"raft group", (uint64_t) g.number, "refused snapshot from", from,
+                                "- endianness mismatch: sender is", barch::endian_name(peer_endian),
+                                "this node is", barch::endian_name(local_endian)});
+                    ++obj_id;
+                    return;
+                }
+            }
             // test knob, TODO 808: the leader can send an object again after it's been
             // answered (NuRaft did under TSan), so once the copy's done this answers the
             // same object a second time, and says what that did
@@ -3417,6 +3433,14 @@ namespace barch::cluster {
                 err = "asking " + rpc_address + " for its page layout: " + err;
                 return false;
             }
+            const uint8_t peer_endian = barch::layout_endian(theirs[0]);
+            const uint8_t local_endian = barch::wire_endian_byte();
+            if (peer_endian != 0 && peer_endian != local_endian) {
+                err = std::string("endianness mismatch with ") + rpc_address + ": peer is "
+                      + barch::endian_name(peer_endian) + " (" + theirs[0] + "), this node is "
+                      + barch::endian_name(local_endian) + " (" + layout + ")";
+                return false;
+            }
             const bool same = theirs[0] == layout;
             // a group of a split space copies its own shards and no others: the
             // other groups' shards here follow their own logs - TODO 615
@@ -3788,6 +3812,16 @@ namespace barch::cluster {
                 barch::err({"cluster: refused to admit node", args[1], "at", args[3],
                             "- it didn't sign with this cluster's secret"});
                 err = "ERR the joining node's cluster_secret doesn't match this cluster's";
+                return false;
+            }
+            const uint8_t joiner_endian = barch::layout_endian(args[5]);
+            const uint8_t local_endian = barch::wire_endian_byte();
+            if (joiner_endian != 0 && joiner_endian != local_endian) {
+                barch::err({"cluster: refused to admit node", args[1], "at", args[3],
+                            "- endianness mismatch: joiner is", barch::endian_name(joiner_endian),
+                            "this leader is", barch::endian_name(local_endian)});
+                err = std::string("ERR cannot admit ") + barch::endian_name(joiner_endian) + " node ("
+                      + args[5] + ") to " + barch::endian_name(local_endian) + " cluster (" + layout + ")";
                 return false;
             }
             auto g0 = open_group(0, {cluster_space, config_space});
@@ -4499,6 +4533,18 @@ namespace barch::cluster {
             };
             for (const auto& n : all) {
                 if (have.count(n.num)) continue;
+                const uint8_t peer_endian = barch::layout_endian(n.layout);
+                const uint8_t local_endian = barch::wire_endian_byte();
+                if (peer_endian != 0 && peer_endian != local_endian) {
+                    if (!add_failed.count(n.num)) {
+                        barch::err({"cluster: refused to add node", (int64_t) n.num, "to group",
+                                    (uint64_t) g->number, "- endianness mismatch: peer is",
+                                    barch::endian_name(peer_endian), "this leader is",
+                                    barch::endian_name(local_endian)});
+                        add_failed[n.num] = {now, seen(n)};
+                    }
+                    continue;
+                }
                 if (auto f = add_failed.find(n.num); f != add_failed.end()) {
                     const uint64_t since = now - std::min(now, f->second.at);
                     if (since < 2000 || (since < 60000 && seen(n) == f->second.seen)) continue;

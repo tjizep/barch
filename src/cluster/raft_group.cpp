@@ -193,6 +193,15 @@ namespace barch::cluster {
                             "without the cluster's signature, so far", n});
             return false;
         };
+        auto refuse_endian = [group, refused](const char* what, uint8_t peer_endian) {
+            const auto n = ++*refused;
+            if (n == 1 || n % 1000 == 0)
+                barch::err({"raft group", (uint64_t) group, "refused", what,
+                            "- endianness mismatch: peer is", barch::endian_name(peer_endian),
+                            "this node is", barch::endian_name(barch::wire_endian_byte()),
+                            "so far", n});
+            return false;
+        };
         o.write_req_meta_ = [secret, group](const nuraft::asio_service_meta_cb_params& p) {
             try {
                 return p.req_ ? sign_request(secret, *p.req_, group) : std::string{};
@@ -200,8 +209,13 @@ namespace barch::cluster {
                 return std::string{};
             }
         };
-        o.read_req_meta_ = [secret, group, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
+        o.read_req_meta_ = [secret, group, refuse, refuse_endian](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
             try {
+                if (!got.empty()) {
+                    const uint8_t peer_endian = (uint8_t) got[0];
+                    if (barch::is_valid_endian_byte(peer_endian) && peer_endian != barch::wire_endian_byte())
+                        return refuse_endian("a request", peer_endian);
+                }
                 if (p.req_ && same_signature(got, sign_request(secret, *p.req_, group)))
                     return true;
             } catch (const std::exception&) {}
@@ -214,8 +228,13 @@ namespace barch::cluster {
                 return std::string{};
             }
         };
-        o.read_resp_meta_ = [secret, group, refuse](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
+        o.read_resp_meta_ = [secret, group, refuse, refuse_endian](const nuraft::asio_service_meta_cb_params& p, const std::string& got) {
             try {
+                if (!got.empty()) {
+                    const uint8_t peer_endian = (uint8_t) got[0];
+                    if (barch::is_valid_endian_byte(peer_endian) && peer_endian != barch::wire_endian_byte())
+                        return refuse_endian("a response", peer_endian);
+                }
                 if (p.req_ && p.resp_ && same_signature(got, sign_response(secret, *p.req_, *p.resp_, group)))
                     return true;
             } catch (const std::exception&) {}

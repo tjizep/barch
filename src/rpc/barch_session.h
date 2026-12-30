@@ -5,6 +5,7 @@
 #ifndef BARCH_BARCH_SESSION_H
 #define BARCH_BARCH_SESSION_H
 #include "barch_parser.h"
+#include "endian_check.h"
 #include "statistics.h"
 #include "vector_stream.h"
 #include "asio_includes.h"
@@ -53,8 +54,13 @@ namespace barch {
                      */
                     try {
                         out_.clear();
+                        const size_t prefix = sent_endian_ ? 0 : 1;
+                        if (!sent_endian_) {
+                            writep(out_, barch::wire_endian_byte());
+                        }
                         parser.process(out_);
-                        if (out_.tellg() > 0) {
+                        if (out_.tellg() > prefix) {
+                            sent_endian_ = true;
                             do_write();         // reads again once it's written unless errored
                         }else if (!parser.has_error()) {
                             do_read();
@@ -83,6 +89,7 @@ namespace barch {
         // the reply being written, kept here until the write is done
         vector_stream out_{};
         barch_parser parser{};
+        bool sent_endian_{false};
     };
 }
 #endif //BARCH_BARCH_SESSION_H

@@ -6,6 +6,7 @@
 #include "server.h"
 #include "replace_file.h"
 #include "cluster_hooks.h"
+#include "endian_check.h"
 #include "socket_peek.h"
 #include "dictionary_compressor.h"
 #include "lzr_log.h"
@@ -109,6 +110,8 @@ namespace {
         if (why.empty() && !barch::sharded_store(ks).freeze_space(nullptr))
             why = "the key space is in a transaction";
         if (!why.empty()) {
+            const uint8_t local_endian = barch::wire_endian_byte();
+            stream.write((const char*) &local_endian, 1);
             put_u32(stream, 1);
             put_string(stream, why);
             stream.flush();
@@ -131,6 +134,8 @@ namespace {
         bool ok = true;
         size_t handed = 0;      // shards whose freeze this has let go
         try {
+            const uint8_t local_endian = barch::wire_endian_byte();
+            stream.write((const char*) &local_endian, 1);
             put_u32(stream, 0);
             put_u32(stream, (uint32_t) shards.size());
             for (; handed < shards.size(); ) {
@@ -654,7 +659,9 @@ namespace barch {
             Proto::socket endpoint;
             std::atomic<size_t>& waiting;
             char first{0};
+            uint8_t bin_hdr[5]{};
             uint32_t cmd{0};
+            uint8_t peer_endian{0};
             first_contact(Proto::socket s, std::atomic<size_t>& w) : endpoint(std::move(s)), waiting(w) {
                 ++waiting;
             }
@@ -674,19 +681,21 @@ namespace barch {
                         process_data(c->endpoint, c->first);
                         return;
                     }
-                    // the binary protocol: a whole u32 command, however it arrives
-                    asio::async_read(c->endpoint, asio::buffer(&c->cmd, sizeof(c->cmd)),
+                    // the binary protocol: 1-byte endian marker + u32 command - TODO 1274
+                    asio::async_read(c->endpoint, asio::buffer(c->bin_hdr, sizeof(c->bin_hdr)),
                         [this, c](asio::error_code error, size_t) {
                             if (error)
                                 return;
-                            process_data(c->endpoint, c->first, c->cmd);
+                            c->peer_endian = c->bin_hdr[0];
+                            std::memcpy(&c->cmd, c->bin_hdr + 1, sizeof(c->cmd));
+                            process_data(c->endpoint, c->first, c->cmd, c->peer_endian);
                         });
                 });
         }
 
         void start() {}
 
-        void process_data(Proto::socket& endpoint, char first, uint32_t cmd = 0) {
+        void process_data(Proto::socket& endpoint, char first, uint32_t cmd = 0, uint8_t peer_endian = 0) {
             try {
                 char cs[1] = {first};
                 if (cs[0]) {
@@ -746,6 +755,18 @@ namespace barch {
 
                     return;
                 }
+                const uint8_t local_endian = barch::wire_endian_byte();
+                if (!barch::is_valid_endian_byte(peer_endian)) {
+                    barch::err({"binary rpc: refused connection with invalid endianness marker",
+                                (uint64_t) peer_endian});
+                    return;
+                }
+                if (peer_endian != local_endian) {
+                    barch::err({"binary rpc: refused connection - endianness mismatch: peer is",
+                                barch::endian_name(peer_endian), "server is",
+                                barch::endian_name(local_endian)});
+                    return;
+                }
                 if (cmd == cmd_barch_call) {
                     std::make_shared<barch_session<Proto>>(std::move(endpoint))->start();
                     return;
@@ -763,7 +784,8 @@ namespace barch {
                 switch (cmd) {
                     case cmd_ping:
                         try {
-                            writep(stream,rpc_server_version);
+                            writep(stream, local_endian);
+                            writep(stream, rpc_server_version);
                         }catch (std::exception& e) {
                             barch::err({"error",e.what()});
                         }
@@ -1202,12 +1224,14 @@ namespace barch {
                 }
                 try {
                     net_stat stat;
-                    if (!s.is_open()) {
+                    const bool fresh = !s.is_open();
+                    if (fresh) {
                         stream.clear();
                         auto once_connected = [this](const std::error_code& ec, typename Proto::endpoint unused(ep)) {
                             if (!ec) {
                                 uint32_t cmd = cmd_barch_call;
                                 writep(stream,uint8_t{0x00});
+                                writep(stream, barch::wire_endian_byte());
                                 writep(stream, cmd);
                             }
                             error = ec;
@@ -1230,6 +1254,17 @@ namespace barch {
                     writep(stream, to_send.data(), to_send.size());
 
                     write(s,asio::buffer(stream.buf.data(), stream.buf.size()));
+                    if (fresh) {
+                        uint8_t peer_endian = 0;
+                        read(s, asio::buffer(&peer_endian, 1));
+                        const uint8_t local_endian = barch::wire_endian_byte();
+                        if (peer_endian != local_endian) {
+                            const std::string why = std::string("binary rpc endianness mismatch: peer is ")
+                                                    + barch::endian_name(peer_endian) + ", client is "
+                                                    + barch::endian_name(local_endian);
+                            throw_exception<std::runtime_error>(why.c_str());
+                        }
+                    }
                     read(s,asio::buffer(&r.call_error,sizeof(r.call_error)));
                     read(s,asio::buffer(&buffers_size,sizeof(buffers_size)));
                     replies.resize(buffers_size);
@@ -1949,8 +1984,10 @@ namespace barch {
                     if (mine(s)) s->drop_received();
             };
             try {
-                if (!ping()) {
-                    err = "could not reach " + host + ":" + std::to_string(port);
+                std::string ping_err;
+                if (!ping(&ping_err)) {
+                    err = !ping_err.empty() ? ping_err
+                                            : ("could not reach " + host + ":" + std::to_string(port));
                     return false;
                 }
                 idle_stream<tcp> stream(host, std::to_string(this->port));   // TODO 1063
@@ -1959,12 +1996,26 @@ namespace barch {
                     return false;
                 }
                 const uint8_t binary = 0x00;
+                const uint8_t local_endian = barch::wire_endian_byte();
                 stream.write((const char*) &binary, 1);
+                stream.write((const char*) &local_endian, 1);
                 put_u32(stream, cmd_stream_space);
                 put_string(stream, ks->get_canonical_name());
                 put_string(stream, user);
                 put_string(stream, secret);
                 stream.flush();
+                uint8_t peer_endian = 0;
+                stream.read((char*) &peer_endian, 1);
+                if (!stream) {
+                    err = "no answer from " + host + ":" + std::to_string(port);
+                    return false;
+                }
+                if (peer_endian != local_endian) {
+                    err = std::string("endianness mismatch with ") + host + ":" + std::to_string(port)
+                          + ": peer is " + barch::endian_name(peer_endian)
+                          + ", this node is " + barch::endian_name(local_endian);
+                    return false;
+                }
                 uint32_t status = 1, count = 0;
                 if (!get_u32(stream, status)) {
                     err = "no answer from " + host + ":" + std::to_string(port);
@@ -2014,7 +2065,7 @@ namespace barch {
             }
         }
 
-        bool temp_client::ping() const {
+        bool temp_client::ping(std::string* err) const {
             try {
                 idle_stream<tcp> stream(host, std::to_string(this->port));   // TODO 1063
                 if (!stream) {
@@ -2022,13 +2073,31 @@ namespace barch {
                     return false;
                 }
                 net_stat stats;
+                const uint8_t local_endian = barch::wire_endian_byte();
                 uint32_t cmd = cmd_ping;
-                writep(stream,uint8_t{0x00});
-                writep(stream,cmd);
+                writep(stream, uint8_t{0x00});
+                writep(stream, local_endian);
+                writep(stream, cmd);
+                uint8_t peer_endian = 0;
+                stream.read((char*) &peer_endian, 1);
+                if (!stream) {
+                    if (err) *err = "peer closed binary rpc connection (possible endianness or protocol mismatch)";
+                    barch::err({"failed to ping remote server", host, port, "connection closed before endianness marker"});
+                    return false;
+                }
+                if (peer_endian != local_endian) {
+                    const std::string why = std::string("endianness mismatch with ") + host + ":"
+                                            + std::to_string(port) + ": peer is "
+                                            + barch::endian_name(peer_endian) + ", this node is "
+                                            + barch::endian_name(local_endian);
+                    if (err) *err = why;
+                    barch::err({"failed to ping remote server", host, port, why});
+                    return false;
+                }
                 int ping_result = 0;
                 readp(stream, ping_result);
-                if (ping_result != rpc_server_version) {
-                    barch::err({"failed to ping remote server", host, port, "ping returned",ping_result});
+                if (stream.fail() || ping_result != rpc_server_version) {
+                    barch::err({"failed to ping remote server", host, port, "ping returned", ping_result});
                     return false;
                 }
                 stream.close();

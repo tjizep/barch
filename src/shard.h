@@ -629,6 +629,8 @@ namespace barch {
         void clear() final;
         void clear_holding_lock() final;
         void _clear();
+        /** Empty a private shard in O(pages) while keeping mapped arena pages for pool reuse. */
+        bool reset_keeping_pages();
 
         bool each_page(bool nodes,
                        const std::function<bool(size_t, const heap::buffer<uint8_t>&)>& f,

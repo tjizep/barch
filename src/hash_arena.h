@@ -535,6 +535,26 @@ namespace arena {
             snapshot_pair = 0;
             close_backing();
         }
+        [[nodiscard]] bool can_reset_keeping_pages() const {
+            return cow == nullptr && !borrowed;
+        }
+        /** Reset page table metadata while keeping page_data and any backing file mapped. */
+        bool reset_keeping_pages() {
+            if (!can_reset_keeping_pages())
+                return false;
+            at_begin.reset();
+            hidden_arena.clear();
+            free_address_list.clear();
+            unreleased.clear();
+            buffered_free.clear();
+            top = max_top;
+            free_pages = top;
+            max_allocated_page = 0;
+            last_allocated = 0;
+            snapshot_pair = 0;
+            page_modifications::inc_all_tickers();
+            return true;
+        }
         void borrow(base_hash_arena &other) {
             // Release any prior owned mapping before borrowing - TODO 1226.
             clear();
@@ -1429,6 +1449,12 @@ namespace arena {
 
         void begin() {
             main.begin();
+        }
+        [[nodiscard]] bool can_reset_keeping_pages() const {
+            return main.can_reset_keeping_pages();
+        }
+        bool reset_keeping_pages() {
+            return main.reset_keeping_pages();
         }
 
         void commit() {

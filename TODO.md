@@ -4794,3 +4794,8 @@
 
 
 1275. [Done] Held `active_defrag` off during setup in `test/allocatoraudittest.py` section 3 so defrag cannot finish before `max_memory_bytes` is lowered and `defrag_before` is sampled [30-12-2026] Nr 1219 2ce22d2
+
+
+1276. [Done] Switched `art::search()` to direct optimistic descent, delegated `art::find()` to it, and wired no-trace `art::lower_bound()` to `inner_lower_bound_notrace()` [31-12-2026] Nr 1220 e2fabb4
+
+1277. [Done] Sped up `scratch_container` with direct ART access, paired paging, and O(pages) `reset_keeping_pages()` [31-12-2026] Nr 1221 e2fabb4

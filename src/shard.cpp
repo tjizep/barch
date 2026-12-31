@@ -2164,6 +2164,31 @@ void barch::shard::clear_holding_lock() {
     cleared_unsaved.store(true, std::memory_order_relaxed);
 }
 
+bool barch::shard::reset_keeping_pages() {
+    if (transacted || begin_leaves || begin_nodes
+        || save_view_up.load(std::memory_order_acquire)
+        || saving_view
+        || versions_at.load(std::memory_order_acquire) != nullptr
+        || !blocked_sessions.empty())
+        return false;
+    if (!get_leaves().can_reset_keeping_pages() || !get_nodes().can_reset_keeping_pages())
+        return false;
+    root = {nullptr};
+    size = 0;
+    clear_trace();
+    last_leaf_added = nullptr;
+    set_tomb_count(0);
+    expiry_seen.store(false, std::memory_order_relaxed);
+    mods.store(0, std::memory_order_relaxed);
+    queue_size = 0;
+    get_leaves().reset_keeping_pages();
+    get_nodes().reset_keeping_pages();
+    h.clear();
+    release_owned_stats();
+    cleared_unsaved.store(false, std::memory_order_relaxed);
+    return true;
+}
+
 bool barch::shard::insert(value_type key, value_type value, bool update, const NodeResult &fc) {
     return this->opt_insert({}, key, value, update, fc);
 }

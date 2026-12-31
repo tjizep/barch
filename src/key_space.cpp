@@ -1333,7 +1333,6 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         constexpr size_t kept_scratch = 16;
         constexpr size_t kept_scratch_bytes = 4u << 20;
         constexpr size_t kept_overlays = 64;
-        constexpr size_t kept_keys = 1024;
 
         std::mutex& scratch_pool_mu() {
             static auto* m = new std::mutex;    // never freed: spaces go back at exit
@@ -1356,54 +1355,18 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         }
 
         /*
-         * Every key out, the way any erase takes one, so the shards keep their pages for
-         * the next use. Not one that holds more than kept_keys: the keys are collected
-         * first, and a big one costs little to make again next to what it held. True
-         * when it comes out empty.
-         *
-         * Each shard is write locked once and its keys removed straight from it - TODO
-         * 754. Going through sharded_store::remove routed and locked every key on its
-         * own, about 0.3 us a key, and a transaction pays it twice (overlay and read log)
-         * for each key it read. Nothing else holds the space by now (give_back checks
-         * the use count), and an overlay over a range sharded space keeps its table:
-         * a key taken out of its shard leaves no route to fix - TODO 771.
+         * Reset a pooled shard in O(pages) while keeping its mapped pages and any
+         * arena backing file intact for the next use - TODO 1277.
+         * Nothing else holds the space by now (give_back checks the use count), and
+         * an overlay over a range sharded space keeps its table: emptying its shard
+         * leaves no route to fix - TODO 771.
          */
-        /** one shard's keys out, its write lock held; `keys` is room to collect them in */
-        bool emptied_locked(barch::shard* sh, heap::vector<std::string>& keys) {
-            keys.clear();
-            if (sh->get_hash_size() > 0) {
-                // Unordered/hybrid scratch spaces hold hashed keys outside the ART tree - TODO 1210.
-                sh->raw_leaves([&](const art::leaf& l) {
-                    if (keys.size() <= kept_keys) {
-                        const auto k = l.get_key();
-                        keys.emplace_back(k.chars(), k.size);
-                    }
-                });
-                if (keys.size() > kept_keys)
-                    return false;
-                for (const auto& k : keys)
-                    sh->remove(art::value_type{k.data(), k.size()}, [](art::node_ptr) {});
-                return sh->get_tree_size() == 0 && sh->get_hash_size() == 0 && art::minimum(sh).null();
-            }
-            art::each_leaf(sh, [&](const art::leaf& l) -> bool {
-                const auto k = l.get_key();
-                keys.emplace_back(k.chars(), k.size);
-                return keys.size() <= kept_keys;
-            });
-            if (keys.size() > kept_keys)
-                return false;
-            for (const auto& k : keys)
-                sh->remove(art::value_type{k.data(), k.size()}, [](art::node_ptr) {});
-            return art::minimum(sh).null();
-        }
-
-        /** one shard's keys out, as above */
-        bool emptied_shard(const shard_ptr& t, heap::vector<std::string>& keys) {
+        bool emptied_shard(const shard_ptr& t) {
             auto* sh = dynamic_cast<barch::shard*>(t.get());
             if (!sh)
                 return false;
             storage_release release(t);
-            return emptied_locked(sh, keys);
+            return sh->reset_keeping_pages();
         }
 
         /*
@@ -1461,20 +1424,16 @@ static size_t shards_on_disk(const std::string& decorated_name) {
         }
 
         bool emptied(const key_space_ptr& space) {
-            size_t total = 0;
             for (const auto& t : space->get_shards()) {
-                if (!dynamic_cast<barch::shard*>(t.get()))
+                auto* sh = dynamic_cast<barch::shard*>(t.get());
+                if (!sh)
                     return false;
-                total += t->get_tree_size() + t->get_hash_size();
-            }
-            if (total > kept_keys)
-                return false;
-            heap::vector<std::string> keys;
-            for (const auto& t : space->get_shards()) {
                 // an empty one isn't latched: in a space of 64 most are - TODO 773
-                if (t->get_tree_size() == 0 && t->get_hash_size() == 0)
+                if (sh->get_tree_size() == 0 && sh->get_hash_size() == 0
+                    && sh->get_leaves().get_allocated() == 0
+                    && sh->get_nodes().get_allocated() == 0)
                     continue;
-                if (!emptied_shard(t, keys))
+                if (!emptied_shard(t))
                     return false;
             }
             return true;
@@ -2352,7 +2311,6 @@ static size_t shards_on_disk(const std::string& decorated_name) {
      * goes, when they let it go.
      */
     void tx_versions::recycle(std::map<uint64_t, layer>& dropped) {
-        heap::vector<std::string> keys;
         const size_t most = (size_t) barch::get_tx_overlay_pool_bytes();
         for (auto& [v, l] : dropped) {
             for (auto& t : l) {
@@ -2385,9 +2343,8 @@ static size_t shards_on_disk(const std::string& decorated_name) {
                     if (bytes > most || spare_bytes + bytes > most || (n < spare.size() && spare[n].size() >= 2))
                         continue;
                 }
-                if (!emptied_locked(sh, keys))
+                if (!sh->reset_keeping_pages())
                     continue;
-                sh->set_tomb_count(0);
                 barch::lock_guard lock(spare_mu);
                 if (spare.size() <= n)
                     spare.resize(n + 1);

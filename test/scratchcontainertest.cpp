@@ -273,6 +273,58 @@ static void lazy() {
     }
 }
 
+static void edges_and_reuse() {
+    std::printf("encoding edges, moves, and large reset reuse\n");
+    barch::scratch::map<std::string, std::string> m;
+    std::map<std::string, std::string> want;
+    const std::vector<std::string> tricky = {
+        "",
+        std::string("\0", 1),
+        std::string("\0\0", 2),
+        std::string("\0\x01", 2),
+        std::string("\x01", 1),
+        std::string("\x01\0", 2),
+        std::string("\x01\x01", 2),
+        std::string("\x02", 1),
+        "a",
+        std::string("a\0", 2),
+        std::string("a\x01", 2),
+        "a\x02",
+        std::string(300, 'x') + std::string("\0\x01y", 3),
+        std::string(300, 'x') + std::string("\x01\0y", 3),
+    };
+    for (size_t i = 0; i < tricky.size(); ++i) {
+        std::string val = i == 0 ? "" : ("v" + std::to_string(i));
+        m.set(tricky[i], val);
+        want[tricky[i]] = val;
+    }
+    check(same_map(m, want), "empty, NUL, 0x01, prefix, and >256B keys match std::map order");
+    auto lb = m.lower_bound("");
+    check(lb != m.end() && (*lb).first == "" && (*lb).second == "", "lower_bound(\"\") hits empty key");
+    check(m.erase("") && !m.contains("") && m.size() == want.size() - 1, "erase(\"\") removes only empty key");
+    want.erase("");
+    check(same_map(m, want), "remaining tricky keys iterate in order after erase(\"\")");
+
+    // Move construction and move assignment clear the moved-from container.
+    barch::scratch::map<std::string, std::string> moved(std::move(m));
+    check(m.empty() && m.begin() == m.end(), "moved-from map is empty");
+    check(same_map(moved, want), "move-constructed map keeps all entries");
+    barch::scratch::map<std::string, std::string> assigned;
+    assigned.set("old", "1");
+    assigned = std::move(moved);
+    check(moved.empty() && same_map(assigned, want), "move-assigned map replaces prior entries");
+
+    // > 1024 keys reset via reset_keeping_pages() and leave no stale keys on reuse.
+    for (int round = 0; round < 3; ++round) {
+        barch::scratch::map<uint64_t, uint64_t> big;
+        for (uint64_t k = 0; k < 2500; ++k)
+            big.set(k + (uint64_t) round * 10000, k * 3);
+        check(big.size() == 2500 && big.get((uint64_t) round * 10000 + 2499) == 2499 * 3
+              && (round == 0 || !big.get(0)),
+              "large reuse round " + std::to_string(round) + " sees only its own 2500 keys");
+    }
+}
+
 int main() {
     if (getenv("SHOW_KEYS")) {
         show("digits", "123");
@@ -291,6 +343,7 @@ int main() {
     sets();
     maps();
     lazy();
+    edges_and_reuse();
     {
         // what one costs to make and drop, which decides where one is worth using
         auto t0 = std::chrono::steady_clock::now();

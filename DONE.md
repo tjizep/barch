@@ -55214,3 +55214,83 @@ Disabled `active_defrag` during section 3 setup, lowered `max_memory_bytes` and
 recorded `defrag_before`, then re-enabled `active_defrag` with a 10 s wait.
 
 Test: `test/allocatoraudittest.py` passed under ASan+UBSan (`4 -> 7`).
+
+
+## 1220. Switch `art::search()` to direct optimistic ART descent [31-12-2026]
+TODO 1276. `art::search()` in `src/art/art.cpp` called `inner_lower_bound_notrace()`,
+which built a path stack, called `inner_minimum()` at every node whose compressed
+prefix exceeded `max_prefix_llength` (10 bytes), and descended to the minimum leaf
+even on a root-level miss. In a `-O3 -DNDEBUG -march=native` benchmark against
+`std::map<std::string, std::string>` at 500k keys, `art::search()` was 1.7–28x slower
+than direct optimistic lookup (`art::find()`) and slower than `std::map` on long
+shared-prefix URL keys and root misses.
+
+Replaced `art::search()` with direct optimistic ART descent: checks `depth >= key.size`
+and `d.prefix_len() >= key.size - depth` before indexing, skips optimistic prefix
+bytes past `max_prefix_llength`, and verifies `!l->expired() && l->get_key() == key`
+once at the leaf. Delegated `art::find()` to `art::search()` (also replacing its
+`l->compare(key)` check with exact `l->get_key() == key`), and wired the no-trace
+`art::lower_bound(t, key)` overload to `inner_lower_bound_notrace(t, key)`, removing
+the `thread_local scratch_trace` vector.
+
+Benchmark (`N = 500k`, `-O3 -DNDEBUG -march=native`, `std::map / art::search`):
+- Random 16B hex: hit `1.92x -> 3.12x`, miss `1.55x -> 3.34x`.
+- Long shared-prefix URL (~50B): hit `0.91x -> 2.21x`, miss `0.83x -> 2.32x`.
+- Sequential shuffled: hit `1.36x -> 2.23x`, miss `0.14x -> 2.94x`.
+
+Test: `ci/thread_safety.sh` and 10 live `barchd` suites under ASan+UBSan
+(`artaudittest.py`, `leafstatetest.py`, `expiryreloadtest.py`, `tombreloadtest.py`,
+`rangeshardaudittest.py`, `txaudittest.py`, `crossspacestatetest.py`,
+`rangevaluestest.py`, `keysdefragtest.py`, `mgetcompressedtest.py`) all passed with
+zero warnings.
+
+
+## 1221. Sped up scratch_container with direct ART access, paired paging, and O(pages) reset_keeping_pages() [31-12-2026]
+
+TODO 1277. Benchmarked `barch::scratch::map` against `heap::map` on a `ZUNION`-like
+workload (`-O3 -DNDEBUG -march=native`). Four costs dominated `scratch::map`:
+`store::take()` called `functions::store_for_owner()` (~50 `std::function` closures),
+every read/write ran key escaping, `space->encode_key()`, and shard locking on a
+private single-shard space, `scratch::map::iterator` called `get()` again per entry,
+and `key_space::give_back()` removed keys one by one up to `kept_keys = 1024`.
+
+Changed:
+- Added `reset_keeping_pages()` on `arena::base_hash_arena` / `arena::hash_arena`
+  (`src/hash_arena.h`), `logical_allocator` (`src/logical_allocator.h`), and
+  `barch::shard` (`src/shard.h`, `src/shard.cpp`). It clears each allocated page's
+  `storage` footer and resets page-table metadata and `owned` stats in O(pages)
+  while keeping `page_data` and any `.arena` backing file mapped. Wired
+  `key_space::give_back()` and `tx_versions::recycle()` (`src/key_space.cpp`) to
+  use it, removing the `kept_keys = 1024` ceiling while keeping the mapped-byte and
+  overlay-pool memory caps.
+- Rewrote `barch::scratch::store` and `scratch::iterator` (`src/scratch_container.h`,
+  `src/scratch_container.cpp`) to drop `foreign::store_access` and call `art::search`,
+  `art::insert`, `art::erase`, and `art::raw_iterator` directly on the scratch shard's
+  `art::tree`.
+- Replaced text escaping with a stack-buffered prefix-free binary encoding (`'k'` lead
+  byte, `0x00 -> 0x01 0x01`, `0x01 -> 0x01 0x02`, trailing `0x00`). Using `0x02` as
+  the lead byte first failed `txreadlogtest.py` because `art::leaf::check_key()`
+  treats `0x02` as `tdouble`; switching to `'k'` (`0x6b`, above `tlast_valid`) fixed
+  it.
+- Switched `store` methods to `std::string_view`, integer codecs to an 8-byte stack
+  struct `bytes8`, `has()` to a lookup without copying the value, `drop()` to one
+  `art::erase()`, and `scratch::map::iterator` to single-pass `page_pairs()`.
+- Added regression checks for empty/NUL/`0x01`/prefix/`>256B` keys, move semantics,
+  and `>1024`-key pooled reuse in `test/scratchcontainertest.cpp`.
+
+Benchmark (`-O3 -DNDEBUG -march=native`):
+- Pooled 1-write + reset: `1.94 us -> 0.21 us` (`arena_dir=off`),
+  `1.80 us -> 0.25 us` (`arena_dir=on`).
+- Teardown at `N = 1000`: `810 us -> 0.64 us`.
+- `ZUNION`-like workload: `N = 5` (`24.7 -> 4.1 us`, 6.0x), `N = 100`
+  (`378 -> 88.8 us`, 4.3x), `N = 1000` (`3949 -> 1063 us`, 3.7x), `N = 2000`
+  (`6630 -> 2410 us` anonymous, `7845 -> 2388 us` file-backed, 2.8–3.3x),
+  `N = 10000` (`34099 -> 11664 us`, 2.9x).
+- Live `barchd` (ASan+UBSan) `txreusetest.py` 300 kept transactions:
+  `1289 us -> 214 us` each.
+
+Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and 9 live
+`barchd` suites under ASan+UBSan (`txreadlogtest.py`, `txreusetest.py`,
+`txaudittest.py`, `txsnapshottest.py`, `allocatoraudittest.py`,
+`orderedswitchtest.py`, `zsetstorefallbacktest.py`, `workingsettest.py`,
+`artaudittest.py`) all passed.

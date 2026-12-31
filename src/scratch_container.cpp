@@ -1,65 +1,99 @@
 #include "scratch_container.h"
 #include "memory_measurement.h"
 
-#include "function_api.h"
+#include "art/art.h"
+#include "art/iterator.h"
 #include "keys.h"
-#include "sharded_store.h"
+#include "shard.h"
 #include "statistics.h"
+
+#include <cstring>
 
 namespace barch::scratch {
 
 namespace {
 
 /*
- * The store's keys are text, and not every byte string comes back from it as it
- * went in - checked in test/scratchcontainertest.cpp with SHOW_KEYS=1:
- *   - a key that reads as a number ("123", "-5", "1.5") is kept as a number, and
- *     sorts with the numbers rather than with the text, outside a text range
- *   - a space splits a key into a composite, and a leading one is lost
- *   - control bytes don't come back, and NUL is refused outright in a range bound
- * So a key goes in as "k" and its bytes escaped: every byte up to and including
- * '!' (0x21) is '!' and then the byte plus 0x30, the rest are themselves. The "k"
- * means it never reads as a number; nothing escaped is a space or a control byte.
- * '!' is below every byte written as itself and the second bytes keep the order of
- * the bytes they stand for, so escaped keys sort the way the raw ones do, a prefix
- * before what it prefixes included.
+ * Direct ART key encoding for arbitrary byte strings - TODO 1277.
+ *
+ * ART keys must be prefix-free, NUL-terminated, at least 2 bytes long (for
+ * s_filter_key), and contain no interior NUL.
+ * - Lead byte 'k' (0x6b, above tlast_valid) keeps even an empty key 2 bytes
+ *   long ({'k', 0x00}) and never collides with typed key tags (tinteger/tdouble).
+ * - 0x00 encodes as {0x01, 0x01}; 0x01 encodes as {0x01, 0x02}; bytes >= 0x02
+ *   pass through unchanged.
+ * - Trailing 0x00 terminates every key.
+ *
+ * Order is exact: 0x00 (end of prefix) < 0x01 0x01 (0x00) < 0x01 0x02 (0x01)
+ * < 0x02..0xff. Keys up to 127 bytes (or 254 bytes without 0x00/0x01) encode
+ * on the stack with zero heap allocations.
  */
-constexpr char lead = 'k';
-constexpr unsigned char esc = 0x21;
+constexpr unsigned char lead = 'k';
+constexpr unsigned char esc = 0x01;
 
-std::string escaped(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size() + 4);
-    out.push_back(lead);
-    for (char c : raw) {
-        auto b = (unsigned char) c;
-        if (b <= esc) {
-            out.push_back((char) esc);
-            out.push_back((char) (b + 0x30));
+struct encoded_key {
+    char stack[256];
+    std::string heap_buf;
+    const char* ptr{stack};
+    size_t len{0};
+
+    explicit encoded_key(std::string_view raw) {
+        const size_t n = raw.size();
+        // Fast check: scan for any byte <= 0x01 so plain ASCII keys copy in one memcpy.
+        size_t extra = 0;
+        const auto* src = reinterpret_cast<const unsigned char*>(raw.data());
+        for (size_t i = 0; i < n; ++i) {
+            if (src[i] <= esc)
+                ++extra;
+        }
+        const size_t total = n + extra + 2; // lead + body + NUL
+        char* dst = stack;
+        if (total > sizeof(stack)) {
+            heap_buf.resize(total);
+            dst = heap_buf.data();
+        }
+        ptr = dst;
+        len = total;
+        dst[0] = (char) lead;
+        if (extra == 0) {
+            if (n > 0)
+                std::memcpy(dst + 1, raw.data(), n);
+            dst[1 + n] = '\0';
         } else {
-            out.push_back(c);
+            size_t out = 1;
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char b = src[i];
+                if (b <= esc) {
+                    dst[out++] = (char) esc;
+                    dst[out++] = (char) (b + 1);
+                } else {
+                    dst[out++] = (char) b;
+                }
+            }
+            dst[out] = '\0';
         }
     }
-    return out;
-}
 
-std::string unescaped(const std::string& key) {
-    std::string out;
-    out.reserve(key.size());
-    for (size_t i = 1; i < key.size(); ++i) {
-        if ((unsigned char) key[i] == esc && i + 1 < key.size())
-            out.push_back((char) ((unsigned char) key[++i] - 0x30));
-        else
-            out.push_back(key[i]);
+    art::value_type view() const noexcept {
+        return art::value_type{ptr, len};
     }
-    return out;
-}
+};
 
-/** escaped(raw + "\0"): nothing escaped sorts between escaped(raw) and this */
-std::string just_after_escaped(const std::string& escaped_key) {
-    std::string out = escaped_key;
-    out.push_back((char) esc);
-    out.push_back((char) 0x30);
+std::string unescaped(art::value_type key) {
+    if (key.size <= 2)
+        return {};
+    const char* body = key.chars() + 1;
+    const size_t body_len = key.size - 2; // drop lead byte and trailing NUL
+    if (!std::memchr(body, esc, body_len))
+        return std::string(body, body_len);
+    std::string out;
+    out.reserve(body_len);
+    for (size_t i = 0; i < body_len; ++i) {
+        if ((unsigned char) body[i] == esc && i + 1 < body_len)
+            out.push_back((char) ((unsigned char) body[++i] - 1));
+        else
+            out.push_back(body[i]);
+    }
     return out;
 }
 
@@ -72,55 +106,60 @@ std::string just_after_escaped(const std::string& escaped_key) {
  */
 store::store() = default;
 
+store::store(store&& o) noexcept
+    : space(std::move(o.space)),
+      sh(std::exchange(o.sh, nullptr)),
+      count(std::exchange(o.count, 0)) {}
+
+store& store::operator=(store&& o) noexcept {
+    if (this != &o) {
+        reset();
+        space = std::move(o.space);
+        sh = std::exchange(o.sh, nullptr);
+        count = std::exchange(o.count, 0);
+    }
+    return *this;
+}
+
 store::~store() {
-    acc = {};                   // it holds the space too
+    sh = nullptr;
     key_space::give_back(std::move(space));
 }
 
 void store::reset() {
     // the old space goes back for reuse, or with its last pointer - TODO 711
-    acc = {};
+    sh = nullptr;
     key_space::give_back(std::move(space));
     count = 0;
 }
 
 void store::take() {
-    if (space)
+    if (sh)
         return;
     space = key_space::make_scratch();
     ++statistics::scratch_spaces_taken;
-    acc = functions::store_for_owner(space);
+    sh = static_cast<barch::shard*>(space->get(size_t{0}).get());
 }
 
-bool store::put(const std::string& key, const std::string& value) {
+bool store::put(std::string_view key, std::string_view value) {
     return write(key, value, true);
 }
 
-bool store::add(const std::string& key, const std::string& value) {
+bool store::add(std::string_view key, std::string_view value) {
     return write(key, value, false);
 }
 
-/*
- * One locked insert, straight into the space - TODO 754. It used to be a has() and
- * then the store's set, two trips through the whole store interface, and a map's
- * insert added a third. A transaction's read log pays this for every key it reads
- * first, so it was most of what a read in a transaction cost. The shard's insert
- * says whether the key count grew, which is whether the key is new, and with
- * `replace` off it leaves a key that's there alone.
- */
-bool store::write(const std::string& key, const std::string& value, bool replace) {
+bool store::write(std::string_view key, std::string_view value, bool replace) {
     take();
-    const std::string raw = escaped(key);
-    auto converted = space->encode_key(art::value_type{raw.data(), raw.size()});
-    const art::value_type k = converted.get_value();
-    const art::value_type v{value.data(), value.size()};
+    const encoded_key ek(key);
+    const art::value_type k = ek.view();
+    const art::value_type v{value.empty() ? "" : value.data(), value.size()};
     if (!fits_in_leaf(k.size, v.size))
         throw std::runtime_error(std::string("scratch container: ") + too_large_message());
-    bool added = false;
-    sharded_store(space).with_key_write(k, [&](const shard_ptr& t) {
-        art::key_options opts;
-        added = t->opt_insert(opts, k, v, replace, [](const art::node_ptr&) {});
-    });
+    const uint64_t before = sh->size.load(std::memory_order_relaxed);
+    art::key_options opts;
+    art::insert(sh, opts, k, v, replace, [](const art::node_ptr&) {});
+    const bool added = sh->size.load(std::memory_order_relaxed) > before;
     if (auto* m = measurement::scope::current; m && (added || replace))
         m->scratch_written += uint64_t(k.size) + v.size;
     if (added)
@@ -128,43 +167,88 @@ bool store::write(const std::string& key, const std::string& value, bool replace
     return added;
 }
 
-bool store::get(const std::string& key, std::string& value) const {
-    if (!space)
+bool store::get(std::string_view key, std::string& value) const {
+    if (!sh || count == 0)
         return false;
-    return acc.get(escaped(key), value) == foreign::store_access::read_state::present;
-}
-
-bool store::has(const std::string& key) const {
-    std::string ignored;
-    return get(key, ignored);
-}
-
-bool store::drop(const std::string& key) {
-    if (!has(key))
+    const encoded_key ek(key);
+    const art::node_ptr n = art::search(sh, ek.view());
+    if (n.null())
         return false;
-    acc.remove(escaped(key));
-    --count;
+    const art::value_type rv = n.const_leaf()->raw_value();
+    value.assign(rv.chars(), rv.size);
     return true;
 }
 
-void store::page(const std::string& from, bool inclusive, size_t want,
+bool store::has(std::string_view key) const {
+    if (!sh || count == 0)
+        return false;
+    const encoded_key ek(key);
+    return !art::search(sh, ek.view()).null();
+}
+
+bool store::drop(std::string_view key) {
+    if (!sh || count == 0)
+        return false;
+    const encoded_key ek(key);
+    const uint64_t before = sh->size.load(std::memory_order_relaxed);
+    art::erase(sh, ek.view());
+    if (sh->size.load(std::memory_order_relaxed) < before) {
+        --count;
+        return true;
+    }
+    return false;
+}
+
+void store::page(std::string_view from, bool inclusive, size_t want,
                  heap::vector<std::string>& out) const {
     out.clear();
-    if (count == 0)
+    if (!sh || count == 0 || want == 0)
         return;
-    // range is [lo, hi). Nothing sorts between a key and the key with a NUL added,
-    // so that is "after", and just after the largest key bounds it - any bytes at
-    // all can start a string key, so no fixed upper bound would do
-    std::string top;
-    if (!acc.max(top))
+    const auto sp = space->get(size_t{0});
+    if (inclusive && from.empty()) {
+        art::raw_iterator it(sp);
+        while (out.size() < want && it.ok()) {
+            out.push_back(unescaped(it.l()->get_key()));
+            it.next();
+        }
         return;
-    top = just_after_escaped(top);      // max is escaped already
-    const std::string lo = inclusive ? escaped(from) : just_after_escaped(escaped(from));
-    if (lo >= top)
+    }
+    const encoded_key ek(from);
+    const art::value_type start = ek.view();
+    art::raw_iterator it(sp, start);
+    if (!inclusive && it.ok() && it.key() == start)
+        it.next();
+    while (out.size() < want && it.ok()) {
+        out.push_back(unescaped(it.l()->get_key()));
+        it.next();
+    }
+}
+
+void store::page_pairs(std::string_view from, bool inclusive, size_t want,
+                       heap::vector<std::pair<std::string, std::string>>& out) const {
+    out.clear();
+    if (!sh || count == 0 || want == 0)
         return;
-    acc.range(lo, top, (int64_t) want, out);
-    for (auto& k : out)
-        k = unescaped(k);
+    const auto sp = space->get(size_t{0});
+    auto collect = [&](art::raw_iterator& it) {
+        while (out.size() < want && it.ok()) {
+            const art::leaf* lf = it.l();
+            const art::value_type rv = lf->raw_value();
+            out.emplace_back(unescaped(lf->get_key()), std::string(rv.chars(), rv.size));
+            it.next();
+        }
+    };
+    if (inclusive && from.empty()) {
+        art::raw_iterator it(sp);
+        collect(it);
+        return;
+    }
+    const encoded_key ek(from);
+    const art::value_type start = ek.view();
+    art::raw_iterator it(sp, start);
+    if (!inclusive && it.ok() && it.key() == start)
+        it.next();
+    collect(it);
 }
 
 }

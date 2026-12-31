@@ -172,12 +172,6 @@ static bool extend_trace_max
  * the value pointer is returned.
  *
  */
-/* scratch for the lower bound calls that throw their trace away. per thread, so
- * concurrent readers under a shared lock do not collide, and reused so the hot path
- * does not reallocate. it must stay private to this file: it is only safe because
- * nothing here lets a trace escape the call that filled it. a caller that needs the
- * trace afterwards passes its own - see art::lower_bound's two arg overload. */
-static thread_local art::trace_list scratch_trace{};
 static art::node_ptr inner_lower_bound(art::trace_list &trace, const art::tree *t, art::value_type key);
 static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_type key);
 // No memory inside a command: rethrow, so the command fails with an error and
@@ -192,16 +186,38 @@ static void no_memory(const std::exception& e, const char* file, int line) {
 art::node_ptr art::search(const art::tree *t, art::value_type key) {
     ++statistics::get_ops;
     try {
-        if (!t->root.null() && !t->root.is_leaf && t->root->data().type > 4u) {
+        node_ptr n = t->root;
+        if (!n.null() && !n.is_leaf && n->data().type > 4u) {
             abort_with("invalid root node");
         }
-        art::node_ptr al ;
-        al = inner_lower_bound_notrace(t, key);
-        if (!al.null() && al.peek_leaf()->get_key() == key) {
-            ++statistics::keys_found;
-            return al;
+        unsigned depth = 0;
+        while (!n.null()) {
+            if (n.is_leaf) {
+                const auto *l = n.peek_leaf();
+                if (!l->expired() && l->get_key() == key) {
+                    ++statistics::keys_found;
+                    return n;
+                }
+                return nullptr;
+            }
+            if (depth >= key.size) {
+                return nullptr;
+            }
+            const auto &d = n->data();
+            if (d.prefix_len()) {
+                const unsigned prefix_len = n->check_prefix(key.bytes, key.length(), depth);
+                if (prefix_len != std::min<unsigned>(max_prefix_llength, d.prefix_len())) {
+                    return nullptr;
+                }
+                if (d.prefix_len() >= key.size - depth) {
+                    return nullptr;
+                }
+                depth += (unsigned) d.prefix_len();
+            }
+            const unsigned at = n->index(key[depth]);
+            n = n->get_child(at);
+            ++depth;
         }
-
     } catch (const std::bad_alloc& e) {
         no_memory(e, __FILE__, __LINE__);
     } catch (std::exception &e) {
@@ -209,7 +225,6 @@ art::node_ptr art::search(const art::tree *t, art::value_type key) {
         ++statistics::exceptions_raised;
     }
     return nullptr;
-
 }
 static bool zip_update
 (   art::trace_list::reverse_iterator it,
@@ -766,10 +781,7 @@ art::node_ptr art::lower_bound(trace_list& trace, const art::tree *t, art::value
 art::node_ptr art::lower_bound(const art::tree *t, art::value_type key) {
     ++statistics::lb_ops;
     try {
-        node_ptr al;
-
-        scratch_trace.clear();
-        al = inner_lower_bound(scratch_trace, t, key);
+        node_ptr al = inner_lower_bound_notrace(t, key);
         if (!al.null()) {
             return al;
         }
@@ -874,47 +886,7 @@ int art::range(const tree *t, value_type key, value_type key_end, LeafCallBack c
 #endif
 
 art::node_ptr art::find(const tree* t, value_type key) {
-    ++statistics::get_ops;
-    try {
-
-
-        node_ptr n = t->root;
-        unsigned depth = 0;
-        while (!n.null()) {
-            // Might be a leaf
-            if (n.is_leaf) {
-                const auto *l = n.peek_leaf();
-                if (l->expired()) return nullptr;
-
-                if (0 == l->compare(key)) {
-                    return n;
-                }
-                return nullptr;
-            }
-            // Bail if the prefix does not match
-            const auto &d = n->data();
-            if (d.prefix_len()) {
-                unsigned prefix_len = n->check_prefix(key.bytes, key.length(), depth);
-                if (prefix_len != std::min<unsigned>(max_prefix_llength, d.prefix_len()))
-                    return nullptr;
-                depth += d.prefix_len();
-            }
-            // key.size includes the terminating 0; length() does not. The last hop can
-            // be that 0, so stopping at length() misses leaves that sit under it.
-            if (depth >= key.size) {
-                return nullptr;
-            }
-            unsigned at = n->index(key[depth]);
-            n = n->get_child(at);
-            depth++;
-        }
-    } catch (const std::bad_alloc& e) {
-        no_memory(e, __FILE__, __LINE__);
-    } catch (std::exception &e) {
-        barch::err({e.what(), __FILE__, __LINE__});
-        ++statistics::exceptions_raised;
-    }
-    return nullptr;
+    return art::search(t, key);
 }
 #include "iterator.h"
 

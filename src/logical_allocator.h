@@ -1590,6 +1590,35 @@ public:
         last_page_ptr = {};
     }
 
+    [[nodiscard]] bool can_reset_keeping_pages() const {
+        return main.can_reset_keeping_pages();
+    }
+
+    /** Reset all allocations in O(pages) while keeping mapped pages and backing files. */
+    bool reset_keeping_pages() {
+        if (!main.can_reset_keeping_pages())
+            return false;
+        for (const auto& [page, _] : main.get_arena()) {
+            retrieve_page(page, true).clear();
+        }
+        at_begin.reset();
+        if (!main.reset_keeping_pages())
+            return false;
+        last_page_allocated = {0};
+        highest_reserve_address = nullptr;
+        last_heap_bytes = 0;
+        ticker = 1;
+        allocated = 0;
+        fragmentation = 0;
+        last_vacuum_millis = std::chrono::high_resolution_clock::now();
+        emancipated.clear();
+        fragmented.clear();
+        erased.clear();
+        last_created_page = {};
+        last_page_ptr = {};
+        return true;
+    }
+
     void set_opt_enable_lfu(bool enable_lfu) {
         opt_enable_lfu = enable_lfu;
     }

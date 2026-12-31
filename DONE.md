@@ -55294,3 +55294,41 @@ Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and 9 live
 `txaudittest.py`, `txsnapshottest.py`, `allocatoraudittest.py`,
 `orderedswitchtest.py`, `zsetstorefallbacktest.py`, `workingsettest.py`,
 `artaudittest.py`) all passed.
+
+
+## 1222. Direct-dispatch art::search() and art::each_leaf() over encoded_data [31-12-2026]
+
+TODO 1278. Benchmarked a raw pointer ART against `std::map` and barch's `art::tree`
+across `N = 10..100,000` (`-O3 -DNDEBUG -march=native`). Pure ART beat `std::map` at
+every size from `N = 10` up, showing barch's lookup/scan overhead came from copying
+~80-byte `node_ptr` proxies and making 4 virtual calls per level rather than from the
+arena or on-disk node layout.
+
+Changed `src/art/art.cpp`:
+- Added `direct_step_child()` and `direct_step_by_type()` to walk `encoded_data`
+  directly via `nodes.read<uint8_t>()` and `switch (type)` for both 4-byte (`int32_t`)
+  and 8-byte (`uintptr_t`) child pointers, using portable SSE2/NEON (`<emmintrin.h>` /
+  `sse2neon.h` + `std::countr_zero`) with a scalar fallback for `node_16`.
+- Rewrote `art::search()` to descend using raw logical addresses and only construct a
+  `node_ptr` once when returning a matching live leaf, preserving `statistics::get_ops`,
+  `statistics::keys_found`, root/node type checks, expiry checks, and exception handling.
+- Rewrote `art::each_leaf()` to walk `encoded_data` directly (`each_leaf_addr()` /
+  `each_leaf_encoded()`) without `node_ptr` proxies or virtual calls.
+
+Benchmark (`-O3 -DNDEBUG -march=native`, before -> after on real `art::search` / `art::each_leaf`):
+- Random 16B hex hit: `N = 10` (`49.8 -> 16.9 ns`, 2.95x), `N = 1,000` (`109.1 -> 27.8 ns`,
+  3.92x, faster than `std::map` `34.6 ns`), `N = 10,000` (`136.8 -> 46.2 ns`, 2.96x),
+  `N = 100,000` (`179.8 -> 72.1 ns`, 2.49x, 6.8x faster than `std::map`).
+- Random 16B hex miss: `N = 10` (`30.1 -> 9.5 ns`, 3.17x), `N = 1,000` (`87.4 -> 18.0 ns`,
+  4.86x), `N = 100,000` (`170.3 -> 83.3 ns`, 2.04x).
+- Long shared-prefix URL (~50B) hit: `N = 10` (`95.3 -> 26.6 ns`, 3.58x), `N = 1,000`
+  (`173.6 -> 43.0 ns`, 4.04x), `N = 100,000` (`277.6 -> 130.5 ns`, 2.13x, matching raw
+  pointer ART at `128.1 ns`).
+- Full scan (`art::each_leaf`): `N = 10` (`16.2 -> 5.6 ns`, 2.9x), `N = 1,000`
+  (`22.3 -> 6.1 ns`, 3.7x), `N = 10,000` (`25.9 -> 7.1 ns`, 3.6x).
+
+Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
+278-test `ctest -L short` suite under ASan+UBSan with `BARCH_COMPRESSION=zstd`
+and `BARCH_USE_AFTER_FREE_CHECK=on` (72 cluster, 10 memory, fuzz, TX, ART,
+Luau/WASM, and C++ unit tests) all passed (278/278; the 10 localhost-HTTP
+tests passed cleanly once shell proxy env vars were unset).

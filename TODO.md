@@ -4799,3 +4799,5 @@
 1276. [Done] Switched `art::search()` to direct optimistic descent, delegated `art::find()` to it, and wired no-trace `art::lower_bound()` to `inner_lower_bound_notrace()` [31-12-2026] Nr 1220 e2fabb4
 
 1277. [Done] Sped up `scratch_container` with direct ART access, paired paging, and O(pages) `reset_keeping_pages()` [31-12-2026] Nr 1221 e2fabb4
+
+1278. [Done] Direct-dispatched `art::search()` and `art::each_leaf()` over `encoded_data` [31-12-2026] Nr 1222 6ad6f01

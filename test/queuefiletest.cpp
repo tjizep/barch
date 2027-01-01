@@ -803,6 +803,130 @@ int main() {
               "descriptor number did not drift after 200 failed opens");
     }
 
+    std::printf("open validation, reserve, truncate(1), clear, and force_legacy - TODO 1290\n");
+    {
+        std::string why;
+
+        // element_count > 0 with zero last_offset is refused as corrupt
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            q.add("alpha");
+        }
+        head_view h = read_head(path);
+        h.last = 0;
+        write_head(path, h);
+        check(refuses(path, why) && why.find("corrupt") != std::string::npos,
+              "non-empty header with zero last offset is refused");
+
+        // element_count == 0 with non-zero first_offset is refused as corrupt
+        h.count = 0;
+        h.first = 32;
+        h.last = 0;
+        write_head(path, h);
+        check(refuses(path, why) && why.find("corrupt") != std::string::npos,
+              "empty header with non-zero offset is refused");
+
+        // used_bytes() > file_length marks file damaged instead of underflowing remaining_bytes()
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            q.add(std::string(2000, 'a'));
+            q.add(std::string(100, 'b'));
+        }
+        h = read_head(path);
+        // inflate last element's length so it fits in the ring alone (3000 <= 4060)
+        // yet pushes used_bytes() past file_length (4096)
+        uint8_t big_len[4]{};
+        put_be32(big_len, 3000);
+        write_bytes(path, h.last, big_len, 4);
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            check(q.damaged(), "used_bytes > file_length opens as damaged");
+            bool reserve_threw = false;
+            try {
+                q.reserve(16);
+            } catch (const std::exception&) {
+                reserve_threw = true;
+            }
+            check(reserve_threw, "reserve() refuses a damaged file");
+            q.truncate(1);
+            check(!q.damaged() && q.size() == 1, "truncate(1) repairs damaged tail");
+        }
+
+        // truncate(1) refuses when first itself is damaged
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            q.add("first");
+            q.add("second");
+        }
+        h = read_head(path);
+        uint8_t wild_len[4] = {0xFF, 0xFF, 0xFF, 0xF0};
+        write_bytes(path, h.first, wild_len, 4);
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            check(q.damaged(), "wild first length opens damaged");
+            bool trunc1_threw = false;
+            try {
+                q.truncate(1);
+            } catch (const std::exception&) {
+                trunc1_threw = true;
+            }
+            check(trunc1_threw && q.damaged(), "truncate(1) refuses a damaged first element");
+            q.truncate(0);
+            check(!q.damaged() && q.empty(), "truncate(0) clears a damaged first element");
+        }
+
+        // reserve(<= 4) expands when ring is completely full
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            const uint32_t exact = (uint32_t) (barch::queue_file::initial_length - 32
+                                               - barch::queue_file::element_header_length);
+            q.add(std::string(exact, 'f'));
+            check(q.file_bytes() == barch::queue_file::initial_length, "ring is full at 4096");
+            q.reserve(3);
+            check(q.file_bytes() > barch::queue_file::initial_length && q.held_bytes() == 3,
+                  "reserve(3) expands a full ring");
+            q.release(3);
+        }
+
+        // clear() grows a smaller-than-initial_length file to initial_length
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            q.add("tiny");
+        }
+        if (::truncate(path.c_str(), 512) != 0) std::perror("truncate");
+        h = read_head(path);
+        h.file_length = 512;
+        write_head(path, h);
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0}, true);
+            q.clear();
+            check(q.file_bytes() == barch::queue_file::initial_length, "clear() grows 512-byte file to 4096");
+        }
+        {
+            barch::queue_file again(path, {barch::sync_when::never, 0});
+            check(again.empty() && again.file_bytes() == barch::queue_file::initial_length,
+                  "grown file reopens cleanly after clear()");
+        }
+
+        // force_legacy only affects creation, not reopening an existing versioned file
+        ::unlink(path.c_str());
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0});
+            q.add("versioned-item");
+        }
+        {
+            barch::queue_file q(path, {barch::sync_when::never, 0}, false, true);
+            std::vector<uint8_t> got;
+            check(q.is_versioned() && q.peek(got) && as_text(got) == "versioned-item",
+                  "force_legacy reopens an existing versioned file as versioned");
+        }
+    }
+
     ::unlink(path.c_str());
     std::printf("\n%s\n", failures == 0 ? "all queue_file checks pass"
                                         : "FAILURES: see above");

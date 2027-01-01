@@ -21,10 +21,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/uio.h>
+#endif
 #include <unistd.h>
 
 namespace queue_file_anon {
@@ -36,6 +40,62 @@ namespace queue_file_anon {
     }
     [[noreturn]] void qf_fail_plain(const std::string& what) {
         throw std::runtime_error(what);
+    }
+
+    int retry_ftruncate(int fd, off_t length) {
+        int rc;
+        do {
+            rc = ::ftruncate(fd, length);
+        } while (rc != 0 && errno == EINTR);
+        return rc;
+    }
+
+    int retry_fsync(int fd) {
+        int rc;
+        do {
+            rc = ::fsync(fd);
+        } while (rc != 0 && errno == EINTR);
+        return rc;
+    }
+
+    int retry_fdatasync(int fd) {
+        int rc;
+        do {
+            rc = ::fdatasync(fd);
+        } while (rc != 0 && errno == EINTR);
+        return rc;
+    }
+
+    bool pwrite_all(int fd, const uint8_t* data, size_t count, off_t offset) {
+        size_t done = 0;
+        while (done < count) {
+            const ssize_t n = ::pwrite(fd, data + done, count - done, offset + (off_t) done);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) {
+                errno = EIO;
+                return false;
+            }
+            done += (size_t) n;
+        }
+        return true;
+    }
+
+    void sync_parent_dir(const std::string& path) {
+#ifndef _WIN32
+        const auto slash = path.find_last_of('/');
+        const std::string dir = slash == std::string::npos
+            ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+        const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            (void) retry_fsync(dfd);
+            ::close(dfd);
+        }
+#else
+        (void) path;
+#endif
     }
 
     /*
@@ -94,18 +154,23 @@ namespace barch {
                 qf_put_u64(head + 4, initial_length);
                 head_len = 32;
             }
-            bool ok = ::ftruncate(t, (off_t) initial_length) == 0
-                      && ::pwrite(t, head, head_len, 0) == (ssize_t) head_len
-                      && ::fsync(t) == 0;
+            bool ok = retry_ftruncate(t, (off_t) initial_length) == 0
+                      && pwrite_all(t, head, head_len, 0)
+                      && retry_fsync(t) == 0;
+            const int saved = ok ? 0 : errno;
             ::close(t);
             if (!ok) {
                 ::unlink(tmp.c_str());
+                errno = saved;
                 qf_fail("could not initialise the queue file", tmp);
             }
             if (::rename(tmp.c_str(), path.c_str()) != 0) {
+                const int ren_err = errno;
                 ::unlink(tmp.c_str());
+                errno = ren_err;
                 qf_fail("could not rename the new queue file into place", tmp);
             }
+            sync_parent_dir(path);
         }
 
         fd = ::open(path.c_str(), O_RDWR | sync_flag);
@@ -132,7 +197,8 @@ namespace barch {
         uint8_t buffer[32]{};
         read_at(0, buffer, 32);
 
-        versioned = !force_legacy && (buffer[0] & 0x80) != 0;
+        // force_legacy only affects creation; existing files use their header bit.
+        versioned = (buffer[0] & 0x80) != 0;
         uint64_t first_offset = 0;
         uint64_t last_offset = 0;
         if (versioned) {
@@ -181,6 +247,12 @@ namespace barch {
             || (last_offset != 0 && (last_offset < header_length || last_offset >= file_length))) {
             qf_fail_plain("queue file is corrupt [" + path + "]: element offset outside ring");
         }
+        if (element_count == 0 && (first_offset != 0 || last_offset != 0)) {
+            qf_fail_plain("queue file is corrupt [" + path + "]: empty queue has non-zero element offset");
+        }
+        if (element_count > 0 && (first_offset == 0 || last_offset == 0)) {
+            qf_fail_plain("queue file is corrupt [" + path + "]: non-empty queue has zero element offset");
+        }
 
         // a length that can't be right leaves the file damaged rather than
         // unopenable - TODO 515. A caller walks it and truncates to what reads
@@ -196,6 +268,9 @@ namespace barch {
             if (damaged_reason.empty())
                 damaged_reason = e.what();
             last = element{last_offset, 0};
+        }
+        if (damaged_reason.empty() && element_count > 0 && used_bytes() > file_length) {
+            damaged_reason = "element lengths exceed ring size";
         }
         guard.armed = false;
     }
@@ -246,7 +321,7 @@ namespace barch {
                 return false;
             }
         }
-        return ::fdatasync(fd) == 0;
+        return retry_fdatasync(fd) == 0;
     }
 
     void queue_file::write_at(uint64_t position, const uint8_t* from, uint32_t count) const {
@@ -258,6 +333,10 @@ namespace barch {
                 if (errno == EINTR) continue;
                 // part of it may be down and part not, so nothing after this
                 // can be trusted to land where the header says - TODO 499
+                fail_broken("writing the queue file failed");
+            }
+            if (n == 0) {
+                errno = EIO;
                 fail_broken("writing the queue file failed");
             }
             done += (uint32_t) n;
@@ -307,6 +386,47 @@ namespace barch {
         uint8_t head[element_header_length]{};
         qf_put_u32(head, count);
         position = wrap_position(position);
+#ifndef _WIN32
+        if (position + element_header_length + count <= file_length) {
+            writes_for_test.fetch_add(1, std::memory_order_relaxed);
+            struct iovec iov[2]{};
+            iov[0].iov_base = head;
+            iov[0].iov_len = element_header_length;
+            int iov_idx = 0;
+            int iov_cnt = 1;
+            if (count > 0) {
+                iov[1].iov_base = const_cast<uint8_t*>(data);
+                iov[1].iov_len = count;
+                iov_cnt = 2;
+            }
+            uint64_t off = position;
+            while (iov_idx < iov_cnt) {
+                const ssize_t n = ::pwritev(fd, iov + iov_idx, iov_cnt - iov_idx, (off_t) off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    fail_broken("writing the queue file failed");
+                }
+                if (n == 0) {
+                    errno = EIO;
+                    fail_broken("writing the queue file failed");
+                }
+                size_t rem = (size_t) n;
+                off += rem;
+                while (iov_idx < iov_cnt && rem >= iov[iov_idx].iov_len) {
+                    rem -= iov[iov_idx].iov_len;
+                    ++iov_idx;
+                }
+                if (iov_idx < iov_cnt && rem > 0) {
+                    iov[iov_idx].iov_base = static_cast<uint8_t*>(iov[iov_idx].iov_base) + rem;
+                    iov[iov_idx].iov_len -= rem;
+                }
+            }
+            return;
+        }
+        ring_write(position, head, element_header_length);
+        if (count > 0)
+            ring_write(position + element_header_length, data, count);
+#else
         if (count > one_write_limit || position + element_header_length + count > file_length) {
             ring_write(position, head, element_header_length);
             if (count > 0)
@@ -318,6 +438,7 @@ namespace barch {
         if (count > 0)
             std::memcpy(framed.data() + element_header_length, data, count);
         write_at(position, framed.data(), (uint32_t) framed.size());
+#endif
     }
 
     void queue_file::ring_erase(uint64_t position, uint64_t length) const {
@@ -386,10 +507,10 @@ namespace barch {
     }
 
     void queue_file::set_file_length(uint64_t new_length) const {
-        if (::ftruncate(fd, (off_t) new_length) != 0)
+        if (retry_ftruncate(fd, (off_t) new_length) != 0)
             qf_fail("could not resize the queue file", path);
         // the length is metadata, so it needs its own sync: O_DSYNC does not cover it
-        if (::fsync(fd) != 0)
+        if (retry_fsync(fd) != 0)
             fail_broken("could not sync the queue file's new length");
     }
 
@@ -411,25 +532,37 @@ namespace barch {
     }
 
     uint64_t queue_file::remaining_bytes() const {
-        return file_length - used_bytes();
+        const uint64_t used = used_bytes();
+        return file_length > used ? file_length - used : 0;
     }
 
-    void queue_file::expand_if_necessary(uint64_t data_length) {
-        const uint64_t element_length = element_header_length + data_length;
+    void queue_file::expand_for_bytes(uint64_t needed_bytes) {
         uint64_t remaining = remaining_bytes();
-        if (remaining >= element_length)
+        if (remaining >= needed_bytes)
             return;
 
+        // Legacy headers store file_length in 31 bits (bit 31 is the versioned flag).
+        const uint64_t max_file_length = versioned
+            ? (uint64_t) std::numeric_limits<off_t>::max()
+            : 0x7FFFFFFFULL;
         // double until it fits, which keeps the length a power of two
         uint64_t previous = file_length;
         uint64_t new_length = previous;
         do {
+            if (previous > max_file_length / 2)
+                qf_fail_plain("queue file cannot grow further [" + path + "]");
             remaining += previous;
             new_length = previous << 1;
             previous = new_length;
-        } while (remaining < element_length);
+        } while (remaining < needed_bytes);
 
         set_file_length(new_length);
+
+        if (disk_count() == 0) {
+            write_header(new_length, 0, 0, 0);
+            file_length = new_length;
+            return;
+        }
 
         /*
          * If the ring wrapped, the part that sits at the front of the file now
@@ -473,14 +606,21 @@ namespace barch {
             ring_erase(header_length, copied);
     }
 
+    void queue_file::expand_if_necessary(uint64_t data_length) {
+        if (data_length > std::numeric_limits<uint64_t>::max() - element_header_length)
+            qf_fail_plain("queue file expansion size overflow [" + path + "]");
+        expand_for_bytes(element_header_length + data_length);
+    }
+
     void queue_file::reserve(uint64_t bytes) {
         if (bytes == 0)
             return;
-        // expand_if_necessary adds one element header back on, so this asks it
-        // for exactly what's held already plus `bytes`
+        check_usable();
+        check_framed();
+        if (bytes > std::numeric_limits<uint64_t>::max() - held)
+            qf_fail_plain("queue file reserve size overflow [" + path + "]");
         const uint64_t want = held + bytes;
-        if (want > element_header_length)
-            expand_if_necessary(want - element_header_length);
+        expand_for_bytes(want);
 
         /*
          * Growing is an ftruncate, which leaves a hole: the size is there but no
@@ -491,8 +631,11 @@ namespace barch {
         auto allocate = [&](uint64_t from, uint64_t to) {
             if (to <= from)
                 return;
-            if (::fallocate(fd, 0, (off_t) from, (off_t) (to - from)) != 0
-                && errno != EOPNOTSUPP && errno != ENOSYS)
+            int rc;
+            do {
+                rc = ::fallocate(fd, 0, (off_t) from, (off_t) (to - from));
+            } while (rc != 0 && errno == EINTR);
+            if (rc != 0 && errno != EOPNOTSUPP && errno != ENOSYS)
                 qf_fail("could not allocate room in the queue file", path);
         };
         if (disk_count() == 0) {
@@ -526,7 +669,10 @@ namespace barch {
         check_framed();
         // what's held for someone else stays free, so this one needs room past it
         from_held = std::min<uint64_t>({from_held, held, element_header_length + (uint64_t) count});
-        expand_if_necessary(count + (held - from_held));
+        const uint64_t extra_held = held - from_held;
+        if (extra_held > std::numeric_limits<uint64_t>::max() - count)
+            qf_fail_plain("queue file expansion size overflow [" + path + "]");
+        expand_if_necessary(count + extra_held);
 
         // empty on disk, not just to a reader: held removals keep their room
         const bool was_empty = disk_count() == 0;
@@ -568,10 +714,16 @@ namespace barch {
     }
 
     void queue_file::add(const std::string& data) {
+        if (data.size() > max_element_length)
+            qf_fail_plain("element of " + std::to_string(data.size()) + " bytes is larger than this"
+                       " format can address [" + path + "]");
         add(reinterpret_cast<const uint8_t*>(data.data()), (uint32_t) data.size());
     }
 
     void queue_file::add(const std::vector<uint8_t>& data, uint64_t from_held) {
+        if (data.size() > max_element_length)
+            qf_fail_plain("element of " + std::to_string(data.size()) + " bytes is larger than this"
+                       " format can address [" + path + "]");
         add(data.data(), (uint32_t) data.size(), from_held);
     }
 
@@ -692,8 +844,8 @@ namespace barch {
             erase_length += element_header_length + at.length;
             at = read_element(wrap_position(at.position + element_header_length + at.length));
         }
+        write_header(file_length, disk_count() - n, at.position, last.position);
         held_removed -= n;
-        write_header(file_length, disk_count(), at.position, last.position);
         kept_first = held_removed > 0 ? at : element{};
         if (zero_removed)
             ring_erase(erase_from, erase_length);
@@ -710,8 +862,9 @@ namespace barch {
             return;
         }
 
-        // walk to the element that becomes the last one
-        element at = first;
+        // validate the head too so truncate(1) cannot clear damaged_reason over a bad first element
+        element at = read_element(first.position);
+        const element head_el = at;
         for (uint32_t i = 1; i < keep; ++i)
             at = read_element(wrap_position(at.position + element_header_length + at.length));
 
@@ -722,6 +875,7 @@ namespace barch {
         // stay held - TODO 1008
         write_header(file_length, keep + held_removed, disk_first().position, at.position);
         element_count = keep;
+        first = head_el;
         last = at;
         damaged_reason.clear();         // what's left all framed on the way here
         if (zero_removed) {
@@ -770,13 +924,10 @@ namespace barch {
         // held room is part of the length, so while any is held the file keeps
         // its length rather than going back to the initial one - TODO 471
         const uint64_t length = held > 0 ? file_length : initial_length;
+        if (file_length < length)
+            set_file_length(length);
         write_header(length, 0, 0, 0);
         damaged_reason.clear();
-
-        if (zero_removed) {
-            const std::vector<uint8_t> zeroes(length - header_length, 0);
-            write_at(header_length, zeroes.data(), (uint32_t) zeroes.size());
-        }
 
         element_count = 0;
         first = element{};
@@ -784,8 +935,12 @@ namespace barch {
         // held removals go with the rest - TODO 1008
         held_removed = 0;
         kept_first = element{};
-        if (file_length > length)
-            set_file_length(length);
+        const uint64_t old_length = file_length;
         file_length = length;
+
+        if (zero_removed)
+            ring_erase(header_length, length - header_length);
+        if (old_length > length)
+            set_file_length(length);
     }
 }

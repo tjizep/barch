@@ -101,6 +101,8 @@ try:
           "a durability that is not one of the four, and it lists them")
     out = str(setf("queues/mail", declaration(poll='"next tuesday"')))
     check(out != "b'OK'", "a poll that is not a duration")
+    out = str(setf("queues/mail", declaration(poll='"0ms"')))
+    check(out != "b'OK'", "a zero poll duration is refused")
     out = str(setf("queues/mail", declaration(max_attempts="0")))
     check("max_attempts" in out, "max_attempts of zero - it would dead letter everything")
     out = str(setf("queues/mail", declaration(max_attempts="2.5")))

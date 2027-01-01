@@ -147,12 +147,28 @@ def hold(*keys):
     # commits stop halfway while the file's there: every one, or the ones writing keys.
     # "\r\n" everywhere, as Python writes it on Windows, where barchd once read the
     # "\r" as part of the key - TODO 806
-    with open(HOLD, "w", newline="\r\n") as f:
-        f.write("".join(k + "\n" for k in keys))
+    for i in range(200):
+        try:
+            with open(HOLD, "w", newline="\r\n") as f:
+                f.write("".join(k + "\n" for k in keys))
+            return
+        except PermissionError:
+            if i == 199:
+                raise
+            time.sleep(0.01)
 
 
 def let_go():
-    os.remove(HOLD)
+    for i in range(200):
+        try:
+            os.remove(HOLD)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if i == 199:
+                raise
+            time.sleep(0.01)
 
 
 def held(row):

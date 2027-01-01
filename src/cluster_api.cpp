@@ -38,7 +38,9 @@
 #include <regex>
 #include <memory>
 #include <optional>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace {
     /*
@@ -509,23 +511,44 @@ namespace {
     }
 
     bool half_held(const char* f, const heap::vector<std::string>& keys) {
+        auto match_stream = [&](std::istream& in) {
+            std::string line;
+            bool any = false;
+            while (std::getline(in, line)) {
+                // Python on Windows writes "\r\n", and the stream there doesn't take
+                // the "\r" off - TODO 806
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.empty())
+                    continue;
+                any = true;
+                if (std::find(keys.begin(), keys.end(), line) != keys.end())
+                    return true;
+            }
+            return !any;
+        };
+#ifdef _WIN32
+        // MinGW's std::ifstream omits FILE_SHARE_DELETE, so os.remove() in the
+        // test hits ERROR_SHARING_VIOLATION when a commit thread is polling - TODO 1292.
+        HANDLE h = CreateFileA(f, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        std::string content;
+        char buf[512];
+        DWORD got = 0;
+        while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+            content.append(buf, got);
+        CloseHandle(h);
+        std::istringstream in(content);
+        return match_stream(in);
+#else
         std::ifstream in(f);
         if (!in)
             return false;
-        std::string line;
-        bool any = false;
-        while (std::getline(in, line)) {
-            // Python on Windows writes "\r\n", and the stream there doesn't take
-            // the "\r" off - TODO 806
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            if (line.empty())
-                continue;
-            any = true;
-            if (std::find(keys.begin(), keys.end(), line) != keys.end())
-                return true;
-        }
-        return !any;
+        return match_stream(in);
+#endif
     }
 
     void hold_halfway(barch::tx_status* status, const heap::vector<std::string>& keys) {
@@ -1422,9 +1445,12 @@ extern "C" {
             const char* v = std::getenv("BARCH_TEST_TX_HOLD_FILE");
             return v && *v ? v : nullptr;
         }();
-        if (hold_file && std::ifstream(hold_file)) {
+        // exists(), not std::ifstream: Windows rejects os.remove() while a
+        // polling thread holds a handle without FILE_SHARE_DELETE - TODO 1292.
+        std::error_code ec;
+        if (hold_file && std::filesystem::exists(hold_file, ec)) {
             barch::tx_waiting_scope waiting(status, "the test hold file", "");
-            while (std::ifstream(hold_file))
+            while (std::filesystem::exists(hold_file, ec))
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
         } else if (pause_ms > 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));

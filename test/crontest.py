@@ -139,6 +139,59 @@ try:
     assert "schedule=* * * * *" in st, st
     r.execute_command("configuration:REMF", "cron/jobs/everym")
 
+    # TODO 1289: rescanning for another job must not fire a distant calendar job,
+    # and duration overflow / trailing comma must be refused
+    r.execute_command("DEL", "ticks")
+    assert r.execute_command("configuration:SETF", "cron/jobs/yearly", '''
+        function transport()
+            return { kind = "cron", space = "default", call = "TICK",
+                     cron = "0 7 1 1 *", user = "default" }
+        end
+    ''') == b"OK"
+    # trigger a rescan via another job write + remove
+    assert r.execute_command("configuration:SETF", "cron/jobs/other", '''
+        function transport()
+            return { kind = "cron", space = "default", call = "TICK",
+                     cron = "7 * * * *", user = "default", enabled = false }
+        end
+    ''') == b"OK"
+    assert r.execute_command("configuration:REMF", "cron/jobs/other") == 1
+    time.sleep(0.3)
+    assert r.get("ticks") is None, "calendar job must not fire immediately on SETF or rescan"
+    assert r.execute_command("configuration:REMF", "cron/jobs/yearly") == 1
+
+    # huge step (2^32) must not infinite-loop in parse_field
+    assert r.execute_command("configuration:SETF", "cron/jobs/hugestep", '''
+        function transport()
+            return { kind = "cron", space = "default", call = "TICK",
+                     cron = "*/4294967296 * * * *", user = "default", enabled = false }
+        end
+    ''') == b"OK"
+    assert r.execute_command("configuration:REMF", "cron/jobs/hugestep") == 1
+
+    for bad_every in ("999999999999999999d", "0ms"):
+        try:
+            r.execute_command("configuration:SETF", "cron/jobs/badovf", '''
+                function transport()
+                    return { kind = "cron", space = "default", call = "TICK",
+                             every = "%s", user = "default" }
+                end
+            ''' % bad_every)
+            assert False, "bad duration %s must be refused" % bad_every
+        except redis.exceptions.ResponseError:
+            pass
+
+    try:
+        r.execute_command("configuration:SETF", "cron/jobs/badcomma", '''
+            function transport()
+                return { kind = "cron", space = "default", call = "TICK",
+                         cron = "1,2, * * * *", user = "default" }
+            end
+        ''')
+        assert False, "trailing comma in cron field must be refused"
+    except redis.exceptions.ResponseError:
+        pass
+
     # a user with no rights at all is refused rather than run
     assert r.execute_command("configuration:SETF", "cron/jobs/norights", '''
         function transport()

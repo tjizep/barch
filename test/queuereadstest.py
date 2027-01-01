@@ -77,6 +77,17 @@ try:
             }
         end
     ''') == b"OK"
+    # a disabled queue whose file is never opened must not make publish_views()
+    # recompile declarations on every delivery - TODO 1291
+    assert r.execute_command("configuration:SETF", "queues/idle_off", '''
+        function transport()
+            return {
+                kind = "queue", name = "idle_off", space = "default",
+                call = "TALLY", user = "default", durability = "timer",
+                max_attempts = 3, poll = "1h", enabled = false
+            }
+        end
+    ''') == b"OK"
     # one push and its delivery, so the queue file is open before counting
     r.execute_command("QUEUE", "PUSH", "fast", "first")
     check(wait_until(lambda: r.get("taken") == b"1"), "the first push was handled")

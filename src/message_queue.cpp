@@ -66,6 +66,43 @@ namespace message_queue_anon {
         }
         return barch::mq::decode(data, size, m) == barch::mq::decoded::ok ? kind::message : kind::bad;
     }
+
+    void repair_dead_file(barch::queue_file& qf, const std::string& file_path) {
+        constexpr uint32_t none = UINT32_MAX;
+        uint32_t index = 0;
+        uint32_t cut = none;
+        std::string why;
+        try {
+            qf.for_each([&](const uint8_t* d, uint32_t n) {
+                barch::mq::message m;
+                if (barch::mq::decode(d, n, m) == barch::mq::decoded::ok) {
+                    cut = none;
+                } else if (cut == none) {
+                    cut = index;
+                    why = "a record that doesn't verify";
+                }
+                ++index;
+                return true;
+            });
+        } catch (const std::exception& e) {
+            if (cut == none) {
+                cut = index;
+                why = e.what();
+            }
+        }
+        if (cut == none && qf.damaged()) {
+            cut = index > 0 ? index - 1 : 0;
+            why = qf.why_damaged();
+        }
+        if (cut != none) {
+            const uint32_t lost = qf.size() - cut;
+            qf.truncate(cut);
+            qf.sync();
+            barch::err({"queue", file_path, "was cut back to the", (uint64_t) cut,
+                        "records before", why, "-", (uint64_t) lost,
+                        "records from there on were dropped"});
+        }
+    }
 } // namespace message_queue_anon
 
 using namespace message_queue_anon;
@@ -195,6 +232,16 @@ namespace barch::mq {
                 why = e.what();
             }
         }
+        if (cut == none && file->damaged()) {
+            cut = index > 0 ? index - 1 : 0;
+            why = file->why_damaged();
+            if (cut == 0) {
+                markers = 0;
+                highest = 0;
+                have_head = false;
+                started_of.clear();
+            }
+        }
         if (cut != none) {
             const uint32_t lost = file->size() - cut;
             file->truncate(cut);
@@ -224,8 +271,12 @@ namespace barch::mq {
     queue_file& queue::dead_file() const {
         // not created until something is actually dead lettered, so a queue that
         // never fails leaves no second file lying around
-        if (!dead)
-            dead = std::make_unique<queue_file>(path + ".dead", dead_policy(policy));
+        if (!dead) {
+            const std::string dead_path = path + ".dead";
+            auto opened = std::make_unique<queue_file>(dead_path, dead_policy(policy));
+            repair_dead_file(*opened, dead_path);
+            dead = std::move(opened);
+        }
         return *dead;
     }
 
@@ -286,6 +337,12 @@ namespace barch::mq {
         // moment is fine - it's one queue, and opening an existing file only
         // reads its header; it's two queue objects on one file that isn't
         file->sync();
+        if (file->held_removals() > 0) {
+            // commit held removals before reopening so the new handle matches
+            // in-memory markers and head
+            file->commit_removals(file->removal_mark());
+            file->sync();
+        }
         auto reopened = std::make_unique<queue_file>(path, sync);
         std::unique_ptr<queue_file> reopened_dead;
         if (dead) {
@@ -307,9 +364,10 @@ namespace barch::mq {
     uint64_t queue::publish(const std::string& data) {
         std::vector<uint8_t> buffer;
         barch::lock_guard lock(mut);
-        const uint64_t seq = sequence++;
+        const uint64_t seq = sequence;
         encode(seq, data, buffer);
         file->add(buffer);
+        sequence = seq + 1;
         return seq;
     }
 
@@ -416,6 +474,8 @@ namespace barch::mq {
 
     void queue::remove() {
         barch::lock_guard lock(mut);
+        if (file->size() <= markers)
+            return;
         remove_locked();
     }
 
@@ -457,8 +517,10 @@ namespace barch::mq {
         file->sync();
         if (dead)
             dead->sync();
+        const uint32_t before = file->held_removals();
         file->commit_removals(mark);
-        file->sync();
+        if (file->held_removals() != before)
+            file->sync();
     }
 
     uint32_t queue::size() const {

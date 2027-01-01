@@ -319,6 +319,7 @@ namespace barch {
         void write_header(uint64_t length, uint32_t count, uint64_t first_position,
                           uint64_t last_position) const;
         void set_file_length(uint64_t new_length) const;
+        void expand_for_bytes(uint64_t needed_bytes);
         void expand_if_necessary(uint64_t data_length);
         [[nodiscard]] uint64_t remaining_bytes() const;
     };

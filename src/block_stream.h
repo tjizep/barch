@@ -25,7 +25,7 @@ class block_out : public std::streambuf {
 public:
     using emit_fn = std::function<bool(const char* data, size_t len, uint64_t block)>;
     explicit block_out(emit_fn emit, size_t size = stream_block_size)
-        : emit(std::move(emit)), buf(size) {
+        : emit(std::move(emit)), buf(size > 0 ? size : 1) {
         setp(buf.data(), buf.data() + buf.size());
     }
     /** blocks handed over so far */

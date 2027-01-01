@@ -55758,3 +55758,160 @@ Test: `ci/thread_safety.sh` passed with zero diagnostics; ASan+UBSan `barchd`
 passed `clustersecuritytest.py`, `clustersplittest.py`,
 `clustersplitfencetest.py`, `clusterrebuildtest.py`,
 `clusterremoveleadertest.py`, `clusterjointest.py`, and `clustertxtest.py`.
+
+
+## 1233. Queues, Cron & Streams audit Phase 1: cron, stream backup, and block stream [01-01-2027]
+
+TODO 1289. Fixed parser, scheduler, and lifecycle bugs in `src/cron.cpp`,
+rejected zero-length durations in `src/function_api.cpp`, added bounds guards
+to `src/stream_backup.cpp` and `src/block_stream.h`, and deleted the unused
+`src/circular_queue.h`.
+
+Changed:
+- `src/cron.cpp`:
+  - Replaced `parse_uint()` with `std::from_chars` and added `INT64_MAX` ms
+    overflow guards in `parse_duration()`.
+  - Added explicit `is_dow` to `parse_field()`, fixing the `name_base == 0 &&
+    b == 7` bug that made `*` on day-of-week match only Sundays and mapped
+    minute/hour `7` to `0`. Clamped `/step` against `(int)` truncation to `0`,
+    rejected empty fields and trailing commas, checked `n <= max_input` before
+    narrowing, and handled `dow` `7` alias and wrapping ranges via modular span.
+  - Zeroed `out` at the start of `parse_expr()`.
+  - Fixed `scheduler::tick()` so `request_rescan()` (`woke`) no longer fires
+    every enabled job immediately; scheduled new calendar jobs via `next_after()`
+    plus jitter instead of `now`; reset `due_set` on schedule edits via
+    `schedule_sig`; guarded `steady::time_point::max()`; pruned removed
+    non-running jobs from `states`; replaced `rand()` with `thread_local
+    std::mt19937_64`; serialized `start()`/`stop()` with `lifecycle_mu()`; and
+    added `post_mu`/`abandoned` plus `s.use_count() > 1` checks in `stop()` to
+    prevent `io_context` use-after-free.
+- `src/function_api.cpp`: rejected `ms == 0` (`"0ms"`) at `SETF` time in
+  `check_cron_spec()` and `check_queue_spec()`.
+- `src/stream_backup.cpp`: added `!s.space` and `shard >= s.generations.size()`
+  guards in `stream_save_shard()`, and `!space` guard in `stream_load_shard()`.
+- `src/block_stream.h`: clamped `block_out` buffer size to at least 1 byte.
+- `src/circular_queue.h`: deleted unused header.
+- `test/crontest.py`: added regression checks for calendar jobs not firing on
+  `SETF`/unrelated rescan, huge `/step`, duration overflow, `0ms`, and trailing
+  comma rejection.
+
+Test: ASan+UBSan `streamtest`, `crontest.py`, `streambackuptest.py`, standalone
+C++ cron parser checks (`* * * * *`, minute/hour `7`, `dow` `5-7`/`0-7`/`7`/wrap,
+reused `expr`), and `ci/thread_safety.sh` (0 errors) all passed.
+
+
+## 1234. Queues, Cron & Streams audit Phase 2: `queue_file` and `message_queue` [01-01-2027]
+
+TODO 1290. Fixed header validation, ring expansion, reservation, truncation,
+cleanup, syscall durability, and message-queue policy/repair bugs in
+`src/queue_file.{h,cpp}` and `src/message_queue.cpp`.
+
+Changed:
+- `src/queue_file.h`, `src/queue_file.cpp`:
+  - Rejected corrupt headers where `element_count == 0` with non-zero offsets
+    or `element_count > 0` with zero offsets, flagged `used_bytes() >
+    file_length` as damaged on open, and stopped `force_legacy` from overriding
+    the header version bit when opening an existing file.
+  - Made `remaining_bytes()` saturate at `0`.
+  - Added `expand_for_bytes()` with overflow and legacy 31-bit (`0x7FFFFFFF`)
+    growth caps; fixed `reserve()` to check `check_usable()`/`check_framed()`,
+    guard `held + bytes` overflow, and expand even for `1..4` byte reserves.
+  - Checked `data.size() > max_element_length` before narrowing to `uint32_t`
+    in the `std::string` and `std::vector<uint8_t>` `add()` overloads, and
+    guarded `held - from_held` addition overflow.
+  - Validated `first` with `read_element()` in `truncate()` so `truncate(1)`
+    cannot clear `damaged_reason` over a damaged head element.
+  - Rewrote `clear()` to grow files smaller than `initial_length` before
+    writing the header, avoid allocating `length - header_length` in RAM by
+    reusing `ring_erase()`, and shrink after state updates.
+  - Wrote the header before decrementing `held_removed` in `commit_removals()`.
+  - Added `EINTR` retry loops (`ftruncate`, `fsync`, `fdatasync`, `fallocate`),
+    zero-write guards, `errno` preservation across `close`/`unlink`, parent
+    directory `fsync` after `rename`, and zero-copy `pwritev()` in
+    `write_element()` on POSIX.
+- `src/message_queue.cpp`:
+  - Committed held removals before reopening the file in `set_policy()`.
+  - Repaired damaged tails in `.dead` on open via `repair_dead_file()`, and
+    ensured a damaged main file cannot remain unrepaired after construction.
+  - Guarded 0-arg `remove()` with `file->size() <= markers` so removing on an
+    empty queue never deletes the sequence-keeper marker.
+  - Deferred advancing `sequence` in `publish()` until `file->add()` succeeds,
+    and skipped the second `sync()` in `checkpoint()` when nothing committed.
+- `test/queuefiletest.cpp`, `test/messagequeuetest.cpp`: added regression tests
+  covering each fix.
+
+Test: ASan+UBSan `queuefiletest`, `messagequeuetest`, `aoflogtest`,
+`fuzz_queue_file` corpus replay, and `ci/thread_safety.sh` (0 errors) all
+passed.
+
+
+## 1235. Queues, Cron & Streams audit Phase 3: `queue_service` [01-01-2027]
+
+TODO 1291. Fixed consumer lifecycle, split-space Raft publish, blocked-delivery
+accounting, view-snapshot starvation, settle-failure handling, timer/backoff,
+migration, and lock-nesting issues in `src/queue_service.cpp`.
+
+Changed:
+- `src/queue_service.cpp`:
+  - Serialized `start()` and `stop_consumer()` under `lifecycle_mu()`, and
+    waited/checked on `c->pending > 0 || c.use_count() > 1` in `stop_consumer()`
+    so a late completion lambda releasing `self` after its token cannot destroy
+    `timer` against a destroyed `io_context`.
+  - Added `barch::cluster::run_takes_shard(replicated::anchor_shard(...))`
+    check in `publish()` under `running_from_log()` so a logged function on a
+    split space cannot write meta keys into another Raft group's shard.
+  - Extracted `can_deliver_now()` (target space existence + `may_call()`) and
+    checked it before recording `STARTED` on both local and replicated queues,
+    stopping blocked deliveries from burning attempts, dead-lettering good
+    messages across restarts/polls, or bloating the ring/Raft log.
+  - Wrapped `replicated::waiting()` / `replicated::dead()` calls in
+    `try/catch` across `publish_views()`, `replicated_delivery::more`, and
+    `status()`.
+  - Changed `publish_views()` to read already-open local queues directly from
+    `reg().queues` instead of calling `queue_for()` (eliminating declaration
+    recompiles and eager file opens for disabled/unopened queues); pruned
+    removed non-running queues from `states`; deduplicated queue names in
+    `tick()`; guarded `poll == 0` and backoff doubling overflow.
+  - Propagated `settle_message` failure (`settled_ok`, `settle_err`) into
+    `record()` so failed settles apply exponential backoff instead of
+    incrementing `delivered` and spinning.
+  - Separated `shortest_poll` (stored in `poll_ms` for `declarations_within()`)
+    from retry backoff `next_wait`, and tracked `timer_armed`/`armed_until`
+    with `arm_if_sooner()` so `record()` cannot cancel another queue's shorter
+    retry timer.
+  - Cleared `again` on `FAILED` `log_entry` error in `hand_out_replicated()`,
+    took `claim(name)` and committed held removals (`checkpoint()`) after
+    migrating messages in `move_file_into_log()`, skipped `apply_locked()` in
+    `reconcile()` for queues targeting replicated spaces, moved `queue::size()`
+    reads outside `reg().mut`, reused `wake_current()` and `steady_ms()`, and
+    updated the stale comment on `consumer::record()`.
+- `test/queuetest.py`, `test/queuereadstest.py`: added checks for `poll = "0ms"`
+  refusal and unopened disabled queues not triggering declaration reads.
+
+Test: `ci/thread_safety.sh` passed with zero errors; ASan+UBSan `waketest`,
+`blocktest`, `queuetest.py`, `queueconsumertest.py`, `queuereadstest.py`,
+`queueretrytest.py`, `queueredeclaretest.py`, `queuecheckpointtest.py`,
+`queuebatchtest.py`, `queuerestarttest.py`, `queuecrashtest.py`, and
+`clusterqueuetest.py` all passed.
+
+
+## 1236. Fixed Windows CI `TestTxGates` hold-file sharing violation (`WinError 32`) [01-01-2027]
+
+TODO 1292. Windows CI (`run #53177341783`) failed only in `TestTxGates` with
+`PermissionError: [WinError 32]` when `let_go()` called `os.remove(HOLD)`.
+Unrelated to commit `3156d62`. `half_held()` in `src/cluster_api.cpp` polled
+`BARCH_TEST_TX_HALF_HOLD_FILE` every 5 ms across commit threads using
+`std::ifstream`, which on MinGW-w64 omits `FILE_SHARE_DELETE`, causing Windows
+to reject `DeleteFileW` whenever a poll overlapped `os.remove()`.
+
+Changed:
+- `src/cluster_api.cpp`:
+  - Read `BARCH_TEST_TX_HALF_HOLD_FILE` in `half_held()` via `CreateFileA` with
+    `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` on `_WIN32`.
+  - Switched `BARCH_TEST_TX_HOLD_FILE` polling from `std::ifstream` to
+    `std::filesystem::exists(hold_file, ec)` (matching `asio_resp_session.h`).
+- `test/txgatestest.py`: added a brief `PermissionError` retry loop in `hold()`
+  and `let_go()`.
+
+Test: ASan+UBSan `barchd` built cleanly, `test/txgatestest.py` passed, and
+`ci/thread_safety.sh` passed with zero errors.

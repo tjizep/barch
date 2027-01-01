@@ -478,6 +478,76 @@ int main() {
               "a reopen gives back the batch past the checkpoint");
     }
 
+    std::printf("set_policy from checkpoint, empty remove(), and damaged .dead repair - TODO 1290\n");
+    {
+        // set_policy switching away from checkpoint commits held removals first
+        fresh();
+        {
+            barch::mq::queue q(path, {barch::sync_when::checkpoint, 0});
+            q.publish("m1");
+            q.publish("m2");
+            barch::mq::message m;
+            check(q.peek(m) && m.data == "m1", "peek m1 under checkpoint");
+            q.started(m);
+            q.remove();
+            // now m1 is held-removed; switch away from checkpoint
+            q.set_policy({barch::sync_when::each_add, 0});
+            check(q.size() == 1, "size stays 1 after policy switch");
+            check(q.peek(m) && m.data == "m2", "head stays m2 after policy switch");
+        }
+        {
+            barch::mq::queue q(path, {barch::sync_when::each_add, 0});
+            barch::mq::message m;
+            check(q.size() == 1 && q.peek(m) && m.data == "m2",
+                  "reopen after policy switch keeps m1 committed");
+        }
+
+        // 0-arg remove() on empty queue holding only the keeper marker is a safe no-op
+        fresh();
+        {
+            barch::mq::queue q(path, {barch::sync_when::never, 0});
+            const auto s1 = q.publish("only");
+            q.remove();
+            check(q.empty() && q.size() == 0, "empty after removing last message");
+            q.remove();
+            q.remove();
+            check(q.empty() && q.size() == 0, "extra 0-arg remove() leaves keeper marker intact");
+            check(q.publish("next") == s1 + 1, "sequence still advances past drained message");
+        }
+
+        // damaged .dead file is repaired on open instead of permanently breaking dead lettering
+        fresh();
+        {
+            barch::mq::queue q(path, {barch::sync_when::never, 0}, 1);
+            q.publish("dead1");
+            q.publish("dead2");
+            barch::mq::message m;
+            check(q.peek(m) && q.failed(m), "first message dead-lettered");
+            check(q.peek(m) && q.failed(m), "second message dead-lettered");
+            check(q.dead_size() == 2, "two dead letters on disk");
+        }
+        // corrupt the second dead letter's length header in .dead (first record is 32 + 4 + 16 + 5 = 57)
+        {
+            const int dfd = ::open(dead.c_str(), O_RDWR);
+            if (dfd >= 0) {
+                const uint8_t wild[4] = {0xFF, 0xFF, 0xFF, 0xF0};
+                if (::pwrite(dfd, wild, sizeof wild, 32 + 4 + 16 + 5) != (ssize_t) sizeof wild)
+                    std::perror("pwrite dead");
+                ::close(dfd);
+            }
+        }
+        {
+            barch::mq::queue q(path, {barch::sync_when::never, 0}, 1);
+            check(q.dead_size() == 1, "damaged tail in .dead was repaired on open");
+            barch::mq::message d;
+            check(q.peek_dead(d) && d.data == "dead1", "first dead letter survives repair");
+            q.publish("dead3");
+            barch::mq::message m;
+            check(q.peek(m) && q.failed(m), "new dead letter succeeds after .dead repair");
+            check(q.dead_size() == 2, "dead_size is 2 after adding new dead letter");
+        }
+    }
+
     ::unlink(path.c_str());
     ::unlink(dead.c_str());
     std::printf("\n%s\n", failures == 0 ? "all message queue checks pass"

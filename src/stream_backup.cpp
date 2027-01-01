@@ -32,8 +32,12 @@ bool stream_open(const key_space_ptr& space, stream_session& s, std::string& err
 }
 
 bool stream_save_shard(stream_session& s, size_t shard, std::ostream& out, std::string& err) {
+    if (!s.space) {
+        err = "no such key space";
+        return false;
+    }
     const auto& shards = s.space->get_shards();
-    if (shard >= shards.size() || !shards[shard]) {
+    if (shard >= shards.size() || shard >= s.generations.size() || !shards[shard]) {
         err = "no shard " + std::to_string(shard);
         return false;
     }
@@ -62,6 +66,10 @@ bool stream_save_space(const key_space_ptr& space,
 
 bool stream_load_shard(const key_space_ptr& space, size_t shard, const std::string& bytes,
                        std::string& err) {
+    if (!space) {
+        err = "no such key space";
+        return false;
+    }
     const auto& shards = space->get_shards();
     if (shard >= shards.size() || !shards[shard]) {
         err = "no shard " + std::to_string(shard);

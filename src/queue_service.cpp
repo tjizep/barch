@@ -299,24 +299,28 @@ std::shared_ptr<queue> apply_locked(const std::string& name, const barch::foreig
         err = std::string("could not open queue '") + name + "': " + e.what();
         return nullptr;
     }
-    barch::lock_guard lock(reg().mut);
-    auto& slot = reg().queues[name];
-    if (current) {
-        // what's in the old file stays there: nothing moves messages between
-        // directories, and it's said out loud rather than done quietly
-        barch::log({"queue", name, "moved from", current->where(), "to", path, "-",
-                    (uint64_t) current->size(), "messages stay in the old file"});
-    } else {
-        barch::log({"queue", name, "at", dir, "durability", spec.durability,
-                    "handing messages to", spec.space + ":" + spec.call});
+    // read old size before taking reg().mut to avoid nesting queue::mut under reg().mut
+    const uint64_t old_size = current ? current->size() : 0;
+    {
+        barch::lock_guard lock(reg().mut);
+        auto& slot = reg().queues[name];
+        if (current) {
+            // what's in the old file stays there: nothing moves messages between
+            // directories, and it's said out loud rather than done quietly
+            barch::log({"queue", name, "moved from", current->where(), "to", path, "-",
+                        old_size, "messages stay in the old file"});
+        } else {
+            barch::log({"queue", name, "at", dir, "durability", spec.durability,
+                        "handing messages to", spec.space + ":" + spec.call});
+        }
+        // a delivery from the old file still out keeps `out` set, so nothing from
+        // the new one goes out until it settles
+        slot.spec = spec;
+        slot.file = file;
+        slot.declared = true;
+        slot.on_timer = sync.when == sync_when::on_demand;
+        slot.on_checkpoint = sync.when == sync_when::checkpoint;
     }
-    // a delivery from the old file still out keeps `out` set, so nothing from
-    // the new one goes out until it settles
-    slot.spec = spec;
-    slot.file = file;
-    slot.declared = true;
-    slot.on_timer = sync.when == sync_when::on_demand;
-    slot.on_checkpoint = sync.when == sync_when::checkpoint;
     return file;
 }
 
@@ -401,14 +405,32 @@ void reconcile() {
     for (const auto& name : names) {
         auto w = want.find(name);
         if (w == want.end()) {
-            barch::lock_guard lock(reg().mut);
-            auto& slot = reg().queues[name];
-            if (slot.declared) {
-                slot.declared = false;
+            std::shared_ptr<queue> dropped;
+            {
+                barch::lock_guard lock(reg().mut);
+                auto& slot = reg().queues[name];
+                if (slot.declared) {
+                    slot.declared = false;
+                    dropped = slot.file;
+                }
+            }
+            if (dropped) {
                 barch::log({"queue", name, "is no longer declared: pushes to it are refused, and",
-                            (uint64_t) slot.file->size(), "messages stay in", slot.file->where()});
+                            (uint64_t) dropped->size(), "messages stay in", dropped->where()});
             }
             continue;
+        }
+        // replicated queues live in the space's log, not a local ring file
+        {
+            const auto target = w->second.space == "default" ? std::string{} : w->second.space;
+            if (barch::keyspace_exists(target)) {
+                auto sp = barch::get_keyspace(target);
+                if (sp && sp->has_raft()) {
+                    barch::lock_guard lock(reg().mut);
+                    reg().queues[name].apply_err.clear();
+                    continue;
+                }
+            }
         }
         std::string err;
         const bool ok = apply_locked(name, w->second, err) != nullptr;
@@ -494,8 +516,11 @@ struct delivery {
     std::string name;
     /** the head, and the messages behind it in a batch - TODO 1011 */
     std::vector<message> ms;
-    /** remove the message, or count the failure; true when it was dead lettered */
-    std::function<bool(const outcome&)> settle_message;
+    /**
+     * Remove the message or count the failure. Sets `dead` when dead lettered.
+     * Returns false with `err` when settling itself failed (e.g. Raft error).
+     */
+    std::function<bool(const outcome&, bool& dead, std::string& err)> settle_message;
     /** give the claim back */
     std::function<void()> give_back;
     /** whether more is waiting, to go straight round again */
@@ -513,14 +538,18 @@ struct delivery {
         }
     }
 
-    /** false when it was already settled. `dead` says it was dead lettered */
-    bool settle(const outcome& out, bool& dead) {
+    /** false when already settled. `dead` says dead lettered; `settled_ok` says settle succeeded */
+    bool settle(const outcome& out, bool& dead, bool& settled_ok, std::string& settle_err) {
         dead = false;
+        settled_ok = true;
+        settle_err.clear();
         if (settled.exchange(true))
             return false;
         try {
-            dead = settle_message(out);
+            settled_ok = settle_message(out, dead, settle_err);
         } catch (const std::exception& e) {
+            settled_ok = false;
+            settle_err = e.what();
             barch::err({"queue", name, "could not settle message", ms.front().sequence, e.what()});
         }
         give_back();            // after the remove, so nobody peeks the old head
@@ -784,7 +813,15 @@ void move_file_into_log(const std::string& name, const barch::foreign::queue_spe
     auto file = queue_for(name, err, nullptr);
     if (!file || file->empty())
         return;
+    // wait if a local file delivery is still in flight
+    if (!claim(name))
+        return;
+    struct release_guard {
+        const std::string& qname;
+        ~release_guard() { release(qname); }
+    } guard{name};
     const auto had = file->size();
+    uint64_t moved = 0;
     message m;
     try {
         while (file->peek(m)) {
@@ -792,7 +829,11 @@ void move_file_into_log(const std::string& name, const barch::foreign::queue_spe
             if (!log_entry(space, {"PUSH", name, m.data}, seq, err))
                 break;
             file->remove();
+            ++moved;
         }
+        // commit held removals if the local file used checkpoint durability
+        if (moved > 0)
+            file->checkpoint(file->removal_mark());
     } catch (const std::exception& e) {
         err = e.what();
     }
@@ -805,16 +846,16 @@ std::shared_ptr<delivery> file_delivery(const std::string& name, const std::shar
     const auto n = (uint32_t) ms.size();
     const auto head = ms.front(), last = ms.back();
     auto d = std::make_shared<delivery>(name, std::move(ms));
-    d->settle_message = [file, n, head, last](const outcome& out) {
+    d->settle_message = [file, n, head, last](const outcome& out, bool& dead, std::string&) {
         if (out.handled)
             file->remove(n);
         else if (out.blocked)
-            return false;
+            return true;
         else if (n > 1)
             file->batch_failed(last.sequence);   // counted when they go out alone
         else
-            return file->failed(head);
-        return false;
+            dead = file->failed(head);
+        return true;
     };
     d->give_back = [name] { release(name); };
     d->more = [file] { return !file->empty(); };
@@ -829,21 +870,54 @@ std::shared_ptr<delivery> file_delivery(const std::string& name, const std::shar
 std::shared_ptr<delivery> replicated_delivery(const std::string& name, const barch::key_space_ptr& space,
                                               uint32_t max_attempts, const message& m) {
     auto d = std::make_shared<delivery>(name, std::vector<message>{m});
-    d->settle_message = [name, space, max_attempts, seq = m.sequence](const outcome& out) {
+    d->settle_message = [name, space, max_attempts, seq = m.sequence](const outcome& out,
+                                                                      bool& dead,
+                                                                      std::string& err) {
         if (out.blocked)
-            return false;
+            return true;
         int64_t result = 0;
-        std::string err;
         const bool logged = out.handled
             ? log_entry(space, {"DONE", name, std::to_string(seq)}, result, err)
             : log_entry(space, {"FAILED", name, std::to_string(seq), std::to_string(max_attempts)}, result, err);
-        if (!logged)
+        if (!logged) {
+            if (err.empty())
+                err = "could not settle message in the log";
             barch::err({"queue", name, "could not settle message", seq, "-", err});
-        return logged && result == 2;
+            return false;
+        }
+        dead = result == 2;
+        return true;
     };
     d->give_back = [name] { release_replicated(name); };
-    d->more = [space, name] { return replicated::waiting(space, name) > 0; };
+    d->more = [space, name] {
+        try {
+            return replicated::waiting(space, name) > 0;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
     return d;
+}
+
+/**
+ * Check whether `spec` can run right now (target space exists and user may call).
+ * Checked before recording STARTED so blocked deliveries never burn attempts or
+ * grow the ring/log.
+ */
+bool can_deliver_now(const barch::foreign::queue_spec& spec, const std::string& head_data,
+                     std::string& refused, barch::key_space_ptr* space_out = nullptr) {
+    const auto target = target_space(spec.space);
+    auto space = barch::keyspace_exists(target) ? barch::get_keyspace(target) : nullptr;
+    if (!space) {
+        // neither open nor saved: a saved one is opened above - TODO 439
+        refused = "target space '" + spec.space + "' does not exist";
+        return false;
+    }
+    if (!barch::functions::may_call(space, spec.user, spec.call, head_data, refused))
+        return false;
+    if (space_out)
+        *space_out = std::move(space);
+    return true;
 }
 
 /*
@@ -868,22 +942,10 @@ void deliver(const barch::foreign::queue_spec& spec, const std::vector<message>&
             answer(std::move(out));
     };
     try {
-        auto target = target_space(spec.space);
-        auto space = barch::keyspace_exists(target) ? barch::get_keyspace(target) : nullptr;
-        if (!space) {
-            // neither open nor saved: a saved one is opened above - TODO 439
-            reply(outcome{false, true, "target space '" + spec.space + "' does not exist"});
-            return;
-        }
-        /*
-         * A user that may not call the handler is not the message's fault either.
-         * Counted, a user lost in a restart dead lettered a good message in
-         * minutes - TODO 1015.
-         */
+        barch::key_space_ptr space;
         std::string refused;
-        if (!barch::functions::may_call(space, spec.user, spec.call,
-                                        ms.empty() ? std::string() : ms.front().data, refused)) {
-            reply(outcome{false, true, refused});
+        if (!can_deliver_now(spec, ms.empty() ? std::string() : ms.front().data, refused, &space)) {
+            reply(outcome{false, true, std::move(refused)});
             return;
         }
         heap::vector<std::string> args;
@@ -1005,13 +1067,25 @@ struct consumer : std::enable_shared_from_this<consumer> {
             barch::foreign::queue_spec spec;
             if (find_declared(kv.first, spec, err)) {
                 if (auto space = replicated_target(spec)) {
-                    v.waiting = replicated::waiting(space, kv.first);
-                    v.in_dead = replicated::dead(space, kv.first);
+                    try {
+                        v.waiting = replicated::waiting(space, kv.first);
+                        v.in_dead = replicated::dead(space, kv.first);
+                    } catch (const std::exception&) {
+                    }
                     (*snap)[kv.first] = v;
                     continue;
                 }
             }
-            if (auto f = queue_for(kv.first, err)) {
+            // read already-open local queues directly; never open files or recompile
+            // declarations from publish_views()
+            std::shared_ptr<queue> f;
+            {
+                barch::lock_guard lock(reg().mut);
+                auto found = reg().queues.find(kv.first);
+                if (found != reg().queues.end())
+                    f = found->second.file;
+            }
+            if (f) {
                 v.waiting = f->size();
                 v.in_dead = f->dead_size();
             }
@@ -1024,14 +1098,28 @@ struct consumer : std::enable_shared_from_this<consumer> {
     void arm(uint64_t wait_ms) {
         if (stopping.load())
             return;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        armed_until = until;
+        timer_armed = true;
         auto self = shared_from_this();
         auto t = token();
-        timer.expires_after(std::chrono::milliseconds(wait_ms));
-        timer.async_wait([this, self, t](const std::error_code& ec) {
+        timer.expires_at(until);
+        timer.async_wait([this, self, t, until](const std::error_code& ec) {
             if (ec || stopping.load())
                 return;
+            if (armed_until == until)
+                timer_armed = false;
             tick();
         });
+    }
+
+    /** strand only: arm only if no earlier wakeup is already scheduled */
+    void arm_if_sooner(uint64_t wait_ms) {
+        if (stopping.load())
+            return;
+        const auto target = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        if (!timer_armed || target < armed_until)
+            arm(wait_ms);
     }
 
     /** strand only */
@@ -1047,13 +1135,16 @@ struct consumer : std::enable_shared_from_this<consumer> {
             // that is still out on I/O the same as one that is running
             deliver(spec, d->ms, [this, self, t, d](outcome out) {
                 bool dead = false;
-                if (!d->settle(out, dead))
+                bool settled_ok = true;
+                std::string settle_err;
+                if (!d->settle(out, dead, settled_ok, settle_err))
                     return;
                 {
                     std::lock_guard g(post_mu);
                     if (barch::wake_core::may_post(barch::wake_core::poster::completion,
                                                    stopping.load(), abandoned.load())) {
-                        record(d->name, std::move(out), dead, d->ms.size(), d->more);
+                        record(d->name, std::move(out), dead, settled_ok, std::move(settle_err),
+                               d->ms.size(), d->more);
                         return;
                     }
                 }
@@ -1066,21 +1157,27 @@ struct consumer : std::enable_shared_from_this<consumer> {
     }
 
     /**
-     * any thread: one finished delivery, back to the strand.
-     *
-     * The message is removed *here* rather than before the call, which is the
-     * whole reason peek and remove are separate: a crash between the handler
-     * finishing and this line means the message is still in the file and is
-     * handled again on the next start. At-least-once, and never none.
+     * any thread: one settled delivery, back to the strand for accounting and
+     * scheduling the next pickup. The delivery already settled the message on
+     * the queue (or Raft log) before posting here.
      */
-    void record(const std::string& name, outcome out, bool dead, size_t count, std::function<bool()> more) {
+    void record(const std::string& name, outcome out, bool dead, bool settled_ok,
+                std::string settle_err, size_t count, std::function<bool()> more) {
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t, name, out, dead, count, more]() {
-            // the message itself was settled by the delivery - this is counting
+        asio::post(strand, [this, self, t, name, out = std::move(out), dead, settled_ok,
+                            settle_err = std::move(settle_err), count, more = std::move(more)]() {
             auto& s = states[name];
             s.running = false;
-            if (out.handled) {
+            auto apply_backoff = [&]() {
+                const uint64_t doubled = s.retry_ms > s.poll_ms / 2 ? s.poll_ms : s.retry_ms * 2;
+                s.retry_ms = s.retry_ms ? doubled : std::min(s.poll_ms, first_retry_ms);
+                s.retry_at_ms = steady_ms() + (int64_t) s.retry_ms;
+            };
+            if (!settled_ok) {
+                s.last_error = settle_err.empty() ? "could not settle the delivery" : settle_err;
+                apply_backoff();
+            } else if (out.handled) {
                 s.delivered += count;
                 s.last_error.clear();
                 s.retry_ms = 0;
@@ -1095,17 +1192,26 @@ struct consumer : std::enable_shared_from_this<consumer> {
                     ++s.dead;
                 s.last_error = out.err;
                 // a dead lettered head is gone, so the next one goes at once
-                s.retry_ms = dead ? 0 : std::min(s.poll_ms, s.retry_ms ? s.retry_ms * 2 : first_retry_ms);
-                s.retry_at_ms = dead ? 0 : steady_ms() + (int64_t) s.retry_ms;
+                if (dead) {
+                    s.retry_ms = 0;
+                    s.retry_at_ms = 0;
+                } else {
+                    apply_backoff();
+                }
             }
             publish_views();
             // straight back round while there is more, rather than waiting for a
             // poll: a backlog left by a restart should drain at once. A head that
             // must wait is skipped by the tick, which arms for it
-            if (more())
+            bool has_more = false;
+            try {
+                has_more = more();
+            } catch (const std::exception&) {
+            }
+            if (has_more)
                 tick();
             else
-                arm(idle_wait());
+                arm_if_sooner(idle_wait());
         });
     }
 
@@ -1125,19 +1231,31 @@ struct consumer : std::enable_shared_from_this<consumer> {
          * queue - TODO 1005.
          */
         auto declared = declarations_within(idle_wait());
-        uint64_t shortest = 300000;     // five minutes if nothing says otherwise
+        uint64_t shortest_poll = 300000;     // five minutes if nothing says otherwise
+        uint64_t next_wait = 300000;
+        std::unordered_set<std::string> seen_names;
+        std::unordered_set<std::string> live_keys;
         for (auto& e : declared) {
             if (!e.spec.is_queue && e.parse_err.empty())
                 continue;
-            auto& s = states[e.spec.name.empty() ? e.name : e.spec.name];
+            const std::string key = e.spec.name.empty() ? e.name : e.spec.name;
+            live_keys.insert(key);
+            // first valid declaration of a queue name wins, matching reconcile()
+            if (e.parse_err.empty() && !seen_names.insert(e.spec.name).second)
+                continue;
+            auto& s = states[key];
             if (!e.parse_err.empty()) {
                 s.last_error = e.parse_err;
                 continue;
             }
             uint64_t ms = 30000;
             std::string perr;
-            if (barch::cron::parse_duration(e.spec.poll, ms, perr))
-                shortest = std::min(shortest, ms);
+            if (barch::cron::parse_duration(e.spec.poll, ms, perr) && ms > 0) {
+                shortest_poll = std::min(shortest_poll, ms);
+                next_wait = std::min(next_wait, ms);
+            } else {
+                ms = 30000;
+            }
             s.poll_ms = ms;
             if (!e.spec.enabled || s.running)
                 continue;
@@ -1145,14 +1263,14 @@ struct consumer : std::enable_shared_from_this<consumer> {
             if (s.retry_at_ms) {
                 const int64_t left = s.retry_at_ms - steady_ms();
                 if (left > 0 && with == s.handed_with) {
-                    shortest = std::min(shortest, (uint64_t) left);
+                    next_wait = std::min(next_wait, (uint64_t) left);
                     continue;
                 }
                 s.retry_at_ms = 0;
             }
             s.handed_with = std::move(with);
             if (auto space = replicated_target(e.spec)) {
-                hand_out_replicated(e.spec, space, s);
+                hand_out_replicated(e.spec, space, s, next_wait);
                 continue;
             }
             std::string err;
@@ -1176,6 +1294,14 @@ struct consumer : std::enable_shared_from_this<consumer> {
                 s.last_error = std::string("could not read the queue: ") + ex.what();
                 continue;
             }
+            std::string refused;
+            if (!can_deliver_now(spec, batch.front().data, refused)) {
+                release(e.spec.name);
+                s.last_error = std::move(refused);
+                s.retry_at_ms = steady_ms() + (int64_t) s.poll_ms;
+                next_wait = std::min(next_wait, s.poll_ms);
+                continue;
+            }
             /*
              * On disk before the handler runs, so a handler that takes the
              * process down still counts as an attempt - TODO 511. If it can't
@@ -1192,10 +1318,16 @@ struct consumer : std::enable_shared_from_this<consumer> {
             s.running = true;
             fire(spec, file_delivery(e.spec.name, file, std::move(batch)));
         }
-        poll_ms = shortest;
+        for (auto it = states.begin(); it != states.end();) {
+            if (!it->second.running && !live_keys.count(it->first))
+                it = states.erase(it);
+            else
+                ++it;
+        }
+        poll_ms = shortest_poll;
         publish_views();
         // a replicated head that moved under a peek is looked at again soon
-        arm(again ? 10 : shortest);
+        arm(again ? std::min<uint64_t>(next_wait, 10) : next_wait);
         again = false;
     }
 
@@ -1204,7 +1336,7 @@ struct consumer : std::enable_shared_from_this<consumer> {
      * space - TODO 682. The rest hold the same messages and hand nothing out.
      */
     void hand_out_replicated(const barch::foreign::queue_spec& spec, const barch::key_space_ptr& space,
-                             queue_state& s) {
+                             queue_state& s, uint64_t& next_wait) {
         // the member leading the group that holds the queue's shard - TODO 690
         const auto via = space->raft_for_shard(replicated::anchor_shard(space, spec.name));
         if (!via || !via->leader())
@@ -1234,7 +1366,16 @@ struct consumer : std::enable_shared_from_this<consumer> {
                 release_replicated(spec.name);
                 if (!err.empty())
                     s.last_error = err;
-                again = true;
+                else
+                    again = true;
+                return;
+            }
+            std::string refused;
+            if (!can_deliver_now(spec, m.data, refused)) {
+                release_replicated(spec.name);
+                s.last_error = std::move(refused);
+                s.retry_at_ms = steady_ms() + (int64_t) s.poll_ms;
+                next_wait = std::min(next_wait, s.poll_ms);
                 return;
             }
             /*
@@ -1261,6 +1402,8 @@ struct consumer : std::enable_shared_from_this<consumer> {
 
     /** strand only: tick again shortly */
     bool again{false};
+    bool timer_armed{false};
+    std::chrono::steady_clock::time_point armed_until{};
 
     uint64_t poll_ms{30000};
 };
@@ -1268,6 +1411,11 @@ struct consumer : std::enable_shared_from_this<consumer> {
 shared_slot<consumer>& current() {
     static auto* s = new shared_slot<consumer>();
     return *s;
+}
+
+std::mutex& lifecycle_mu() {
+    static auto* m = new std::mutex();
+    return *m;
 }
 
 void wake_current() {
@@ -1318,8 +1466,7 @@ void sync_change_logs() {
 void sync_timer_queues() {
     // every space's maintenance thread calls this; once a poll interval is enough
     static std::atomic<int64_t> last_ms{0};
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto now = steady_ms();
     int64_t was = last_ms.load();
     if (now - was < (int64_t) barch::get_maintenance_poll_delay()
         || !last_ms.compare_exchange_strong(was, now))
@@ -1349,8 +1496,7 @@ void request_rescan() {
      * refuse it, and a changed user apply from the next delivery on.
      */
     reconcile();
-    if (auto c = load_slot(current()))
-        c->wake();
+    wake_current();
 }
 
 bool publish(const std::string& name, const std::string& data,
@@ -1368,6 +1514,11 @@ bool publish(const std::string& name, const std::string& data,
         if (barch::functions::running_from_log()) {
             if (!space->log_run_here()) {
                 err = "queue '" + name + "' is on another space, and a run from the log reaches only its own";
+                return false;
+            }
+            if (!barch::cluster::run_takes_shard(replicated::anchor_shard(space, name))) {
+                err = "queue '" + name + "' lives in another Raft group of space '" + spec.space
+                      + "', and a run from the log reaches only its own group";
                 return false;
             }
             try {
@@ -1405,8 +1556,7 @@ bool publish(const std::string& name, const std::string& data,
      * would let the consumer look, find nothing, and go back to sleep for a
      * whole poll interval with a message sitting there.
      */
-    if (auto c = load_slot(current()))
-        c->wake();
+    wake_current();
     return true;
 }
 
@@ -1440,8 +1590,11 @@ std::string status() {
         // a replicated queue's counts are read now, from this member's copy - TODO 682
         if (e.parse_err.empty() && e.spec.is_queue) {
             if (auto space = replicated_target(e.spec)) {
-                v.waiting = replicated::waiting(space, e.spec.name);
-                v.in_dead = replicated::dead(space, e.spec.name);
+                try {
+                    v.waiting = replicated::waiting(space, e.spec.name);
+                    v.in_dead = replicated::dead(space, e.spec.name);
+                } catch (const std::exception&) {
+                }
             }
         }
         o << "declared=" << e.name
@@ -1471,6 +1624,7 @@ std::string status() {
 }
 
 void start() {
+    std::lock_guard lifecycle(lifecycle_mu());
     if (load_slot(current()))
         return;                 // already armed, the same as cron::start
     auto* io = barch::server::worker_io();
@@ -1485,6 +1639,7 @@ void start() {
 
 namespace {
 void stop_consumer(bool wait_for_handlers) {
+    std::lock_guard lifecycle(lifecycle_mu());
     auto c = load_slot(current());
     if (!c)
         return;
@@ -1506,17 +1661,15 @@ void stop_consumer(bool wait_for_handlers) {
      * the timer, and the timer belongs to an io_context the caller is usually
      * about to destroy. Capped, and leaked rather than waited on forever, since
      * a leak at shutdown costs nothing and touching a dead io_context crashes.
+     * Wait on use_count() > 1 too: a completion lambda can still hold `self`
+     * briefly after releasing its token.
      */
-    /*
-     * Only at shutdown - TODO 517. A delivery settles itself on the queue now,
-     * so nothing is lost by not waiting, and server::start() used to spin here
-     * for up to 10 s holding srv_mut whenever a handler was parked on I/O. At
-     * shutdown the wait still gives a handler that's nearly done the chance
-     * to finish before the process goes.
-     */
-    for (int i = 0; wait_for_handlers && i < 10000 && c->pending.load() > 0; ++i)
+    auto still_live = [&]() {
+        return c->pending.load(std::memory_order_acquire) > 0 || c.use_count() > 1;
+    };
+    for (int i = 0; wait_for_handlers && i < 10000 && still_live(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (c->pending.load() > 0) {
+    if (still_live()) {
         {
             // nor a completion: once this returns, the context may go - TODO 941
             std::lock_guard g(c->post_mu);

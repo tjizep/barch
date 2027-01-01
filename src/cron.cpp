@@ -10,16 +10,21 @@
 #include "rpc/asio_includes.h"
 #include "rpc/server.h"
 
+#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cctype>
+#include <charconv>
+#include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <algorithm>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace barch {
@@ -39,8 +44,8 @@ bool parse_uint(const std::string& s, size_t& at, uint64_t& out) {
         ++at;
     if (at == start)
         return false;
-    out = strtoull(s.substr(start, at - start).c_str(), nullptr, 10);
-    return true;
+    const auto [end, ec] = std::from_chars(s.data() + start, s.data() + at, out);
+    return ec == std::errc{} && end == s.data() + at;
 }
 
 } // namespace
@@ -82,7 +87,18 @@ bool parse_duration(const std::string& s, uint64_t& ms, std::string& err) {
             err = "'" + unit + "' is not a duration unit - use ms, s, m, h or d";
             return false;
         }
-        ms += n * factor;
+        // Cap at INT64_MAX ms so std::chrono::milliseconds(int64_t) never overflows - TODO 1289.
+        constexpr uint64_t max_ms = (uint64_t) INT64_MAX;
+        if (n > max_ms / factor) {
+            err = "'" + s + "' overflows duration bounds";
+            return false;
+        }
+        const uint64_t add = n * factor;
+        if (ms > max_ms - add) {
+            err = "'" + s + "' overflows duration bounds";
+            return false;
+        }
+        ms += add;
         any = true;
     }
     if (!any) {
@@ -112,8 +128,14 @@ bool name_to_num(const std::string& tok, const char* const* names, int n, int ba
 // one comma separated field: a run of a, a-b, a-b/c or a star, with an
 // optional /step on any of those
 bool parse_field(const std::string& field, int lo, int hi,
-                 const char* const* names, int name_base, bool* out, size_t out_n,
+                 const char* const* names, int name_base, bool is_dow, bool* out, size_t out_n,
                  std::string& err) {
+    if (field.empty() || field.back() == ',') {
+        err = "an empty field in '" + field + "'";
+        return false;
+    }
+    const int max_input = is_dow ? 7 : hi;
+    const int span = hi - lo + 1;
     std::stringstream ss(field);
     std::string part;
     while (std::getline(ss, part, ',')) {
@@ -133,11 +155,13 @@ bool parse_field(const std::string& field, int lo, int hi,
                 err = "'" + step_s + "' is not a step";
                 return false;
             }
-            step = (int) n;
+            // Clamp huge valid steps so (int)n never truncates to 0 or negative - TODO 1289.
+            step = (int) std::min<uint64_t>(n, (uint64_t) span + 1);
         }
-        int a, b;
+        int a = 0, b = 0;
         if (range == "*") {
-            a = lo; b = hi;
+            a = lo;
+            b = hi;
         } else {
             auto dash = range.find('-');
             std::string a_s = dash == std::string::npos ? range : range.substr(0, dash);
@@ -150,8 +174,12 @@ bool parse_field(const std::string& field, int lo, int hi,
                     err = "'" + a_s + "' is not a number";
                     return false;
                 }
+                if (n > (uint64_t) max_input) {
+                    err = "'" + part + "' is out of range";
+                    return false;
+                }
                 a = (int) n;
-            } else if (names && name_to_num(a_s, names, name_base == 0 ? 7 : 12, name_base, a)) {
+            } else if (names && name_to_num(a_s, names, is_dow ? 7 : 12, name_base, a)) {
                 // matched
             } else {
                 err = "'" + a_s + "' is not understood";
@@ -163,31 +191,32 @@ bool parse_field(const std::string& field, int lo, int hi,
                     err = "'" + b_s + "' is not a number";
                     return false;
                 }
+                if (n > (uint64_t) max_input) {
+                    err = "'" + part + "' is out of range";
+                    return false;
+                }
                 b = (int) n;
-            } else if (names && name_to_num(b_s, names, name_base == 0 ? 7 : 12, name_base, b)) {
+            } else if (names && name_to_num(b_s, names, is_dow ? 7 : 12, name_base, b)) {
                 // matched
             } else {
                 err = "'" + b_s + "' is not understood";
                 return false;
             }
         }
-        // day-of-week's 7 means Sunday too, the usual crontab allowance
-        if (name_base == 0 && a == 7) a = 0;
-        if (name_base == 0 && b == 7) b = 0;
-        if (a < lo || a > hi || b < lo || b > hi) {
+        // Day-of-week allows 7 as an alias for 0 (Sunday) only on the dow field - TODO 1289.
+        // Keep b == 7 when a <= 6 (e.g. 5-7 = Fri..Sun, 0-7 = all days) and reduce modulo 7 below.
+        if (is_dow && a == 7) {
+            a = 0;
+            if (b == 7) b = 0;
+        }
+        if (a < lo || a > max_input || b < lo || b > max_input) {
             err = "'" + part + "' is out of range";
             return false;
         }
-        if (a <= b) {
-            for (int v = a; v <= b; v += step) {
-                if ((size_t) v < out_n) out[v] = true;
-            }
-        } else {
-            // a wrapping range, e.g. fri-mon on dow
-            for (int v = a; v <= hi; v += step)
-                if ((size_t) v < out_n) out[v] = true;
-            for (int v = lo; v <= b; v += step)
-                if ((size_t) v < out_n) out[v] = true;
+        const int count = (a <= b) ? (b - a) : (span - (a - lo) + (b - lo));
+        for (int off = 0; off <= count; off += step) {
+            const int v = lo + ((a - lo + off) % span);
+            if ((size_t) v < out_n) out[v] = true;
         }
     }
     return true;
@@ -196,6 +225,7 @@ bool parse_field(const std::string& field, int lo, int hi,
 } // namespace
 
 bool parse_expr(const std::string& raw, expr& out, std::string& err) {
+    out = expr{};
     std::string s = raw;
     // trim
     size_t a = 0, b = s.size();
@@ -226,11 +256,11 @@ bool parse_expr(const std::string& raw, expr& out, std::string& err) {
         return false;
     }
 
-    if (!parse_field(fields[0], 0, 59, nullptr, 0, out.minute, 60, err)) return false;
-    if (!parse_field(fields[1], 0, 23, nullptr, 0, out.hour, 24, err)) return false;
-    if (!parse_field(fields[2], 1, 31, nullptr, 0, out.dom, 32, err)) return false;
-    if (!parse_field(fields[3], 1, 12, MONTH_NAMES, 1, out.month, 13, err)) return false;
-    if (!parse_field(fields[4], 0, 7, DOW_NAMES, 0, out.dow, 7, err)) return false;
+    if (!parse_field(fields[0], 0, 59, nullptr, 0, false, out.minute, 60, err)) return false;
+    if (!parse_field(fields[1], 0, 23, nullptr, 0, false, out.hour, 24, err)) return false;
+    if (!parse_field(fields[2], 1, 31, nullptr, 0, false, out.dom, 32, err)) return false;
+    if (!parse_field(fields[3], 1, 12, MONTH_NAMES, 1, false, out.month, 13, err)) return false;
+    if (!parse_field(fields[4], 0, 6, DOW_NAMES, 0, true, out.dow, 7, err)) return false;
 
     out.dom_restricted = fields[2] != "*";
     out.dow_restricted = fields[4] != "*";
@@ -303,6 +333,7 @@ struct job_state {
     uint64_t run_count{0};
     steady::time_point due{};
     bool due_set{false};
+    std::string schedule_sig;
 };
 
 /** the same three fields FUNCTIONS CRON reports, frozen so any thread can read them */
@@ -365,11 +396,20 @@ bool resolve_schedule(const barch::functions::cron_entry& e, resolved_job& out, 
  * calendar fire with it, the way a real cron would notice a jump too.
  */
 steady::time_point due_from_wall(std::chrono::system_clock::time_point wall) {
+    if (wall == std::chrono::system_clock::time_point::max())
+        return steady::time_point::max();
     auto now_sys = std::chrono::system_clock::now();
     auto now_steady = steady::now();
     if (wall <= now_sys)
         return now_steady;
     return now_steady + std::chrono::duration_cast<steady::duration>(wall - now_sys);
+}
+
+uint64_t random_jitter(uint64_t max_ms) {
+    if (max_ms == 0)
+        return 0;
+    thread_local std::mt19937_64 rng{std::random_device{}()};
+    return std::uniform_int_distribution<uint64_t>(0, max_ms)(rng);
 }
 
 /*
@@ -455,6 +495,8 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
     asio::strand<asio::io_context::executor_type> strand;
     asio::steady_timer timer;
     std::atomic<bool> stopping{false};
+    std::atomic<bool> abandoned{false};
+    std::mutex post_mu;
     std::atomic<int64_t> pending{0};
     /** strand only, from here down */
     heap::string_map<job_state> states;
@@ -471,13 +513,16 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
     void begin() {
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t]() { tick(false); });
+        asio::post(strand, [this, self, t]() { tick(); });
     }
 
     void rescan() {
+        std::lock_guard g(post_mu);
+        if (stopping.load() || abandoned.load())
+            return;
         auto self = shared_from_this();
         auto t = token();
-        asio::post(strand, [this, self, t]() { tick(true); });
+        asio::post(strand, [this, self, t]() { tick(); });
     }
 
     /** strand only */
@@ -505,7 +550,7 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
             // cancelled means somebody else armed the next one already
             if (ec || stopping.load())
                 return;
-            tick(false);
+            tick();
         });
     }
 
@@ -525,6 +570,9 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
 
     /** any thread: hands one finished run back to the strand */
     void report(const std::string& name, std::string err) {
+        std::lock_guard g(post_mu);
+        if (abandoned.load())
+            return;
         auto self = shared_from_this();
         auto t = token();
         asio::post(strand, [this, self, t, name, err]() {
@@ -541,14 +589,17 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
     }
 
     /** strand only */
-    void tick(bool woke) {
+    void tick() {
         if (stopping.load())
             return;
         auto jobs = barch::functions::cron_jobs();
         auto now = steady::now();
         uint64_t wait_ms = 60000; // an idle cap, so a new job is not missed for long
         std::vector<resolved_job> due;
+        std::unordered_set<std::string> live_names;
+        live_names.reserve(jobs.size());
         for (auto& e : jobs) {
+            live_names.insert(e.name);
             auto& s = states[e.name];
             if (!e.parse_err.empty()) {
                 s.last_error = e.parse_err;
@@ -562,14 +613,26 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
                 s.last_error = err;
                 continue;
             }
+            const std::string sig = e.spec.every + '\n' + e.spec.cron + '\n' + e.spec.jitter;
+            if (s.schedule_sig != sig) {
+                s.schedule_sig = sig;
+                s.due_set = false;
+            }
             if (!s.due_set) {
-                // staggered rather than fired at once, the same reason the
-                // function sync watcher spreads its first runs out
-                uint64_t jitter = job.jitter_ms ? (rand() % (job.jitter_ms + 1)) : 0;
-                s.due = now + std::chrono::milliseconds(jitter);
+                // Stagger interval jobs by jitter; calendar jobs wait for their next
+                // matching minute rather than firing immediately on SETF - TODO 1289.
+                const uint64_t jitter = random_jitter(job.jitter_ms);
+                if (job.use_every) {
+                    s.due = now + std::chrono::milliseconds(jitter);
+                } else {
+                    const auto next = due_from_wall(next_after(job.calendar, std::chrono::system_clock::now()));
+                    s.due = next == steady::time_point::max()
+                        ? next
+                        : next + std::chrono::milliseconds(jitter);
+                }
                 s.due_set = true;
             }
-            if (woke || now >= s.due) {
+            if (s.due != steady::time_point::max() && now >= s.due) {
                 // overlap=skip and overlap=queue (no queue in this first cut, so it
                 // behaves as skip) both refuse a second run; overlap=allow starts
                 // one anyway
@@ -584,6 +647,8 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
                     ? now + std::chrono::milliseconds(job.every_ms)
                     : due_from_wall(next_after(job.calendar, std::chrono::system_clock::now()));
             }
+            if (s.due == steady::time_point::max())
+                continue;
             // the wait has to account for the job that just fired as well as the
             // ones that did not: otherwise a job on a 300ms interval fires and then
             // the timer sleeps the idle cap before looking at it again, so `every`
@@ -594,6 +659,13 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
                 wait_ms = std::min<uint64_t>(wait_ms, 5);
             else if ((uint64_t) left < wait_ms)
                 wait_ms = (uint64_t) left;
+        }
+        // Prune removed jobs that are no longer running so `states` stays bounded.
+        for (auto it = states.begin(); it != states.end();) {
+            if (!live_names.count(it->first) && !it->second.running)
+                it = states.erase(it);
+            else
+                ++it;
         }
         publish();
         for (const auto& job : due)
@@ -611,6 +683,11 @@ struct scheduler : std::enable_shared_from_this<scheduler> {
 shared_slot<scheduler>& current() {
     static auto* s = new shared_slot<scheduler>();
     return *s;
+}
+
+std::mutex& lifecycle_mu() {
+    static auto* m = new std::mutex();
+    return *m;
 }
 
 } // namespace
@@ -664,6 +741,7 @@ std::string status() {
  * server, so in practice the second call is the one that arms it - see TODO 271.
  */
 void start() {
+    std::lock_guard g(lifecycle_mu());
     if (load_slot(current()))
         return; // already armed; a second call is the one server::start() makes
     auto* io = barch::server::worker_io();
@@ -677,11 +755,18 @@ void start() {
 }
 
 void stop() {
-    auto s = load_slot(current());
-    if (!s)
-        return;
-    store_slot<scheduler>(current(), nullptr);
-    s->stopping.store(true);
+    std::shared_ptr<scheduler> s;
+    {
+        std::lock_guard g(lifecycle_mu());
+        s = load_slot(current());
+        if (!s)
+            return;
+        store_slot<scheduler>(current(), nullptr);
+    }
+    {
+        std::lock_guard g(s->post_mu);
+        s->stopping.store(true);
+    }
     // the cancel is posted rather than called, because the timer belongs to the
     // strand and only the strand may touch it
     {
@@ -689,19 +774,18 @@ void stop() {
         asio::post(s->strand, [s, t]() { s->timer.cancel(); });
     }
     /*
-     * Wait for every handler to be gone before letting the scheduler go, since the
-     * last reference dropping is what destroys the timer and the timer belongs to an
-     * io_context the caller is usually about to destroy. A job in the middle of a
-     * long function is waited for here, which the detached-thread version could not
-     * do at all.
-     *
-     * If the context has already stopped, nothing will run and nothing will be
-     * destroyed either, so the wait is capped and the scheduler is leaked instead -
-     * a leak at shutdown costs nothing, and touching a dead io_context costs a crash.
+     * Wait for every handler AND any external shared_ptr holder (rescan, token
+     * deleter) to drop before letting the scheduler go, since the last reference
+     * dropping destroys the timer on an io_context the caller may destroy next -
+     * TODO 1289.
      */
-    for (int i = 0; i < 10000 && s->pending.load() > 0; ++i)
+    for (int i = 0; i < 10000 && (s->pending.load() > 0 || s.use_count() > 1); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (s->pending.load() > 0) {
+    if (s->pending.load() > 0 || s.use_count() > 1) {
+        {
+            std::lock_guard g(s->post_mu);
+            s->abandoned.store(true);
+        }
         barch::err({"cron handlers still outstanding at stop", s->pending.load()});
         new std::shared_ptr<scheduler>(s); // deliberately never freed
     }

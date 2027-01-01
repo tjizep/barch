@@ -4822,3 +4822,12 @@
 1287. [Done] Cluster & Raft audit Phase 2: fixed `cluster.cpp` commit-thread deadlocks, tx isolation bypasses, `apply_x` filtering/pruning, `machine::commit` replay bugs, and `expire_spreads` re-blocking [01-01-2027] Nr 1231 cb8d580
 
 1288. [Done] Cluster & Raft audit Phase 3: fixed split/rebuild/handoff bugs, added `CLUSTER HANDOFF` auth, fixed `admit`/`remove`/`export`/`join` bugs, and denoised `cluster.cpp` [01-01-2027] Nr 1232 cb8d580
+
+
+1289. [Done] Queues, Cron & Streams audit Phase 1: fixed cron parser/scheduler bugs, stream_backup/block_stream guards, 0ms duration check, and removed unused circular_queue.h [01-01-2027] Nr 1233 3156d62
+
+1290. [Done] Queues, Cron & Streams audit Phase 2: fixed queue_file validation/reserve/expand/clear/truncate/syscalls/pwritev and mq::queue set_policy/dead repair/empty remove [01-01-2027] Nr 1234 3156d62
+
+1291. [Done] Queues, Cron & Streams audit Phase 3: fixed queue_service consumer shutdown UAF, split-space Raft publish, blocked-delivery STARTED leak, publish_views starvation, settle/timer/backoff bugs, and denoising [01-01-2027] Nr 1235 3156d62
+
+1292. [Done] Fixed Windows CI `TestTxGates` `WinError 32` hold-file sharing race in `src/cluster_api.cpp` (`FILE_SHARE_DELETE` / `filesystem::exists`) and `test/txgatestest.py` [01-01-2027] Nr 1236 3156d62

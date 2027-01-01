@@ -2367,9 +2367,15 @@ namespace functions {
             err = "a cron service() belongs under configuration:cron/jobs/<name>";
             return false;
         }
-        uint64_t ms;
-        if (!spec.every.empty() && !barch::cron::parse_duration(spec.every, ms, err))
-            return false;
+        uint64_t ms = 0;
+        if (!spec.every.empty()) {
+            if (!barch::cron::parse_duration(spec.every, ms, err))
+                return false;
+            if (ms == 0) {
+                err = "'" + spec.every + "' is not an interval";
+                return false;
+            }
+        }
         if (!spec.cron.empty()) {
             barch::cron::expr e;
             if (!barch::cron::parse_expr(spec.cron, e, err))
@@ -2435,6 +2441,10 @@ namespace functions {
         uint64_t ms = 0;
         if (!barch::cron::parse_duration(spec.poll, ms, err))
             return false;
+        if (ms == 0) {
+            err = "'" + spec.poll + "' is not a poll interval";
+            return false;
+        }
         if (!barch::keyspace_exists(spec.space)) {
             // not fatal - a target that is not loaded yet is what the consumer
             // already has to cope with - but a name that could never be a key

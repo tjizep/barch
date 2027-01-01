@@ -45,16 +45,30 @@ for i in range(PAIRS):
 
 assert barch.size() == PAIRS * 2, barch.size()
 
+# New keys start cold (DONE 307). Read the hot set once before memory pressure
+# starts so the first eviction pass sees hot keys stamped and cold keys clear,
+# rather than racing the background sweep against Python's first pass (TODO 1282).
+for i in range(PAIRS):
+    k.get("hot:%d" % i)
+
 barch.setConfiguration("max_memory_bytes", "1m")
 
 started = time.time()
 passes = 0
 while time.time() - started < BUDGET:
+    done = False
     for i in range(PAIRS):
         k.get("hot:%d" % i)
+        if (i & 1023) == 1023 and barch.size() <= PAIRS:
+            done = True
+            break
     passes += 1
-    if barch.size() < PAIRS:
+    if done or barch.size() <= PAIRS:
         break
+
+# Lift memory pressure before counting survivors so the 2*PAIRS exists() loop
+# does not sit idle while background sweeps keep draining hot keys (TODO 1282).
+barch.setConfiguration("max_memory_bytes", "300m")
 
 # get() answers "" for a missing key, not None, so counting survivors has to go
 # through exists() - with get() every key looks present and the test passes

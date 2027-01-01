@@ -2118,24 +2118,38 @@ static art::node_ptr iterative_insert(
                     throw;
                 }
                 t->last_leaf_added = new_leaf;
-                auto *rnm = ref.modify();
-                rnm->data().set_prefix_len(prefix_diff);
-                auto &modn = n.modify()->data();
-                memcpy(rnm->data().partial, modn.partial,
-                       std::min<int>(art::max_prefix_llength, prefix_diff));
-                if (modn.prefix_len() <= art::max_prefix_llength) {
-                    const auto ck = modn.partial[prefix_diff];
-                    rnm->add_child(ck, ref, n); // descendants of n added to ref
-                    modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
-                    memmove(modn.partial, modn.partial + prefix_diff + 1,
-                            std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+                // Do not hold references to n->data() across add_child(), which can remap the arena - TODO 1282.
+                uint8_t old_partial[art::max_prefix_llength]{};
+                unsigned old_plen = 0;
+                {
+                    const auto &ndat = n->data();
+                    old_plen = ndat.prefix_len();
+                    memcpy(old_partial, ndat.partial, art::max_prefix_llength);
+                }
+                {
+                    auto &rdat = ref.modify()->data();
+                    rdat.set_prefix_len(prefix_diff);
+                    memcpy(rdat.partial, old_partial,
+                           std::min<int>(art::max_prefix_llength, prefix_diff));
+                }
+                const unsigned new_plen = old_plen - (prefix_diff + 1);
+                if (old_plen <= art::max_prefix_llength) {
+                    const auto ck = old_partial[prefix_diff];
+                    ref.modify()->add_child(ck, ref, n); // descendants of n added to ref
+                    auto &modn = n.modify()->data();
+                    modn.set_prefix_len(new_plen);
+                    memmove(modn.partial, old_partial + prefix_diff + 1,
+                            std::min<unsigned>(art::max_prefix_llength, new_plen));
                 } else {
-                    modn.set_prefix_len(modn.prefix_len() - (prefix_diff + 1));
                     const auto *l = inner_minimum(n).const_leaf();
                     const auto ck = l->get_key()[depth + prefix_diff];
-                    rnm->add_child(ck, ref, n);
-                    memcpy(modn.partial, l->key() + depth + prefix_diff + 1,
-                           std::min<int>(art::max_prefix_llength, modn.prefix_len()));
+                    uint8_t next_partial[art::max_prefix_llength]{};
+                    const unsigned copy_len = std::min<unsigned>(art::max_prefix_llength, new_plen);
+                    memcpy(next_partial, l->key() + depth + prefix_diff + 1, copy_len);
+                    ref.modify()->add_child(ck, ref, n);
+                    auto &modn = n.modify()->data();
+                    modn.set_prefix_len(new_plen);
+                    memcpy(modn.partial, next_partial, copy_len);
                 }
                 ref.modify()->add_child(key[depth + prefix_diff], ref, new_leaf);
                 ++ref.modify()->data().descendants; // new_leaf

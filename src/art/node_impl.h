@@ -53,28 +53,35 @@ namespace art {
 
         void remove(node_ptr &ref, unsigned pos, unsigned char) override {
             remove_child(pos);
-            auto &dat = nd();
             // Remove nodes with only a single child
-            if (dat.occupants == 1) {
+            if (nd().occupants == 1) {
                 node_ptr child = get_child(0);
                 if (!child.is_leaf) {
-                    // Concatenate the prefixes
-                    unsigned prefix = data().prefix_len();
+                    // Snapshot parent fields before child.modify() can remap the arena - TODO 1282.
+                    const auto &src = nd();
+                    const unsigned p_len = src.prefix_len();
+                    const unsigned p_desc = src.descendants;
+                    const unsigned char p_key = src.keys[0];
+                    unsigned char merged[max_prefix_llength]{};
+                    unsigned prefix = p_len;
+                    memcpy(merged, src.partial, std::min<unsigned>(prefix, max_prefix_llength));
                     if (prefix < max_prefix_llength) {
-                        dat.partial[prefix] = dat.keys[0];
+                        merged[prefix] = p_key;
                         ++prefix;
                     }
                     if (prefix < max_prefix_llength) {
-                        unsigned sub_prefix = std::min<
-                            unsigned>(child->data().prefix_len(), max_prefix_llength - prefix);
-                        memcpy(dat.partial + prefix, child->data().partial, sub_prefix);
+                        const auto &cd = child->data();
+                        const unsigned sub_prefix = std::min<
+                            unsigned>(cd.prefix_len(), max_prefix_llength - prefix);
+                        memcpy(merged + prefix, cd.partial, sub_prefix);
                         prefix += sub_prefix;
                     }
                     // this seems counter-intuitive but the trace update at the end will fix it
-                    child.modify()->data().descendants = dat.descendants;
+                    auto &cmod = child.modify()->data();
+                    cmod.descendants = p_desc;
                     // Store the prefix in the child
-                    memcpy(child.modify()->data().partial, dat.partial, std::min<unsigned>(prefix, max_prefix_llength));
-                    child.modify()->data().set_prefix_len(child->data().prefix_len() + dat.prefix_len() + 1);
+                    memcpy(cmod.partial, merged, std::min<unsigned>(prefix, max_prefix_llength));
+                    cmod.set_prefix_len(cmod.prefix_len() + p_len + 1);
                 }
                 ref = child;
                 free_node(this);
@@ -247,7 +254,8 @@ namespace art {
                 // Copy the child pointers and populate the key map
                 const unsigned occ = this->data().occupants;
                 nm->set_children(0, this, 0, occ);
-                const auto *keys = this->nd().keys;
+                unsigned char keys[16];
+                memcpy(keys, this->nd().keys, occ);
                 for (unsigned i = 0; i < occ; i++) {
                     nm->set_key(keys[i], i + 1);
                 }
@@ -420,10 +428,11 @@ namespace art {
             } else {
                 auto new_node = this->allocate_node(node_256, {child});
                 auto *nm = new_node.modify();
-                auto &dat = nd();
+                // Do not hold nd() across expand_pointers(), which can remap the arena - TODO 1282.
                 for (unsigned i = 0; i < 256; i++) {
-                    if (dat.keys[i]) {
-                        node_ptr nc = get_child(dat.keys[i] - 1);
+                    const uint8_t slot = nd().keys[i];
+                    if (slot) {
+                        node_ptr nc = get_child(slot - 1);
                         if (nc.null()) {
                             abort();
                         }
@@ -605,7 +614,8 @@ namespace art {
             --this->get_logical().owned.occupants;
             // Resize to a node48 on underflow, not immediately to prevent
             // trashing if we sit on the 48/49 boundary
-            if (dat.occupants == 37) {
+            const auto occ = dat.occupants;
+            if (occ == 37) {
 
                 auto new_node = this->allocate_node(node_48, {});
                 ref = new_node;
@@ -620,8 +630,9 @@ namespace art {
                     }
                 }
 
-                statistics::node256_occupants -= dat.occupants;
-                owned_content_stats::bump(this->get_logical().owned.occupants, -(int64_t) dat.occupants);
+                // Do not read through dat after allocate_node(), which can remap the arena - TODO 1282.
+                statistics::node256_occupants -= occ;
+                owned_content_stats::bump(this->get_logical().owned.occupants, -(int64_t) occ);
                 free_node(this);
             }
         }

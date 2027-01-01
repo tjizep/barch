@@ -55462,3 +55462,53 @@ Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
 278-test `ctest -L short` suite under ASan+UBSan with `BARCH_COMPRESSION=zstd`
 and `BARCH_USE_AFTER_FREE_CHECK=on` all passed (277/277 parallel + 1/1 solo
 `TestPackageLibrary`).
+
+
+## 1226. Fix node256::remove() arena-remap SIGSEGV and TestBarchLruRecency timing race [01-01-2027]
+
+TODO 1282. Two CI jobs failed on `041f6b92`:
+
+1. **Ubuntu 24.04 CI Coverage (`TestBarchLru`, SIGSEGV at `src/art/node_impl.h:623`):**
+   The core dump backtrace pointed to `art::node256<int>::remove()` reading
+   `dat.occupants` after `this->allocate_node(node_48, {})`. `auto &dat = nd()`
+   captured a raw reference into the `nodes` arena before the allocation. When
+   `allocate_node()` grew the arena (`mmap` + `memcpy` + `munmap` +
+   `inc_all_tickers()`), `copy_header()`, `has_any()`, and `get_child()`
+   re-resolved through `refresh_cache()`, then line 623 dereferenced the
+   unmapped `dat` reference. This bug was introduced in TODO 1265 and exposed
+   now because faster eviction reached the 38-to-37 shrink while the arena grew.
+   Auditing sibling paths found three more places holding node data references
+   across allocations or `modify()`: `node4_v::remove()` across `child.modify()`,
+   `node48::add_child()` across `nm->expand_pointers()`, and `iterative_insert()`
+   prefix split across `ref.modify()->add_child()`.
+   - `src/art/node_impl.h`: snapshot `occ = dat.occupants` before
+     `allocate_node(node_48, {})` in `node256::remove()`; snapshot parent fields
+     and build the merged prefix on the stack before `child.modify()` in
+     `node4_v::remove()`; copy keys onto the stack in `node16_v::add_child()`;
+     read `nd().keys[i]` per iteration in `node48::add_child()`.
+   - `src/art/art.cpp`: snapshot `n`'s prefix fields before touching `ref`, and
+     re-resolve `n.modify()->data()` after `ref.modify()->add_child()` in
+     `iterative_insert()`.
+
+2. **Fedora CI (`TestBarchLruRecency`, `hot 8337, cold 6989`):**
+   All 120,000 keys start with their LRU bit clear (DONE 307) and fit on a
+   single 512 KB leaf page per shard (~280 KB across 17 shards).
+   `test/lrurecencytest.py` dropped `max_memory_bytes` to `1m` before reading
+   any `hot:*` key, so the first background sweep saw `hot` and `cold` keys
+   with identical clear bits. With faster `art::erase()` (TODO 1280), the C++
+   sweep drained most of the shard before Python's first `k.get()` loop reached
+   the hot keys. The test also left `max_memory_bytes` at `1m` while running
+   120,000 `exists()` checks, letting sweeps keep evicting hot keys during
+   counting.
+   - `test/lrurecencytest.py`: read all `hot:*` keys once before lowering
+     `max_memory_bytes` to `1m`, check `barch.size() <= PAIRS` every 1024 reads
+     so the loop stops once the cold half is evicted (instead of running the
+     full 20s budget when all 60,000 hot keys survive), and restore
+     `max_memory_bytes` to `300m` before counting survivors.
+
+Test: `ci/thread_safety.sh` passed; `lrutest.py` (3/3 Release, 1/1 ASan+UBSan)
+and `lrurecencytest.py` (3/3 Release + 1/1 ASan+UBSan, every run reporting
+`passes 1, hot 60000, cold 0, of 60000 each`) passed; 7/7 targeted ASan+UBSan
+ctest suites (`TestRangeBalance`, `TestEviction`, `TestScanPage`,
+`TestDefragTomb`, `TestVolatileEvict`, `TestAllocatorAudit`, `TestArtAudit`)
+passed with `BARCH_COMPRESSION=zstd` and `BARCH_USE_AFTER_FREE_CHECK=on`.

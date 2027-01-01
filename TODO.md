@@ -4807,3 +4807,5 @@
 1280. [Done] Direct-dispatched `art::erase()` over `encoded_data` [01-01-2027] Nr 1224 9169878
 
 1281. [Done] Direct-dispatched `art::lower_bound()` (traced and no-trace) and `inner_maximum()` over `encoded_data` [01-01-2027] Nr 1225 9169878
+
+1282. [Done] Fixed `node256::remove()` stale arena reference SIGSEGV (plus sibling ART sites) and `TestBarchLruRecency` pre-pressure warmup/counting race [01-01-2027] Nr 1226 041f6b9

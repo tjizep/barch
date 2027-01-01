@@ -70,24 +70,6 @@ int tree_destroy(art::tree *t) {
     return 0;
 }
 
-/**
- * find first not less than
- */
-static art::trace_element lower_bound_child(const art::node_ptr &n,
-    const unsigned char *key,
-    unsigned key_len,
-    unsigned depth,
-    int *is_equal) {
-    unsigned char c = 0x00;
-    if (n.null()) return {};
-    if (n.is_leaf) return {};
-
-    c = key[std::min(depth, key_len)];
-    auto r = n->lower_bound_child(c);
-    if (is_equal)
-        *is_equal = r.second;
-    return r.first;
-}
 #if 0
 static art::node_ptr find_child(const art::node_ptr& n, unsigned char c) {
     if (n.null()) return nullptr;
@@ -191,10 +173,11 @@ static void no_memory(const std::exception& e, const char* file, int line) {
 }
 
 // Direct-dispatch step over encoded_data without node_ptr proxy copies or
-// virtual calls - TODO 1278.
+// virtual calls - TODO 1278, 1279.
 template<unsigned SIZE, unsigned KEYS, uint8_t NT, typename PtrT>
 static inline bool direct_step_child(const uint8_t* raw, uint8_t c,
-                                     uint64_t& next_addr, bool& next_is_leaf) {
+                                     uint64_t& next_addr, bool& next_is_leaf,
+                                     unsigned* out_pos = nullptr) {
     using ED = typename art::encoded_node_content<SIZE, KEYS, NT, PtrT>::encoded_data;
     const auto* ed = reinterpret_cast<const ED*>(raw);
     unsigned idx = SIZE;
@@ -235,6 +218,8 @@ static inline bool direct_step_child(const uint8_t* raw, uint8_t c,
     const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
     if (v == 0)
         return false;
+    if (out_pos)
+        *out_pos = idx;
     next_addr = v;
     next_is_leaf = (ed->types[idx] == leaf_type);
     return true;
@@ -242,15 +227,193 @@ static inline bool direct_step_child(const uint8_t* raw, uint8_t c,
 
 template<typename PtrT>
 static inline bool direct_step_by_type(const uint8_t* raw, uint8_t type, uint8_t c,
-                                       unsigned depth, uint64_t& next_addr, bool& next_is_leaf) {
+                                       unsigned depth, uint64_t& next_addr, bool& next_is_leaf,
+                                       unsigned* out_pos = nullptr) {
     switch (type) {
-        case art::node_4:   return direct_step_child<4,   4,   art::node_4,   PtrT>(raw, c, next_addr, next_is_leaf);
-        case art::node_16:  return direct_step_child<16,  16,  art::node_16,  PtrT>(raw, c, next_addr, next_is_leaf);
-        case art::node_48:  return direct_step_child<48,  256, art::node_48,  PtrT>(raw, c, next_addr, next_is_leaf);
-        case art::node_256: return direct_step_child<256, 0,   art::node_256, PtrT>(raw, c, next_addr, next_is_leaf);
+        case art::node_4:   return direct_step_child<4,   4,   art::node_4,   PtrT>(raw, c, next_addr, next_is_leaf, out_pos);
+        case art::node_16:  return direct_step_child<16,  16,  art::node_16,  PtrT>(raw, c, next_addr, next_is_leaf, out_pos);
+        case art::node_48:  return direct_step_child<48,  256, art::node_48,  PtrT>(raw, c, next_addr, next_is_leaf, out_pos);
+        case art::node_256: return direct_step_child<256, 0,   art::node_256, PtrT>(raw, c, next_addr, next_is_leaf, out_pos);
         default:
             abort_with(depth == 0 ? "invalid root node" : "invalid node type");
     }
+}
+
+template<unsigned SIZE, unsigned KEYS, uint8_t NT, typename PtrT>
+static inline bool direct_first_child(const uint8_t* raw, uint64_t& next_addr, bool& next_is_leaf) {
+    using ED = typename art::encoded_node_content<SIZE, KEYS, NT, PtrT>::encoded_data;
+    const auto* ed = reinterpret_cast<const ED*>(raw);
+    unsigned idx = SIZE;
+    if constexpr (NT == art::node_4 || NT == art::node_16) {
+        if (ed->occupants > 0)
+            idx = 0;
+    } else if constexpr (NT == art::node_48) {
+        for (unsigned i = 0; i < 256; ++i) {
+            if (ed->keys[i]) {
+                idx = static_cast<unsigned>(ed->keys[i] - 1);
+                break;
+            }
+        }
+    } else if constexpr (NT == art::node_256) {
+        for (unsigned i = 0; i < 256; ++i) {
+            if (ed->children.data[i]) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx >= SIZE)
+        return false;
+    const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+    if (v == 0)
+        return false;
+    next_addr = v;
+    next_is_leaf = (ed->types[idx] == leaf_type);
+    return true;
+}
+
+template<typename PtrT>
+static inline bool direct_first_by_type(const uint8_t* raw, uint8_t type,
+                                        uint64_t& next_addr, bool& next_is_leaf) {
+    switch (type) {
+        case art::node_4:   return direct_first_child<4,   4,   art::node_4,   PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_16:  return direct_first_child<16,  16,  art::node_16,  PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_48:  return direct_first_child<48,  256, art::node_48,  PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_256: return direct_first_child<256, 0,   art::node_256, PtrT>(raw, next_addr, next_is_leaf);
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+static inline unsigned find_first_nonzero(const uint8_t* ptr, unsigned len) {
+    unsigned i = 0;
+#if defined(__ARM_NEON__) || defined(__i386__) || defined(__amd64__) || defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
+    const __m128i zero = _mm_setzero_si128();
+    while (i + 16 <= len) {
+        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
+        const unsigned nz = (~static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)))) & 0xffffu;
+        if (nz)
+            return i + static_cast<unsigned>(std::countr_zero(nz));
+        i += 16;
+    }
+#endif
+    while (i < len) {
+        if (ptr[i])
+            return i;
+        ++i;
+    }
+    return len;
+}
+
+static inline unsigned find_ge16(const uint8_t* keys, unsigned occ, uint8_t c) {
+#if defined(__ARM_NEON__) || defined(__i386__) || defined(__amd64__) || defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
+    const __m128i flip = _mm_set1_epi8(static_cast<char>(0x80));
+    const __m128i cv = _mm_set1_epi8(static_cast<char>(c ^ 0x80u));
+    const __m128i kv = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(keys)), flip);
+    const unsigned lt_mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpgt_epi8(cv, kv)));
+    const unsigned ge_mask = (~lt_mask) & ((1u << occ) - 1u);
+    return ge_mask ? static_cast<unsigned>(std::countr_zero(ge_mask)) : occ;
+#else
+    for (unsigned i = 0; i < occ; ++i) {
+        if (keys[i] >= c)
+            return i;
+    }
+    return occ;
+#endif
+}
+
+template<unsigned SIZE, unsigned KEYS, uint8_t NT, typename PtrT>
+static inline bool direct_last_child(const uint8_t* raw, uint64_t& next_addr, bool& next_is_leaf) {
+    using ED = typename art::encoded_node_content<SIZE, KEYS, NT, PtrT>::encoded_data;
+    const auto* ed = reinterpret_cast<const ED*>(raw);
+    unsigned idx = SIZE;
+    if constexpr (NT == art::node_4 || NT == art::node_16) {
+        if (ed->occupants > 0)
+            idx = static_cast<unsigned>(ed->occupants - 1);
+    } else if constexpr (NT == art::node_48) {
+        for (unsigned i = 256; i-- > 0;) {
+            if (ed->keys[i]) {
+                idx = static_cast<unsigned>(ed->keys[i] - 1);
+                break;
+            }
+        }
+    } else if constexpr (NT == art::node_256) {
+        for (unsigned i = 256; i-- > 0;) {
+            if (ed->types[i]) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx >= SIZE)
+        return false;
+    const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+    if (v == 0)
+        return false;
+    next_addr = v;
+    next_is_leaf = (ed->types[idx] == leaf_type);
+    return true;
+}
+
+template<typename PtrT>
+static inline bool direct_last_by_type(const uint8_t* raw, uint8_t type,
+                                       uint64_t& next_addr, bool& next_is_leaf) {
+    switch (type) {
+        case art::node_4:   return direct_last_child<4,   4,   art::node_4,   PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_16:  return direct_last_child<16,  16,  art::node_16,  PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_48:  return direct_last_child<48,  256, art::node_48,  PtrT>(raw, next_addr, next_is_leaf);
+        case art::node_256: return direct_last_child<256, 0,   art::node_256, PtrT>(raw, next_addr, next_is_leaf);
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+static inline uint64_t direct_maximum_addr(const alloc_pair* ap, uint64_t addr, bool is_lf) {
+    auto* mut_ap = const_cast<alloc_pair*>(ap);
+    const auto& nodes = ap->get_nodes();
+    while (addr && !is_lf) {
+        const auto* raw = nodes.read<uint8_t>(logical_address{addr, mut_ap});
+        const auto* d = reinterpret_cast<const art::node_data*>(raw);
+        uint64_t next_addr = 0;
+        bool next_is_lf = false;
+        bool ok = false;
+        if (d->pointer_size == 4) {
+            ok = direct_last_by_type<int32_t>(raw, d->type, next_addr, next_is_lf);
+        } else if (d->pointer_size == 8) {
+            ok = direct_last_by_type<uintptr_t>(raw, d->type, next_addr, next_is_lf);
+        } else {
+            abort_with("invalid pointer size");
+        }
+        if (!ok)
+            return 0;
+        addr = next_addr;
+        is_lf = next_is_lf;
+    }
+    return addr;
+}
+
+static inline uint64_t direct_minimum_addr(const alloc_pair* ap, uint64_t addr, bool is_lf) {
+    auto* mut_ap = const_cast<alloc_pair*>(ap);
+    const auto& nodes = ap->get_nodes();
+    while (addr && !is_lf) {
+        const auto* raw = nodes.read<uint8_t>(logical_address{addr, mut_ap});
+        const auto* d = reinterpret_cast<const art::node_data*>(raw);
+        uint64_t next_addr = 0;
+        bool next_is_lf = false;
+        bool ok = false;
+        if (d->pointer_size == 4) {
+            ok = direct_first_by_type<int32_t>(raw, d->type, next_addr, next_is_lf);
+        } else if (d->pointer_size == 8) {
+            ok = direct_first_by_type<uintptr_t>(raw, d->type, next_addr, next_is_lf);
+        } else {
+            abort_with("invalid pointer size");
+        }
+        if (!ok)
+            return 0;
+        addr = next_addr;
+        is_lf = next_is_lf;
+    }
+    return addr;
 }
 
 art::node_ptr art::search(const art::tree *t, art::value_type key) {
@@ -391,19 +554,23 @@ bool art::update(tree *t, value_type key,
 
 // Find the maximum leaf under a node
 static art::node_ptr inner_maximum(art::node_ptr n) {
-    // Handle base cases
     if (n.null()) return nullptr;
     if (n.is_leaf) return n;
-    return inner_maximum(n->last());
+    auto* ap = const_cast<alloc_pair*>(&n.logical.get_ap<alloc_pair>());
+    const uint64_t leaf_addr = direct_maximum_addr(ap, n.logical.address(), false);
+    if (!leaf_addr) return nullptr;
+    return logical_address{leaf_addr, ap};
 }
 
 
 // Find the minimum leaf under a node
 static art::node_ptr inner_minimum(const art::node_ptr &n) {
-    // Handle base cases
     if (n.null()) return nullptr;
     if (n.is_leaf) return n;
-    return inner_minimum(n->get_child(n->first_index().first));
+    auto* ap = const_cast<alloc_pair*>(&n.logical.get_ap<alloc_pair>());
+    const uint64_t leaf_addr = direct_minimum_addr(ap, n.logical.address(), false);
+    if (!leaf_addr) return nullptr;
+    return logical_address{leaf_addr, ap};
 }
 
 /**
@@ -445,88 +612,320 @@ static bool increment_trace(const art::node_ptr &root, art::trace_list &trace);
  * Returns 0 when the key runs with the prefix for all of `partial_len`, less than
  * 0 when the subtree sorts below the key, more than 0 when it sorts above.
  */
-static int compare_prefix(const art::node_ptr& n, art::value_type key, unsigned depth) {
-    const auto& d = n->data();
-    const unsigned stored = std::min<unsigned>(art::max_prefix_llength, d.prefix_len());
-    const unsigned matched = n->check_prefix(key.bytes, key.length(), depth);
-    if (matched != stored) {
-        // diverged inside the part the node does hold, or the key ended there
-        if (depth + matched >= key.length()) return 1;
-        return (int) d.partial[matched] - (int) key.bytes[depth + matched];
+// Direct-dispatch lower_bound over encoded_data - TODO 1281.
+struct lb_frame {
+    uint64_t parent_addr;
+    uint64_t child_addr;
+    unsigned child_ix;
+    uint8_t child_key;
+    bool child_is_leaf;
+};
+
+struct lb_path {
+    static constexpr unsigned k_inline = 64;
+    lb_frame el[k_inline];
+    std::vector<lb_frame> dyn;
+    unsigned n{0};
+
+    void push(const lb_frame& f) {
+        if (dyn.empty()) {
+            if (n < k_inline) [[likely]] {
+                el[n++] = f;
+                return;
+            }
+            dyn.assign(el, el + k_inline);
+        }
+        dyn.push_back(f);
+        ++n;
     }
-    if (d.prefix_len() <= stored)
-        return 0;                                  // the whole prefix was checked
-    const art::node_ptr min = inner_minimum(n);
-    if (!min.is_leaf) return 0;                    // nothing to compare against
-    const art::value_type below = min.peek_leaf()->get_key();
-    for (unsigned at = stored; at < d.prefix_len(); ++at) {
+    lb_frame& back() {
+        return dyn.empty() ? el[n - 1] : dyn[n - 1];
+    }
+    const lb_frame& at(unsigned i) const {
+        return dyn.empty() ? el[i] : dyn[i];
+    }
+    void pop() {
+        if (!dyn.empty())
+            dyn.pop_back();
+        --n;
+    }
+};
+
+template<typename PtrT>
+static inline bool direct_lb_child_typed(const uint8_t* raw, uint8_t type, uint64_t parent_addr,
+                                         uint8_t c, lb_frame& out, bool& is_equal) {
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned occ = ed->occupants;
+            for (unsigned i = 0; i < occ; ++i) {
+                if (ed->keys[i] >= c) {
+                    const uint64_t v = static_cast<uint64_t>(ed->children.data[i]);
+                    if (v) {
+                        out = {parent_addr, v, i, ed->keys[i], ed->types[i] == leaf_type};
+                        is_equal = (ed->keys[i] == c);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned occ = ed->occupants;
+            const unsigned i = find_ge16(ed->keys, occ, c);
+            if (i < occ) {
+                const uint64_t v = static_cast<uint64_t>(ed->children.data[i]);
+                if (v) {
+                    out = {parent_addr, v, i, ed->keys[i], ed->types[i] == leaf_type};
+                    is_equal = (ed->keys[i] == c);
+                    return true;
+                }
+            }
+            return false;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            if (const uint8_t slot = ed->keys[c]) {
+                const unsigned idx = static_cast<unsigned>(slot - 1);
+                const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+                if (v) {
+                    out = {parent_addr, v, idx, c, ed->types[idx] == leaf_type};
+                    is_equal = true;
+                    return true;
+                }
+            }
+            const unsigned off = find_first_nonzero(ed->keys + c, 256u - c);
+            const unsigned uc = static_cast<unsigned>(c) + off;
+            if (uc < 256u) {
+                const unsigned idx = static_cast<unsigned>(ed->keys[uc] - 1);
+                const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+                if (v) {
+                    out = {parent_addr, v, idx, static_cast<uint8_t>(uc), ed->types[idx] == leaf_type};
+                    is_equal = (uc == c);
+                    return true;
+                }
+            }
+            return false;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            if (ed->types[c]) {
+                const uint64_t v = static_cast<uint64_t>(ed->children.data[c]);
+                if (v) {
+                    out = {parent_addr, v, c, c, ed->types[c] == leaf_type};
+                    is_equal = true;
+                    return true;
+                }
+            }
+            const unsigned off = find_first_nonzero(ed->types + c, 256u - c);
+            const unsigned uc = static_cast<unsigned>(c) + off;
+            if (uc < 256u) {
+                const uint64_t v = static_cast<uint64_t>(ed->children.data[uc]);
+                if (v) {
+                    out = {parent_addr, v, uc, static_cast<uint8_t>(uc), ed->types[uc] == leaf_type};
+                    is_equal = (uc == c);
+                    return true;
+                }
+            }
+            return false;
+        }
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+template<typename PtrT>
+static inline bool direct_first_frame_typed(const uint8_t* raw, uint8_t type,
+                                            uint64_t parent_addr, lb_frame& out) {
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            if (ed->occupants == 0) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[0]);
+            if (!v) return false;
+            out = {parent_addr, v, 0, ed->keys[0], ed->types[0] == leaf_type};
+            return true;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            if (ed->occupants == 0) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[0]);
+            if (!v) return false;
+            out = {parent_addr, v, 0, ed->keys[0], ed->types[0] == leaf_type};
+            return true;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned uc = find_first_nonzero(ed->keys, 256u);
+            if (uc >= 256u) return false;
+            const unsigned idx = static_cast<unsigned>(ed->keys[uc] - 1);
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+            if (!v) return false;
+            out = {parent_addr, v, idx, static_cast<uint8_t>(uc), ed->types[idx] == leaf_type};
+            return true;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned uc = find_first_nonzero(ed->types, 256u);
+            if (uc >= 256u) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[uc]);
+            if (!v) return false;
+            out = {parent_addr, v, uc, static_cast<uint8_t>(uc), ed->types[uc] == leaf_type};
+            return true;
+        }
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+template<typename PtrT>
+static inline bool direct_next_frame_typed(const uint8_t* raw, uint8_t type,
+                                           const lb_frame& cur, lb_frame& out) {
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned i = cur.child_ix + 1;
+            if (i >= ed->occupants) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[i]);
+            if (!v) return false;
+            out = {cur.parent_addr, v, i, ed->keys[i], ed->types[i] == leaf_type};
+            return true;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned i = cur.child_ix + 1;
+            if (i >= ed->occupants) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[i]);
+            if (!v) return false;
+            out = {cur.parent_addr, v, i, ed->keys[i], ed->types[i] == leaf_type};
+            return true;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned start = static_cast<unsigned>(cur.child_key) + 1;
+            if (start >= 256u) return false;
+            const unsigned uc = start + find_first_nonzero(ed->keys + start, 256u - start);
+            if (uc >= 256u) return false;
+            const unsigned idx = static_cast<unsigned>(ed->keys[uc] - 1);
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[idx]);
+            if (!v) return false;
+            out = {cur.parent_addr, v, idx, static_cast<uint8_t>(uc), ed->types[idx] == leaf_type};
+            return true;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            const auto* ed = reinterpret_cast<const ED*>(raw);
+            const unsigned start = cur.child_ix + 1;
+            if (start >= 256u) return false;
+            const unsigned uc = start + find_first_nonzero(ed->types + start, 256u - start);
+            if (uc >= 256u) return false;
+            const uint64_t v = static_cast<uint64_t>(ed->children.data[uc]);
+            if (!v) return false;
+            out = {cur.parent_addr, v, uc, static_cast<uint8_t>(uc), ed->types[uc] == leaf_type};
+            return true;
+        }
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+static inline bool direct_first_frame_any(const art::tree* t, uint64_t parent_addr, lb_frame& out) {
+    const auto* raw = t->get_nodes().read<uint8_t>(logical_address{parent_addr, const_cast<art::tree*>(t)});
+    const auto* d = reinterpret_cast<const art::node_data*>(raw);
+    if (d->pointer_size == 4)
+        return direct_first_frame_typed<int32_t>(raw, d->type, parent_addr, out);
+    if (d->pointer_size == 8)
+        return direct_first_frame_typed<uintptr_t>(raw, d->type, parent_addr, out);
+    abort_with("invalid pointer size");
+}
+
+static inline bool direct_next_frame_any(const art::tree* t, const lb_frame& cur, lb_frame& out) {
+    const auto* raw = t->get_nodes().read<uint8_t>(logical_address{cur.parent_addr, const_cast<art::tree*>(t)});
+    const auto* d = reinterpret_cast<const art::node_data*>(raw);
+    if (d->pointer_size == 4)
+        return direct_next_frame_typed<int32_t>(raw, d->type, cur, out);
+    if (d->pointer_size == 8)
+        return direct_next_frame_typed<uintptr_t>(raw, d->type, cur, out);
+    abort_with("invalid pointer size");
+}
+
+static int direct_compare_prefix(const art::tree* t, uint64_t addr, const art::node_data* d,
+                                 art::value_type key, unsigned depth) {
+    const unsigned plen = d->prefix_len();
+    const unsigned stored = std::min<unsigned>(art::max_prefix_llength, plen);
+    const unsigned klen = key.length();
+    const unsigned max_cmp = (depth < klen) ? std::min<unsigned>(stored, klen - depth) : 0;
+    unsigned matched = 0;
+    for (; matched < max_cmp; ++matched) {
+        if (d->partial[matched] != key.bytes[depth + matched])
+            return (int) d->partial[matched] - (int) key.bytes[depth + matched];
+    }
+    if (matched != stored)
+        return 1; // key ended inside stored prefix: subtree > key
+    if (plen <= stored)
+        return 0;
+    const uint64_t leaf_addr = direct_minimum_addr(t, addr, false);
+    if (!leaf_addr)
+        return 0;
+    const auto* l = t->get_leaves().read<art::leaf>(logical_address{leaf_addr, const_cast<art::tree*>(t)});
+    const art::value_type below = l->get_key();
+    for (unsigned at = stored; at < plen; ++at) {
         const unsigned pos = depth + at;
-        if (pos >= key.length()) return 1;         // the key is a prefix of these
-        if (pos >= below.length()) return 0;       // cannot tell; treat as a match
+        if (pos >= klen) return 1;
+        if (pos >= below.length()) return 0;
         if (below.bytes[pos] != key.bytes[pos])
             return (int) below.bytes[pos] - (int) key.bytes[pos];
     }
     return 0;
 }
 
-static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_type key) {
-    if (!t->root.null() && !t->root.is_leaf && t->root->data().type > 4u) {
-        abort_with("invalid root node");
+static uint64_t direct_lower_bound_core(const art::tree *t, art::value_type key, lb_path &sp) {
+    if (!t || t->root.null())
+        return 0;
+    auto *ap = const_cast<art::tree *>(t);
+    const auto &nodes = t->get_nodes();
+    const auto &leaves = t->get_leaves();
+    const uint64_t root_addr = t->root.logical.address();
+
+    if (t->root.is_leaf) {
+        const auto *l = leaves.read<art::leaf>(logical_address{root_addr, ap});
+        return (l->get_key() < key || l->expired()) ? 0 : root_addr;
     }
-    constexpr unsigned k_path = 64;
-    struct search_path {
-        art::trace_element el[k_path];
-        std::vector<art::trace_element> dyn;
-        unsigned n{0};
-        void clear() {
-            n = 0;
-            dyn.clear();
-        }
-        void push(const art::trace_element& te) {
-            if (dyn.empty()) {
-                if (n < k_path) [[likely]] {
-                    el[n++] = te;
-                    return;
-                }
-                dyn.assign(el, el + k_path);
-            }
-            dyn.push_back(te);
-            ++n;
-        }
-        art::trace_element& back() {
-            return dyn.empty() ? el[n - 1] : dyn[n - 1];
-        }
-        void pop() {
-            if (!dyn.empty())
-                dyn.pop_back();
-            --n;
-        }
-    };
-    static thread_local search_path sp;
-    sp.clear();
 
     auto path_extend_min = [&]() -> bool {
         if (sp.n == 0) {
-            auto te = first_child_off(t->root);
-            if (te.empty()) return false;
-            sp.push(te);
+            lb_frame f{};
+            if (!direct_first_frame_any(t, root_addr, f)) return false;
+            sp.push(f);
         }
         for (;;) {
-            auto c = sp.back().child;
-            if (c.null()) return false;
-            if (c.is_leaf) return true;
-            auto u = first_child_off(c);
-            if (u.empty()) return false;
-            sp.push(u);
+            const auto &back = sp.back();
+            if (!back.child_addr) return false;
+            if (back.child_is_leaf) return true;
+            lb_frame f{};
+            if (!direct_first_frame_any(t, back.child_addr, f)) return false;
+            sp.push(f);
         }
     };
     auto path_increment = [&]() -> bool {
         while (sp.n) {
-            auto npt = increment_te(sp.back());
-            if (!npt.valid()) {
+            lb_frame nxt{};
+            if (!direct_next_frame_any(t, sp.back(), nxt)) {
                 sp.pop();
             } else {
-                sp.back() = npt;
+                sp.back() = nxt;
                 break;
             }
         }
@@ -534,224 +933,113 @@ static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_ty
         return path_extend_min();
     };
 
-    art::node_ptr n = t->root;
+    uint64_t addr = root_addr;
+    bool is_lf = false;
     unsigned depth = 0;
-    int is_equal = 0;
 
-    while (!n.null()) {
-        if (n.is_leaf) {
-            auto l = n.peek_leaf();
-            if (sp.n == 0)
-                return (l->get_key() < key || l->expired()) ? nullptr : n;
+    while (addr) {
+        if (is_lf) {
             for (uint64_t i = 0;; ++i) {
-                auto c = sp.back().child;
-                if (!c.is_leaf) return nullptr;
-                l = c.peek_leaf();
+                const auto &back = sp.back();
+                if (!back.child_is_leaf) return 0;
+                const auto *l = leaves.read<art::leaf>(logical_address{back.child_addr, ap});
                 if (l->get_key() < key || l->expired()) {
-                    if (!path_increment()) return nullptr;
+                    if (!path_increment()) return 0;
                 } else {
-                    break;
+                    return back.child_addr;
                 }
                 if (i > statistics::max_spin) {
                     statistics::max_spin = i;
                 }
             }
-            return sp.back().child;
         }
-        auto &d = n->data();
-        if (d.prefix_len()) {
-            // the whole prefix, including the part too long for the node to hold
-            const int side = compare_prefix(n, key, depth);
+        const auto *raw = nodes.read<uint8_t>(logical_address{addr, ap});
+        const auto *d = reinterpret_cast<const art::node_data *>(raw);
+        if (depth == 0 && d->type > 4u) {
+            abort_with("invalid root node");
+        }
+        const unsigned plen = d->prefix_len();
+        if (plen) {
+            const int side = direct_compare_prefix(t, addr, d, key, depth);
             if (side != 0) {
-                art::node_ptr mx = inner_maximum(t->root);
-                if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
-                    return nullptr;
-                }
-                /*
-                 * The prefix diverges, so every key under this node is on one
-                 * side of the search key - and which side decides where to look.
-                 * See TODO 322.
-                 *
-                 * Both ways used to fall through to the extend-to-minimum plus
-                 * forward walk at the bottom, which is correct and is why a
-                 * listing that steps over a subtree cost as much as reading it:
-                 * landing on a subtree's minimum and incrementing out of it
-                 * touches every key in it. A subtree greater than the key still
-                 * wants its minimum; one less than the key wants the key after
-                 * it, which is one increment at this level rather than a walk
-                 * through everything below.
-                 */
                 if (side < 0) {
-                    if (!path_increment()) return nullptr;
+                    if (!path_increment()) return 0;
                 }
                 break;
             }
-            depth += d.prefix_len();
+            depth += plen;
             if (depth >= key.size) {
                 break;
             }
         }
 
-        art::trace_element te = lower_bound_child(n, key.bytes, key.length(), depth, &is_equal);
-        if (te.child.null()) {
-            art::node_ptr mx = inner_maximum(t->root);
-            if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
-                return nullptr;
-            }
-            if (!path_increment()) return nullptr;
+        const uint8_t c = (key.size == 0) ? 0u : key.bytes[std::min<unsigned>(depth, key.length())];
+        lb_frame te{};
+        bool is_equal = false;
+        bool ok = false;
+        if (d->pointer_size == 4) {
+            ok = direct_lb_child_typed<int32_t>(raw, d->type, addr, c, te, is_equal);
+        } else if (d->pointer_size == 8) {
+            ok = direct_lb_child_typed<uintptr_t>(raw, d->type, addr, c, te, is_equal);
+        } else {
+            abort_with("invalid pointer size");
+        }
+        if (!ok) {
+            if (!path_increment()) return 0;
             break;
         }
         sp.push(te);
-        /*
-         * `lower_bound_child` is a true lower bound, so a child that is not equal
-         * is strictly greater - and the path to here matched the key byte for
-         * byte, so every key under that child is greater than the key. Its
-         * minimum is the answer and there is nothing below to search.
-         *
-         * This used to step back to the previous child and walk forward from its
-         * minimum instead. Same answer, and O(that subtree) to reach it: in the
-         * trace version below, that walk was 71% of the time a directory listing
-         * spent. See TODO 322.
-         */
         if (!is_equal) {
             break;
         }
-        n = te.child;
-        depth++;
+        addr = te.child_addr;
+        is_lf = te.child_is_leaf;
+        ++depth;
     }
-    if (!path_extend_min()) return nullptr;
+    if (!path_extend_min()) return 0;
     for (uint64_t i = 0;; ++i) {
-        auto c = sp.back().child;
-        if (!c.is_leaf) return nullptr;
-        auto l = c.peek_leaf();
+        const auto &back = sp.back();
+        if (!back.child_is_leaf) return 0;
+        const auto *l = leaves.read<art::leaf>(logical_address{back.child_addr, ap});
         if (l->get_key() < key || l->expired()) {
-            if (!path_increment()) return nullptr;
+            if (!path_increment()) return 0;
         } else {
-            break;
+            return back.child_addr;
         }
         if (i > statistics::max_spin) {
             statistics::max_spin = i;
         }
     }
-    return sp.back().child;
+}
+
+static art::node_ptr inner_lower_bound_notrace(const art::tree *t, art::value_type key) {
+    lb_path sp;
+    const uint64_t leaf_addr = direct_lower_bound_core(t, key, sp);
+    if (!leaf_addr) return nullptr;
+    return logical_address{leaf_addr, const_cast<art::tree *>(t)};
 }
 
 /*
- * peek_leaf throughout, for the same reason as the notrace twin above: these are
- * the candidates being compared, not the answer. This is the one a GET miss goes
- * through, which is how a lookup that found nothing still managed to mark three
- * leaves as recently used. See TODO 306.
+ * peek_leaf / leaves.read throughout so candidate comparisons never stamp LRU bits
+ * (TODO 306). Materializes `trace` once at the end when a leaf is found - TODO 1281.
  */
 static art::node_ptr inner_lower_bound(art::trace_list &trace, const art::tree *t, art::value_type key) {
-    if (!t->root.null() && !t->root.is_leaf && t->root->data().type > 4u) {
-        abort_with("invalid root node");
-    }
-    art::node_ptr n = t->root;
-    unsigned depth = 0;
-    int is_equal = 0;
-
-    while (!n.null()) {
-        if (n.is_leaf) {
-            // Check if the expanded path matches
-            auto l = n.peek_leaf();
-            if (trace.empty())
-                return (l->get_key() < key ||  l->expired()) ? nullptr : n;
-            for (uint64_t i=0;;++i) {
-                auto c = last_el(trace).child;
-                if (!c.is_leaf) return nullptr;
-                l = c.peek_leaf();
-                if (l->get_key() < key ||  l->expired()) {
-                    if (!increment_trace(t->root, trace)) return nullptr;
-                }else {
-                    break;
-                }
-                if (i > statistics::max_spin) {
-                    statistics::max_spin = i;
-                }
-            }
-            n = last_el(trace).child;
-            return n;
-        }
-        auto &d = n->data();
-        if (d.prefix_len()) {
-            const int side = compare_prefix(n, key, depth);
-            if (side != 0) {
-                art::node_ptr mx = inner_maximum(t->root);
-                if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
-                    return nullptr;
-                }
-                /*
-                 * The prefix diverges, so every key under this node is on one
-                 * side of the search key - and which side decides where to look.
-                 * See TODO 322.
-                 *
-                 * Both ways used to fall through to the extend-to-minimum plus
-                 * forward walk at the bottom, which is correct and is why a
-                 * listing that steps over a subtree cost as much as reading it:
-                 * landing on a subtree's minimum and incrementing out of it
-                 * touches every key in it. A subtree greater than the key still
-                 * wants its minimum; one less than the key wants the key after
-                 * it, which is one increment at this level rather than a walk
-                 * through everything below.
-                 */
-                if (side < 0) {
-                    if (!increment_trace(t->root, trace)) return nullptr;
-                }
-                break;
-            }
-            depth += d.prefix_len();
-            if (depth >= key.size) {
-                break;
-            }
-        }
-
-        art::trace_element te = lower_bound_child(n, key.bytes, key.length(), depth, &is_equal);
-        if (te.child.null()) {
-            // there may be no lower bound on this node
-            art::node_ptr mx = inner_maximum(t->root);
-            if (mx.is_leaf && mx.peek_leaf()->get_key() < key) {
-                return nullptr;
-            }
-            if (!increment_trace(t->root, trace)) return nullptr;
-            break;
-            //return nullptr;
-        }
-        trace.push_back(te);
-        /*
-         * `lower_bound_child` is a true lower bound, so a child that is not equal
-         * is strictly greater - and the path to here matched the key byte for
-         * byte, so every key under that child is greater than the key. Its
-         * minimum is the answer and there is nothing below to search.
-         *
-         * This used to step back to the previous child and walk forward from its
-         * minimum instead. Same answer, and O(that subtree) to reach it: in the
-         * trace version below, that walk was 71% of the time a directory listing
-         * spent. See TODO 322.
-         */
-        if (!is_equal) {
-            break;
-        }
-        n = te.child;
-        depth++;
-    }
-    if (!extend_trace_min(t->root, trace)) return nullptr;
-    for (uint64_t i = 0;; ++i) {
-        auto c = last_el(trace).child;
-        if (!c.is_leaf) return nullptr;
-        auto l = c.peek_leaf();
-        if (l->get_key() < key ||  l->expired()) {
-            if (!increment_trace(t->root, trace)) return nullptr;
-        }else {
-            break;
-        }
-        if (i > statistics::max_spin) {
-            statistics::max_spin = i;
+    lb_path sp;
+    const uint64_t leaf_addr = direct_lower_bound_core(t, key, sp);
+    if (!leaf_addr) return nullptr;
+    auto *ap = const_cast<art::tree *>(t);
+    if (sp.n > 0) {
+        trace.reserve(trace.size() + sp.n);
+        for (unsigned i = 0; i < sp.n; ++i) {
+            const auto &f = sp.at(i);
+            art::node_ptr p = art::resolve_read_node(logical_address{f.parent_addr, ap});
+            art::node_ptr ch = f.child_is_leaf
+                ? art::node_ptr{logical_address{f.child_addr, ap}}
+                : art::resolve_read_node(logical_address{f.child_addr, ap});
+            trace.push_back({p, ch, f.child_ix, f.child_key});
         }
     }
-    n = last_el(trace).child;
-
-
-    return n;
+    return logical_address{leaf_addr, ap};
 }
 
 // TODO: this is a fast function that reduces lower bound shimmying - but I'm not sure if itll always work
@@ -1429,10 +1717,12 @@ static unsigned longest_common_prefix(const art::leaf *l1, const art::leaf *l2, 
     const unsigned min_len = std::min<unsigned>(l1->key_len(), l2->key_len());
     if (depth < 0 || (unsigned) depth >= min_len)
         return 0;
-    unsigned max_cmp = min_len - (unsigned) depth;
-    unsigned idx;
-    for (idx = 0; idx < max_cmp; idx++) {
-        if (l1->key()[depth + idx] != l2->key()[depth + idx])
+    const unsigned char *k1 = l1->key() + depth;
+    const unsigned char *k2 = l2->key() + depth;
+    const unsigned max_cmp = min_len - (unsigned) depth;
+    unsigned idx = 0;
+    for (; idx < max_cmp; idx++) {
+        if (k1[idx] != k2[idx])
             return idx;
     }
     return idx;
@@ -1440,36 +1730,216 @@ static unsigned longest_common_prefix(const art::leaf *l1, const art::leaf *l2, 
 
 
 /**
- * Calculates the index at which the prefixes mismatch
+ * Calculates the index at which the prefixes mismatch directly over encoded_data.
  */
-;
-
-static int prefix_mismatch(const art::node_ptr &n, art::value_type key, unsigned depth) {
+static int direct_prefix_mismatch(const art::tree *t, uint64_t addr, const art::node_data *d,
+                                  art::value_type key, unsigned depth) {
     if (depth >= key.length())
         return 0;
-    unsigned kd = key.length() - depth;
-    unsigned max_cmp = std::min<unsigned>(std::min<unsigned>(art::max_prefix_llength, n->data().prefix_len()), kd);
-    unsigned idx;
-    auto &dat = n->data();
-    for (idx = 0; idx < max_cmp; idx++) {
-        if (dat.partial[idx] != key[depth + idx])
+    const unsigned plen = d->prefix_len();
+    const unsigned kd = key.length() - depth;
+    const unsigned max_cmp = std::min<unsigned>(std::min<unsigned>(art::max_prefix_llength, plen), kd);
+    unsigned idx = 0;
+    for (; idx < max_cmp; idx++) {
+        if (d->partial[idx] != key.bytes[depth + idx])
             return (int) idx;
     }
-
-    // If the prefix is short we can avoid finding a leaf
-    if (dat.prefix_len() > art::max_prefix_llength) {
-        // Prefix is longer than what we've checked, find a leaf
-        const art::leaf *l = inner_minimum(n).const_leaf();
+    if (plen > art::max_prefix_llength) {
+        const uint64_t leaf_addr = direct_minimum_addr(t, addr, false);
+        if (!leaf_addr)
+            return (int) idx;
+        const auto *l = t->get_leaves().read<art::leaf>(logical_address{leaf_addr, const_cast<art::tree *>(t)});
         const unsigned min_len = std::min<unsigned>(l->key_len(), key.length());
         if (depth >= min_len)
             return (int) idx;
-        max_cmp = min_len - depth;
-        for (; idx < max_cmp; idx++) {
-            if (l->key()[idx + depth] != key[depth + idx])
+        const unsigned char *lk = l->key();
+        const unsigned full_cmp = std::min<unsigned>(plen, min_len - depth);
+        for (; idx < full_cmp; idx++) {
+            if (lk[depth + idx] != key.bytes[depth + idx])
                 return (int) idx;
         }
     }
     return (int) idx;
+}
+
+template<typename PtrT>
+static inline uint64_t direct_alloc_node4_typed(art::tree *t, uint64_t l1_addr, uint8_t k1,
+                                                uint64_t l2_addr, uint8_t k2,
+                                                unsigned lcp, const uint8_t *prefix_src) {
+    using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+    logical_address naddr{t};
+    auto *ed = reinterpret_cast<ED *>(t->get_nodes().new_address(naddr, sizeof(ED)));
+    ed->type = art::node_4;
+    ed->pointer_size = sizeof(PtrT);
+    ed->occupants = 2;
+    ed->descendants = 2;
+    ed->set_prefix_len(lcp);
+    if (lcp) {
+        std::memcpy(ed->partial, prefix_src, std::min<unsigned>(art::max_prefix_llength, lcp));
+    }
+    if (k1 <= k2) {
+        ed->keys[0] = k1; ed->types[0] = leaf_type; ed->children.data[0] = static_cast<PtrT>(l1_addr);
+        ed->keys[1] = k2; ed->types[1] = leaf_type; ed->children.data[1] = static_cast<PtrT>(l2_addr);
+    } else {
+        ed->keys[0] = k2; ed->types[0] = leaf_type; ed->children.data[0] = static_cast<PtrT>(l2_addr);
+        ed->keys[1] = k1; ed->types[1] = leaf_type; ed->children.data[1] = static_cast<PtrT>(l1_addr);
+    }
+    ++statistics::n4_nodes;
+    ++t->owned.n4;
+    return naddr.address();
+}
+
+static inline uint64_t direct_alloc_node4_two_leaves(art::tree *t, uint64_t l1_addr, uint8_t k1,
+                                                     uint64_t l2_addr, uint8_t k2,
+                                                     unsigned lcp, const uint8_t *prefix_src) {
+    constexpr uint64_t max32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    if (l1_addr < max32 && l2_addr < max32) {
+        return direct_alloc_node4_typed<int32_t>(t, l1_addr, k1, l2_addr, k2, lcp, prefix_src);
+    }
+    return direct_alloc_node4_typed<uintptr_t>(t, l1_addr, k1, l2_addr, k2, lcp, prefix_src);
+}
+
+template<typename PtrT>
+static inline bool direct_try_add_leaf_typed(art::tree *t, uint8_t *raw, uint8_t type,
+                                             uint8_t c, uint64_t leaf_addr) {
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            const unsigned occ = ed->occupants;
+            if (occ >= 4) return false;
+            unsigned idx = 0;
+            while (idx < occ && ed->keys[idx] < c) ++idx;
+            if (idx < occ) {
+                std::memmove(ed->keys + idx + 1, ed->keys + idx, occ - idx);
+                std::memmove(ed->types + idx + 1, ed->types + idx, occ - idx);
+                std::memmove(ed->children.data + idx + 1, ed->children.data + idx, (occ - idx) * sizeof(PtrT));
+            }
+            ed->keys[idx] = c;
+            ed->types[idx] = leaf_type;
+            ed->children.data[idx] = static_cast<PtrT>(leaf_addr);
+            ++ed->occupants;
+            ++ed->descendants;
+            return true;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            const unsigned occ = ed->occupants;
+            if (occ >= 16) return false;
+            unsigned idx = 0;
+            while (idx < occ && ed->keys[idx] < c) ++idx;
+            if (idx < occ) {
+                std::memmove(ed->keys + idx + 1, ed->keys + idx, occ - idx);
+                std::memmove(ed->types + idx + 1, ed->types + idx, occ - idx);
+                std::memmove(ed->children.data + idx + 1, ed->children.data + idx, (occ - idx) * sizeof(PtrT));
+            }
+            ed->keys[idx] = c;
+            ed->types[idx] = leaf_type;
+            ed->children.data[idx] = static_cast<PtrT>(leaf_addr);
+            ++ed->occupants;
+            ++ed->descendants;
+            return true;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            if (ed->occupants >= 48) return false;
+            const unsigned pos = static_cast<unsigned>(simd::first_byte_eq(ed->types, 48, 0));
+            if (pos >= 48) return false;
+            ed->keys[c] = static_cast<uint8_t>(pos + 1);
+            ed->types[pos] = leaf_type;
+            ed->children.data[pos] = static_cast<PtrT>(leaf_addr);
+            ++ed->occupants;
+            ++ed->descendants;
+            return true;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            ed->types[c] = leaf_type;
+            ed->children.data[c] = static_cast<PtrT>(leaf_addr);
+            ++ed->occupants;
+            ++ed->descendants;
+            ++statistics::node256_occupants;
+            ++t->owned.occupants;
+            return true;
+        }
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+static inline bool direct_try_add_leaf(art::tree *t, uint64_t node_addr, uint8_t c, uint64_t leaf_addr) {
+    auto *raw = t->get_nodes().modify<uint8_t>(logical_address{node_addr, t});
+    auto *d = reinterpret_cast<art::node_data *>(raw);
+    if (d->pointer_size == 4) {
+        if (leaf_addr >= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+            return false;
+        return direct_try_add_leaf_typed<int32_t>(t, raw, d->type, c, leaf_addr);
+    }
+    if (d->pointer_size == 8) {
+        return direct_try_add_leaf_typed<uintptr_t>(t, raw, d->type, c, leaf_addr);
+    }
+    abort_with("invalid pointer size");
+}
+
+template<typename PtrT>
+static inline void direct_set_child_typed(uint8_t *raw, uint8_t type, unsigned pos,
+                                          uint64_t child_addr, bool child_is_leaf, int64_t desc_delta) {
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            ed->children.data[pos] = static_cast<PtrT>(child_addr);
+            ed->types[pos] = child_is_leaf ? leaf_type : non_leaf_type;
+            if (desc_delta) ed->descendants += desc_delta;
+            return;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            ed->children.data[pos] = static_cast<PtrT>(child_addr);
+            ed->types[pos] = child_is_leaf ? leaf_type : non_leaf_type;
+            if (desc_delta) ed->descendants += desc_delta;
+            return;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            ed->children.data[pos] = static_cast<PtrT>(child_addr);
+            ed->types[pos] = child_is_leaf ? leaf_type : non_leaf_type;
+            if (desc_delta) ed->descendants += desc_delta;
+            return;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            auto *ed = reinterpret_cast<ED *>(raw);
+            ed->children.data[pos] = static_cast<PtrT>(child_addr);
+            ed->types[pos] = child_is_leaf ? leaf_type : non_leaf_type;
+            if (desc_delta) ed->descendants += desc_delta;
+            return;
+        }
+        default:
+            abort_with("invalid node type");
+    }
+}
+
+static inline bool direct_try_set_child(art::tree *t, uint64_t parent_addr, unsigned pos,
+                                        uint64_t child_addr, bool child_is_leaf, int64_t desc_delta) {
+    auto *raw = t->get_nodes().modify<uint8_t>(logical_address{parent_addr, t});
+    auto *d = reinterpret_cast<art::node_data *>(raw);
+    if (d->pointer_size == 4) {
+        if (child_addr >= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+            return false;
+        direct_set_child_typed<int32_t>(raw, d->type, pos, child_addr, child_is_leaf, desc_delta);
+        return true;
+    }
+    if (d->pointer_size == 8) {
+        direct_set_child_typed<uintptr_t>(raw, d->type, pos, child_addr, child_is_leaf, desc_delta);
+        return true;
+    }
+    abort_with("invalid pointer size");
 }
 
 /**
@@ -1572,67 +2042,71 @@ static art::node_ptr iterative_insert(
         return dyn_frames.empty() ? fixed_frames[i] : dyn_frames[i];
     };
 
-    art::node_ptr n = t->root;
-    art::node_ptr new_sub{};
+    uint64_t addr = t->root.null() ? 0 : t->root.logical.address();
+    bool is_lf = t->root.is_leaf;
+    uint64_t new_sub_addr = 0;
+    bool new_sub_is_leaf = false;
     bool sub_changed = false;
     art::node_ptr replaced_old{};
     int depth = 0;
+    const auto &nodes = t->get_nodes();
+    const auto &leaves = t->get_leaves();
 
     for (;;) {
-        if (n.null()) {
-            new_sub = t->tree_make_leaf(key, value, options);
-            t->last_leaf_added = new_sub;
+        if (!addr) {
+            art::node_ptr l = t->tree_make_leaf(key, value, options);
+            t->last_leaf_added = l;
+            new_sub_addr = l.logical.address();
+            new_sub_is_leaf = true;
             sub_changed = true;
             break;
         }
-        if (n.is_leaf) {
-            const art::leaf *l = n.cl();
-            if (l->compare(key) == 0) {
+        if (is_lf) {
+            const art::leaf *l = leaves.read<art::leaf>(logical_address{addr, t});
+            if (l->get_key() == key) {
                 old_val = 1;
+                art::node_ptr n = logical_address{addr, t};
                 art::node_ptr ref = n;
                 replaced_old = handle_leaf_replacement(t, options, n, ref, key, value, replace, fc);
                 if (ref != n) {
-                    new_sub = ref;
+                    new_sub_addr = ref.logical.address();
+                    new_sub_is_leaf = ref.is_leaf;
                     sub_changed = true;
                 }
                 break;
             }
-            art::node_ptr l1 = n;
             art::node_ptr l2 = t->tree_make_leaf(key, value, options);
-            // free l2 if node allocation throws before l2 is linked into the tree - TODO 1196
-            art::node_ptr ref{};
+            // Re-resolve l1 after tree_make_leaf: arena growth may mremap - TODO 1173.
+            // Free l2 if node allocation throws before linking - TODO 1196.
+            const uint64_t l2_addr = l2.logical.address();
+            uint64_t n4_addr = 0;
             try {
-                ref = t->alloc_node_ptr(initial_node_ptr_size, art::initial_node, {l1, l2});
-                auto *nm = ref.modify();
-                l = n.const_leaf();
-                const unsigned longest_prefix = longest_common_prefix(l, l2.const_leaf(), depth);
-                nm->data().set_prefix_len(longest_prefix);
-                memcpy(nm->data().partial, key.bytes + depth,
-                       std::min<unsigned>(art::max_prefix_llength, longest_prefix));
-                nm->add_child(l->get_key()[depth + longest_prefix], ref, l1);
-                nm = ref.modify();
-                ++nm->data().descendants; // l1
-                const auto l2k = l2.const_leaf()->get_key()[depth + longest_prefix];
-                nm->add_child(l2k, ref, l2);
-                ++ref.modify()->data().descendants; // l2
+                const art::leaf *l1p = leaves.read<art::leaf>(logical_address{addr, t});
+                const art::leaf *l2p = leaves.read<art::leaf>(logical_address{l2_addr, t});
+                const unsigned longest_prefix = longest_common_prefix(l1p, l2p, depth);
+                const uint8_t k1 = l1p->key()[depth + longest_prefix];
+                const uint8_t k2 = l2p->key()[depth + longest_prefix];
+                n4_addr = direct_alloc_node4_two_leaves(
+                    t, addr, k1, l2_addr, k2, longest_prefix, key.bytes + depth);
             } catch (...) {
-                if (!ref.null())
-                    art::free_node(ref);
                 art::free_leaf_node(l2);
                 t->last_leaf_added = nullptr;
                 throw;
             }
             t->last_leaf_added = l2;
-            new_sub = ref;
+            new_sub_addr = n4_addr;
+            new_sub_is_leaf = false;
             sub_changed = true;
             break;
         }
 
-        auto *nm = n.modify();
-        auto &d = nm->data();
-        if (d.prefix_len()) {
-            const int prefix_diff = prefix_mismatch(n, key, depth);
-            if ((uint32_t) prefix_diff < d.prefix_len()) {
+        const auto *raw = nodes.read<uint8_t>(logical_address{addr, t});
+        const auto *d = reinterpret_cast<const art::node_data *>(raw);
+        const unsigned plen = d->prefix_len();
+        if (plen) {
+            const int prefix_diff = direct_prefix_mismatch(t, addr, d, key, (unsigned) depth);
+            if ((uint32_t) prefix_diff < plen) {
+                art::node_ptr n = art::resolve_read_node(logical_address{addr, t});
                 art::node_ptr new_leaf = make_leaf(*t, key, value, options);
                 // free new_leaf if alloc_node_ptr throws before linking - TODO 1196
                 art::node_ptr ref{};
@@ -1665,37 +2139,56 @@ static art::node_ptr iterative_insert(
                 }
                 ref.modify()->add_child(key[depth + prefix_diff], ref, new_leaf);
                 ++ref.modify()->data().descendants; // new_leaf
-                new_sub = ref;
+                new_sub_addr = ref.logical.address();
+                new_sub_is_leaf = false;
                 sub_changed = true;
                 break;
             }
-            depth += d.prefix_len();
+            depth += (int) plen;
         }
 
-        const unsigned pos = nm->index(key[depth]);
-        const art::node_ptr child = nm->get_node(pos);
-        if (!child.null()) {
-            push_frame(n.logical.address(), pos);
-            n = child;
+        const uint8_t c = key[depth];
+        unsigned pos = 0;
+        uint64_t next_addr = 0;
+        bool next_is_lf = false;
+        bool found = false;
+        if (d->pointer_size == 4) {
+            found = direct_step_by_type<int32_t>(raw, d->type, c, (unsigned) depth, next_addr, next_is_lf, &pos);
+        } else if (d->pointer_size == 8) {
+            found = direct_step_by_type<uintptr_t>(raw, d->type, c, (unsigned) depth, next_addr, next_is_lf, &pos);
+        } else {
+            abort_with("invalid pointer size");
+        }
+        if (found) {
+            push_frame(addr, pos);
+            addr = next_addr;
+            is_lf = next_is_lf;
             ++depth;
             continue;
         }
 
         art::node_ptr l = t->tree_make_leaf(key, value, options);
-        art::node_ptr ref = n;
         try {
-            nm->add_child(key[depth], ref, l);
+            if (direct_try_add_leaf(t, addr, c, l.logical.address())) {
+                t->last_leaf_added = l;
+                break;
+            }
+            // Fallback for node growth (4->16->48->256) or 4->8 pointer expansion.
+            art::node_ptr n = art::resolve_read_node(logical_address{addr, t});
+            art::node_ptr ref = n;
+            n.modify()->add_child(c, ref, l);
+            t->last_leaf_added = l;
+            ++ref.modify()->data().descendants;
+            if (ref != n) {
+                new_sub_addr = ref.logical.address();
+                new_sub_is_leaf = ref.is_leaf;
+                sub_changed = true;
+            }
         } catch (...) {
-            // free l if node growth in add_child threw before linking - TODO 1196
+            // free l if CoW or node growth threw before linking - TODO 1196
             art::free_leaf_node(l);
             t->last_leaf_added = nullptr;
             throw;
-        }
-        t->last_leaf_added = l;
-        ++ref.modify()->data().descendants;
-        if (ref != n) {
-            new_sub = ref;
-            sub_changed = true;
         }
         break;
     }
@@ -1710,7 +2203,14 @@ static art::node_ptr iterative_insert(
             }
             break;
         }
+        if (direct_try_set_child(t, f.addr, f.pos, new_sub_addr, new_sub_is_leaf, added ? 1 : 0)) {
+            sub_changed = false;
+            continue;
+        }
         art::node_ptr orig = art::resolve_read_node(logical_address{f.addr, t});
+        art::node_ptr new_sub = new_sub_is_leaf
+            ? art::node_ptr{logical_address{new_sub_addr, t}}
+            : art::resolve_read_node(logical_address{new_sub_addr, t});
         art::node_ptr cur = orig;
         auto *cm = cur.modify();
         if (!cm->ok_children({new_sub})) {
@@ -1722,13 +2222,16 @@ static art::node_ptr iterative_insert(
         if (added)
             ++cm->data().descendants;
         if (cur != orig) {
-            new_sub = cur;
+            new_sub_addr = cur.logical.address();
+            new_sub_is_leaf = cur.is_leaf;
         } else {
             sub_changed = false;
         }
     }
     if (sub_changed) {
-        t->root = new_sub;
+        t->root = new_sub_is_leaf
+            ? art::node_ptr{logical_address{new_sub_addr, t}}
+            : art::resolve_read_node(logical_address{new_sub_addr, t});
     }
     return replaced_old;
 }
@@ -1804,77 +2307,272 @@ void art::insert_no_replace(art::tree *t, const art::key_options &options, art::
 }
 
 
-static void remove_child(art::node_ptr n, art::node_ptr &ref, unsigned char c, unsigned pos) {
-    n.modify()->remove(ref, pos, c);
+enum class direct_remove_status { done, collapsed, fallback };
+
+template<typename PtrT>
+static inline direct_remove_status direct_try_remove_child_typed(
+    art::tree *t, uint64_t node_addr, uint8_t type, unsigned pos, uint8_t c,
+    uint64_t &new_sub_addr, bool &new_sub_is_leaf) {
+    auto &nodes = t->get_nodes();
+    switch (type) {
+        case art::node_4: {
+            using ED = typename art::encoded_node_content<4, 4, art::node_4, PtrT>::encoded_data;
+            const auto *ced = reinterpret_cast<const ED *>(nodes.read<uint8_t>(logical_address{node_addr, t}));
+            const unsigned occ = ced->occupants;
+            if (occ == 2) {
+                const unsigned surv = (pos == 0) ? 1u : 0u;
+                const uint64_t surv_addr = static_cast<uint64_t>(ced->children.data[surv]);
+                const bool surv_is_lf = (ced->types[surv] == leaf_type);
+                const unsigned p_len = ced->prefix_len();
+                const uint8_t p_key = ced->keys[surv];
+                uint8_t p_partial[art::max_prefix_llength];
+                std::memcpy(p_partial, ced->partial, art::max_prefix_llength);
+                if (!surv_is_lf) {
+                    auto *child_d = nodes.modify<art::node_data>(logical_address{surv_addr, t});
+                    uint8_t merged[art::max_prefix_llength]{};
+                    unsigned prefix = p_len;
+                    std::memcpy(merged, p_partial, std::min<unsigned>(prefix, art::max_prefix_llength));
+                    if (prefix < art::max_prefix_llength) {
+                        merged[prefix] = p_key;
+                        ++prefix;
+                    }
+                    if (prefix < art::max_prefix_llength) {
+                        const unsigned sub_prefix = std::min<unsigned>(
+                            child_d->prefix_len(), art::max_prefix_llength - prefix);
+                        std::memcpy(merged + prefix, child_d->partial, sub_prefix);
+                        prefix += sub_prefix;
+                    }
+                    std::memcpy(child_d->partial, merged, std::min<unsigned>(prefix, art::max_prefix_llength));
+                    child_d->set_prefix_len(child_d->prefix_len() + p_len + 1);
+                }
+                --statistics::n4_nodes;
+                --t->owned.n4;
+                nodes.free(logical_address{node_addr, t}, sizeof(ED));
+                new_sub_addr = surv_addr;
+                new_sub_is_leaf = surv_is_lf;
+                return direct_remove_status::collapsed;
+            }
+            if (occ <= 2) return direct_remove_status::fallback;
+            auto *ed = reinterpret_cast<ED *>(nodes.modify<uint8_t>(logical_address{node_addr, t}));
+            const unsigned tail = occ - 1;
+            if (pos < tail) {
+                std::memmove(ed->keys + pos, ed->keys + pos + 1, tail - pos);
+                std::memmove(ed->types + pos, ed->types + pos + 1, tail - pos);
+                std::memmove(ed->children.data + pos, ed->children.data + pos + 1, (tail - pos) * sizeof(PtrT));
+            }
+            ed->keys[tail] = 0;
+            ed->types[tail] = 0;
+            ed->children.data[tail] = 0;
+            --ed->occupants;
+            --ed->descendants;
+            return direct_remove_status::done;
+        }
+        case art::node_16: {
+            using ED = typename art::encoded_node_content<16, 16, art::node_16, PtrT>::encoded_data;
+            const auto *ced = reinterpret_cast<const ED *>(nodes.read<uint8_t>(logical_address{node_addr, t}));
+            const unsigned occ = ced->occupants;
+            if (occ <= 4) return direct_remove_status::fallback;
+            auto *ed = reinterpret_cast<ED *>(nodes.modify<uint8_t>(logical_address{node_addr, t}));
+            const unsigned tail = occ - 1;
+            if (pos < tail) {
+                std::memmove(ed->keys + pos, ed->keys + pos + 1, tail - pos);
+                std::memmove(ed->types + pos, ed->types + pos + 1, tail - pos);
+                std::memmove(ed->children.data + pos, ed->children.data + pos + 1, (tail - pos) * sizeof(PtrT));
+            }
+            ed->keys[tail] = 0;
+            ed->types[tail] = 0;
+            ed->children.data[tail] = 0;
+            --ed->occupants;
+            --ed->descendants;
+            return direct_remove_status::done;
+        }
+        case art::node_48: {
+            using ED = typename art::encoded_node_content<48, 256, art::node_48, PtrT>::encoded_data;
+            const auto *ced = reinterpret_cast<const ED *>(nodes.read<uint8_t>(logical_address{node_addr, t}));
+            if (ced->occupants <= 13) return direct_remove_status::fallback;
+            auto *ed = reinterpret_cast<ED *>(nodes.modify<uint8_t>(logical_address{node_addr, t}));
+            ed->keys[c] = 0;
+            ed->children.data[pos] = 0;
+            ed->types[pos] = 0;
+            --ed->occupants;
+            --ed->descendants;
+            return direct_remove_status::done;
+        }
+        case art::node_256: {
+            using ED = typename art::encoded_node_content<256, 0, art::node_256, PtrT>::encoded_data;
+            const auto *ced = reinterpret_cast<const ED *>(nodes.read<uint8_t>(logical_address{node_addr, t}));
+            if (ced->occupants <= 38) return direct_remove_status::fallback;
+            auto *ed = reinterpret_cast<ED *>(nodes.modify<uint8_t>(logical_address{node_addr, t}));
+            ed->children.data[c] = 0;
+            ed->types[c] = 0;
+            --ed->occupants;
+            --ed->descendants;
+            --statistics::node256_occupants;
+            --t->owned.occupants;
+            return direct_remove_status::done;
+        }
+        default:
+            abort_with("invalid node type");
+    }
 }
 
-static const art::node_ptr recursive_delete(art::tree *t, art::node_ptr n, art::node_ptr &ref, art::value_type key,
-                                            int depth) {
-    // Search terminated
-    if (n.null()) return nullptr;
-    if (key.size > maximum_allocation_size) {
-        throw_exception<std::runtime_error>("value too large");
+static inline direct_remove_status direct_try_remove_child(
+    art::tree *t, uint64_t node_addr, unsigned pos, uint8_t c,
+    uint64_t &new_sub_addr, bool &new_sub_is_leaf) {
+    const auto *d = t->get_nodes().read<art::node_data>(logical_address{node_addr, t});
+    if (d->pointer_size == 4) {
+        return direct_try_remove_child_typed<int32_t>(t, node_addr, d->type, pos, c, new_sub_addr, new_sub_is_leaf);
     }
-    // Handle hitting a leaf node
-    if (n.is_leaf) {
-        const art::leaf *l = n.const_leaf();
-        if (l->compare(key.bytes, key.length(), depth) == 0) {
-            ref = nullptr;
-            return n;
+    if (d->pointer_size == 8) {
+        return direct_try_remove_child_typed<uintptr_t>(t, node_addr, d->type, pos, c, new_sub_addr, new_sub_is_leaf);
+    }
+    abort_with("invalid pointer size");
+}
+
+// Direct iterative delete over encoded_data without node_ptr proxies or
+// t->trace allocations - TODO 1280.
+static uint64_t iterative_delete(art::tree *t, art::value_type key) {
+    if (!t || t->root.null())
+        return 0;
+    const auto &nodes = t->get_nodes();
+    const auto &leaves = t->get_leaves();
+    const unsigned klen = key.length();
+
+    uint64_t addr = t->root.logical.address();
+    if (t->root.is_leaf) {
+        const auto *lf = leaves.read<art::leaf>(logical_address{addr, t});
+        const unsigned lkl = lf->key_len();
+        if (lkl == klen && (lkl == 0 || std::memcmp(lf->key(), key.bytes, lkl) == 0)) {
+            t->root = nullptr;
+            return addr;
         }
-        return nullptr;
+        return 0;
     }
 
-    // Bail if the prefix does not match
-    auto &d = n->data();
-    if (d.prefix_len()) {
-        unsigned prefix_len = n->check_prefix(key.bytes, key.length(), depth);
-        if (prefix_len != std::min<unsigned>(art::max_prefix_llength, d.prefix_len())) {
-            return nullptr;
+    struct frame {
+        logical_address::AddressIntType addr;
+        unsigned pos;
+    };
+    frame fixed_frames[256];
+    std::vector<frame> dyn_frames;
+    size_t depth_frames = 0;
+    auto push_frame = [&](logical_address::AddressIntType faddr, unsigned fpos) {
+        if (depth_frames < 256) [[likely]] {
+            fixed_frames[depth_frames++] = {faddr, fpos};
+        } else {
+            if (dyn_frames.empty())
+                dyn_frames.assign(fixed_frames, fixed_frames + 256);
+            dyn_frames.push_back({faddr, fpos});
+            ++depth_frames;
         }
-        depth += d.prefix_len();
-    }
+    };
+    auto frame_at = [&](size_t i) -> frame & {
+        return dyn_frames.empty() ? fixed_frames[i] : dyn_frames[i];
+    };
 
-    // Match art::search (line 859): a key shorter than the compressed prefix
-    // cannot exist below this node - TODO 1084.
-    if ((size_t) depth >= key.size) {
-        return nullptr;
-    }
-
-    // Find child node
-    auto k = key[depth];
-    unsigned idx = n->index(key[depth]);
-    art::node_ptr child = n->get_node(idx);
-    if (child.null())
-        return nullptr;
-    t->push_trace({n, child, idx, k});
-    // If the child is leaf, delete from this node
-    if (child.is_leaf) {
-        const art::leaf *l = child.const_leaf();
-        if (l->compare(key.bytes, key.length(), depth) == 0) {
-            art::node_ptr ref_bef = ref;
-            remove_child(n, ref, key[depth], idx);
-            if (ref_bef != ref) {
-                t->pop_trace();
-                if (!ref.is_leaf)
-                    t->push_trace({ref, child, idx, k});
+    unsigned depth = 0;
+    for (;;) {
+        if (depth >= key.size)
+            return 0;
+        const auto *raw = nodes.read<uint8_t>(logical_address{addr, t});
+        const auto *d = reinterpret_cast<const art::node_data *>(raw);
+        const unsigned plen = d->prefix_len();
+        if (plen) {
+            if (plen >= key.size - depth)
+                return 0;
+            const unsigned cmp = std::min<unsigned>(art::max_prefix_llength, plen);
+            for (unsigned i = 0; i < cmp; ++i) {
+                if (d->partial[i] != key.bytes[depth + i])
+                    return 0;
             }
-            return child;
+            depth += plen;
         }
-        return nullptr;
-    } else {
-        // Recurse
+        const uint8_t c = key.bytes[depth];
+        unsigned pos = 0;
+        uint64_t next_addr = 0;
+        bool next_is_lf = false;
+        bool found = false;
+        if (d->pointer_size == 4) {
+            found = direct_step_by_type<int32_t>(raw, d->type, c, depth, next_addr, next_is_lf, &pos);
+        } else if (d->pointer_size == 8) {
+            found = direct_step_by_type<uintptr_t>(raw, d->type, c, depth, next_addr, next_is_lf, &pos);
+        } else {
+            abort_with("invalid pointer size");
+        }
+        if (!found)
+            return 0;
+        if (!next_is_lf) {
+            push_frame(addr, pos);
+            addr = next_addr;
+            ++depth;
+            continue;
+        }
 
-        art::node_ptr new_child = child;
-        auto r = recursive_delete(t, child, new_child, key, depth + 1);
-        if (new_child != child) {
-            if (!n->ok_child(new_child)) {
-                ref = n.modify()->expand_pointers(ref, {new_child});
-                ref.modify()->set_child(idx, new_child);
-            } else
-                n.modify()->set_child(idx, new_child);
+        const auto *lf = leaves.read<art::leaf>(logical_address{next_addr, t});
+        const unsigned lkl = lf->key_len();
+        if (lkl != klen || (lkl != 0 && std::memcmp(lf->key(), key.bytes, lkl) != 0))
+            return 0;
+
+        uint64_t new_sub_addr = 0;
+        bool new_sub_is_leaf = false;
+        bool sub_changed = false;
+        const auto st = direct_try_remove_child(t, addr, pos, c, new_sub_addr, new_sub_is_leaf);
+        if (st == direct_remove_status::collapsed) {
+            sub_changed = true;
+        } else if (st == direct_remove_status::fallback) {
+            art::node_ptr n = art::resolve_read_node(logical_address{addr, t});
+            art::node_ptr ref = n;
+            n.modify()->remove(ref, pos, c);
+            if (!ref.null() && !ref.is_leaf) {
+                --t->get_nodes().modify<art::node_data>(ref.logical)->descendants;
+            }
+            if (ref != n) {
+                new_sub_addr = ref.null() ? 0 : ref.logical.address();
+                new_sub_is_leaf = ref.is_leaf;
+                sub_changed = true;
+            }
         }
-        return r;
+
+        for (size_t i = depth_frames; i > 0; --i) {
+            auto &f = frame_at(i - 1);
+            if (!sub_changed) {
+                --t->get_nodes().modify<art::node_data>(logical_address{f.addr, t})->descendants;
+                continue;
+            }
+            if (direct_try_set_child(t, f.addr, f.pos, new_sub_addr, new_sub_is_leaf, -1)) {
+                sub_changed = false;
+                continue;
+            }
+            art::node_ptr orig = art::resolve_read_node(logical_address{f.addr, t});
+            art::node_ptr new_sub = new_sub_is_leaf
+                ? art::node_ptr{logical_address{new_sub_addr, t}}
+                : art::resolve_read_node(logical_address{new_sub_addr, t});
+            art::node_ptr cur = orig;
+            auto *cm = cur.modify();
+            if (!cm->ok_children({new_sub})) {
+                art::node_ptr ref = cur;
+                cur = cm->expand_pointers(ref, {new_sub});
+                cm = cur.modify();
+            }
+            cm->set_child(f.pos, new_sub);
+            --cm->data().descendants;
+            if (cur != orig) {
+                new_sub_addr = cur.logical.address();
+                new_sub_is_leaf = cur.is_leaf;
+            } else {
+                sub_changed = false;
+            }
+        }
+        if (sub_changed) {
+            if (!new_sub_addr) {
+                t->root = nullptr;
+            } else {
+                t->root = new_sub_is_leaf
+                    ? art::node_ptr{logical_address{new_sub_addr, t}}
+                    : art::resolve_read_node(logical_address{new_sub_addr, t});
+            }
+        }
+        return next_addr;
     }
 }
 
@@ -1897,15 +2595,14 @@ void art::erase(art::tree *t, art::value_type key, const art::NodeResult &fc) {
         if (key.size > maximum_allocation_size) {
             throw_exception<std::runtime_error>("value too large");
         }
-        t->clear_trace();
-        art::node_ptr l = recursive_delete(t, t->root, t->root, key, 0);
-        if (!l.null()) {
+        const uint64_t leaf_addr = iterative_delete(t, key);
+        if (leaf_addr) {
+            art::node_ptr l = logical_address{leaf_addr, t};
             t->erase_tomb(l.l());
             t->size.fetch_sub(1, std::memory_order_relaxed);
-            t->update_trace(-1);
             if (!l.const_leaf()->expired())
                 fc(l);
-            free_node(l);
+            free_leaf_node(l);
         }
     } catch (const std::bad_alloc& e) {
         no_memory(e, __FILE__, __LINE__);

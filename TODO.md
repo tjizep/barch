@@ -4801,3 +4801,9 @@
 1277. [Done] Sped up `scratch_container` with direct ART access, paired paging, and O(pages) `reset_keeping_pages()` [31-12-2026] Nr 1221 e2fabb4
 
 1278. [Done] Direct-dispatched `art::search()` and `art::each_leaf()` over `encoded_data` [31-12-2026] Nr 1222 6ad6f01
+
+1279. [Done] Direct-dispatched `iterative_insert()`, `inner_minimum()`, and `longest_common_prefix()` over `encoded_data` [01-01-2027] Nr 1223 9169878
+
+1280. [Done] Direct-dispatched `art::erase()` over `encoded_data` [01-01-2027] Nr 1224 9169878
+
+1281. [Done] Direct-dispatched `art::lower_bound()` (traced and no-trace) and `inner_maximum()` over `encoded_data` [01-01-2027] Nr 1225 9169878

@@ -55332,3 +55332,133 @@ Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
 and `BARCH_USE_AFTER_FREE_CHECK=on` (72 cluster, 10 memory, fuzz, TX, ART,
 Luau/WASM, and C++ unit tests) all passed (278/278; the 10 localhost-HTTP
 tests passed cleanly once shell proxy env vars were unset).
+
+
+## 1223. Direct-dispatch iterative_insert(), inner_minimum(), and longest_common_prefix() [01-01-2027]
+
+TODO 1279. After TODO 1278 sped up `art::search()` and `art::each_leaf()`,
+`art::insert()` still descended through ~80-byte `node_ptr` proxies and virtual
+calls, called virtual `inner_minimum()` on prefixes longer than 10 bytes, re-ran
+`l->key()` (`check_key()`) inside character loops, and allocated `node_4` /
+updated parents via `children_t` and `resolve_read_node()`.
+
+Changed `src/art/art.cpp`:
+- Added `out_pos` to `direct_step_child()` / `direct_step_by_type()` so
+  `iterative_insert()` shares the direct `encoded_data` descent with `art::search()`.
+- Added `direct_first_child()` / `direct_minimum_addr()` and wired `inner_minimum()`
+  and `direct_prefix_mismatch()` to walk leftmost children directly without
+  `node_ptr` proxies or virtual calls.
+- Hoisted `l->key()` out of the character loops in `longest_common_prefix()` and
+  `direct_prefix_mismatch()`.
+- Added `direct_alloc_node4_two_leaves()` (for leaf splits without `children_t` or
+  virtual `add_child()` calls), `direct_try_add_leaf()` (for non-growing inserts
+  into `node_4`, `node_16`, `node_48`, and `node_256`, preserving
+  `statistics::node256_occupants` / `owned.occupants` and OOM leaf cleanup), and
+  `direct_try_set_child()` (for parent child replacement + `descendants` bump on
+  the walk back up).
+- Kept the `node_proxy` fallback only for node growth (`4->16->48->256`), 4->8 byte
+  pointer expansion, and prefix splits.
+
+Benchmark (`-O3 -DNDEBUG -march=native`, `art::insert()` before -> after):
+- Random 16B hex: `N = 10` (`190.4 -> 118.0 ns`, 1.61x), `N = 200`
+  (`241.9 -> 99.9 ns`, 2.42x), `N = 1,000` (`267.8 -> 108.8 ns`, 2.46x),
+  `N = 10,000` (`304.3 -> 128.7 ns`, 2.36x, 2.0x faster than `std::map` `254.8 ns`),
+  `N = 100,000` (`407.3 -> 183.2 ns`, 2.22x, 5.4x faster than `std::map` `990.6 ns`,
+  matching raw pointer ART `185.4 ns`).
+- Long shared-prefix URL (~50B): `N = 10` (`331.1 -> 155.0 ns`, 2.14x), `N = 200`
+  (`477.0 -> 158.1 ns`, 3.02x), `N = 1,000` (`559.9 -> 177.4 ns`, 3.16x),
+  `N = 10,000` (`661.3 -> 233.2 ns`, 2.84x, faster than `std::map` `267.9 ns`),
+  `N = 100,000` (`816.1 -> 313.5 ns`, 2.60x, 3.3x faster than `std::map` `1038.6 ns`).
+
+Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
+278-test `ctest -L short` suite under ASan+UBSan with `BARCH_COMPRESSION=zstd`
+and `BARCH_USE_AFTER_FREE_CHECK=on` all passed (277/278 under `-j4`, and the 1
+timing-sensitive `TestPackageLibrary` passed solo in 182s).
+
+
+## 1224. Direct-dispatch art::erase() over encoded_data [01-01-2027]
+
+TODO 1280. `art::erase()` recursed through `recursive_delete()`, copying ~80-byte
+`node_ptr` proxies and making 4 virtual calls per level, pushing 160-byte
+`trace_element`s into `t->trace`, calling virtual `node::remove()` on every delete,
+and walking `t->trace` via `update_trace(-1)`.
+
+Changed `src/art/art.cpp`:
+- Generalized `direct_try_set_child()` to take a signed `desc_delta` (`+1`/`0`/`-1`)
+  so insert and erase share parent child replacement and `descendants` updates.
+- Added `direct_try_remove_child()` to handle non-shrinking child removal directly
+  on `node_4` (`occ > 2`), `node_16` (`occ > 4`), `node_48` (`occ > 13`), and
+  `node_256` (`occ > 38`, keeping `statistics::node256_occupants` and
+  `owned.occupants` in sync and zeroing vacated tail slots), plus direct `node_4`
+  collapse (`occ == 2`, concatenating prefixes into the surviving child before
+  freeing the `node_4`).
+- Replaced `recursive_delete()` and `t->trace` usage in `art::erase()` with
+  `iterative_delete()`, using a stack-allocated POD `frame[256]` path and
+  `direct_step_by_type()` descent. Kept the `node_proxy` fallback only for
+  `16->4`/`48->16`/`256->48` shrinks and 4->8 byte pointer expansion.
+
+Benchmark (`-O3 -DNDEBUG -march=native`, `art::erase()` before -> after):
+- Random 16B hex hit: `N = 10` (`153.8 -> 114.4 ns`, 1.34x), `N = 200`
+  (`189.5 -> 102.6 ns`, 1.85x), `N = 1,000` (`224.1 -> 113.0 ns`, 1.98x),
+  `N = 10,000` (`255.6 -> 137.0 ns`, 1.87x, beats `std::map` `175.0 ns`),
+  `N = 100,000` (`343.2 -> 180.2 ns`, 1.90x, 2.79x faster than `std::map` `503.5 ns`).
+- Random 16B hex miss: `N = 1,000` (`113.0 -> 28.4 ns`, 3.98x),
+  `N = 10,000` (`136.5 -> 46.8 ns`, 2.92x), `N = 100,000` (`236.1 -> 117.1 ns`, 2.02x).
+- Long shared-prefix URL (~50B) hit: `N = 200` (`273.7 -> 126.5 ns`, 2.16x),
+  `N = 1,000` (`317.8 -> 151.8 ns`, 2.09x), `N = 10,000` (`365.8 -> 172.0 ns`, 2.13x,
+  beats `std::map` `189.1 ns`), `N = 100,000` (`515.2 -> 275.0 ns`, 1.87x, 2.13x
+  faster than `std::map` `586.7 ns`).
+- Long shared-prefix URL miss: `N = 1,000` (`180.1 -> 53.7 ns`, 3.35x),
+  `N = 100,000` (`350.5 -> 186.9 ns`, 1.88x).
+
+Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
+278-test `ctest -L short` suite under ASan+UBSan with `BARCH_COMPRESSION=zstd`
+and `BARCH_USE_AFTER_FREE_CHECK=on` all passed (277/277 parallel + 1/1 solo
+`TestPackageLibrary`).
+
+
+## 1225. Direct-dispatch art::lower_bound() and inner_maximum() over encoded_data [01-01-2027]
+
+TODO 1281. Both `inner_lower_bound_notrace()` and `inner_lower_bound(trace, t, key)`
+walked the tree with ~80-byte `node_ptr` proxies and virtual calls (`data()`,
+`check_prefix()`, `lower_bound_child()`, `first_index()`, `next()`), kept a 10 KiB
+`thread_local` array of 160-byte `trace_element`s, and called virtual
+`inner_maximum(t->root)` on prefix divergences and missing children. At `-O3`,
+`art::lower_bound()` was slower than `std::map` even at 100k keys.
+
+Changed `src/art/art.cpp`:
+- Added portable `find_first_nonzero()` (unsigned `!= 0` via SSE2/NEON `cmpeq` +
+  scalar fallback) and `find_ge16()` (unsigned `>= c` via `0x80`-biased `cmpgt` +
+  scalar fallback).
+- Added `direct_last_child()` / `direct_maximum_addr()` and wired `inner_maximum()`
+  to use it.
+- Added `lb_frame` (24-byte POD) / `lb_path` and direct `encoded_data` helpers
+  (`direct_lb_child_typed()`, `direct_first_frame_typed()`,
+  `direct_next_frame_typed()`, `direct_compare_prefix()`), sharing one
+  `direct_lower_bound_core()` across both `inner_lower_bound_notrace()` and
+  `inner_lower_bound(trace, t, key)` without calling `inner_maximum(t->root)` or
+  stamping LRU bits on candidate leaves.
+- Materialized `trace` once at the end only for the traced overload when a live
+  leaf is found, and removed the unused `lower_bound_child()` and
+  `compare_prefix()` helpers.
+
+Benchmark (`-O3 -DNDEBUG -march=native`, `art::lower_bound()` before -> after,
+verified 100% key-for-key against `std::map::lower_bound`):
+- Random 16B hex no-trace hit: `N = 10` (`86.2 -> 32.8 ns`, 2.63x), `N = 200`
+  (`161.5 -> 40.4 ns`, 4.00x), `N = 1,000` (`204.9 -> 45.2 ns`, 4.53x),
+  `N = 10,000` (`283.9 -> 61.3 ns`, 4.63x, 2.15x faster than `std::map`),
+  `N = 100,000` (`354.9 -> 143.6 ns`, 2.47x, 3.07x faster than `std::map`).
+- Random 16B hex no-trace gap: `N = 1,000` (`218.5 -> 54.5 ns`, 4.01x),
+  `N = 10,000` (`309.4 -> 80.0 ns`, 3.87x, 1.77x faster than `std::map`),
+  `N = 100,000` (`400.9 -> 173.3 ns`, 2.31x, 2.97x faster than `std::map`).
+- Long URL (~50B) no-trace hit: `N = 1,000` (`373.7 -> 108.7 ns`, 3.44x),
+  `N = 100,000` (`579.2 -> 211.0 ns`, 2.75x, 2.17x faster than `std::map`).
+- Long URL (~50B) no-trace gap: `N = 1,000` (`387.6 -> 118.4 ns`, 3.27x),
+  `N = 100,000` (`661.6 -> 339.8 ns`, 1.95x, 1.57x faster than `std::map`).
+- Traced `lower_bound(trace, t, key)`: 1.3x–1.5x faster (remaining cost is
+  materializing `node_ptr`s into the caller's `trace_list`).
+
+Test: `scratchcontainertest` (ASan+UBSan), `ci/thread_safety.sh`, and the full
+278-test `ctest -L short` suite under ASan+UBSan with `BARCH_COMPRESSION=zstd`
+and `BARCH_USE_AFTER_FREE_CHECK=on` all passed (277/277 parallel + 1/1 solo
+`TestPackageLibrary`).

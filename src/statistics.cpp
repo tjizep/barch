@@ -199,6 +199,9 @@ namespace statistics::repl {
     alignas(Alignment) std::atomic<uint64_t> net_errors = 0;
 
 }
+namespace statistics::resp {
+    alignas(Alignment) std::atomic<uint64_t> parse_errors[err_count]{};
+}
 void statistics::reset_statistics() {
     // things that have happened - see the note in statistics.h for why the gauges are
     // not in this list
@@ -280,4 +283,7 @@ void statistics::reset_statistics() {
     repl::refused_connections = 0;
     repl::accept_errors = 0;
     repl::net_errors = 0;
+
+    for (size_t i = 0; i < resp::err_count; ++i)
+        resp::parse_errors[i].store(0, std::memory_order_relaxed);
 }

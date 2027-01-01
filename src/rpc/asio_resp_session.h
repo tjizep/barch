@@ -952,7 +952,23 @@ namespace barch {
                                 continue_reading();
                         }
 
-                    }catch (std::exception& e) {
+                    } catch (const redis::parse_error& e) {
+                        // Parser errors are counted in statistics::resp::parse_errors by
+                        // parse_error's constructor; reply and close without flooding
+                        // barch::err - TODO 1285.
+                        const auto at = stream.tellp();
+                        try {
+                            redis::rwrite(stream, error{std::string("Protocol error: ") + e.what()});
+                        } catch (...) {
+                            stream.truncate(at);
+                        }
+                        send(stream);
+                        when_sent([this, self]() {
+                            std::error_code ignored;
+                            socket_.lowest_layer().shutdown(asio::socket_base::shutdown_send, ignored);
+                            let_go.store(true, std::memory_order_release);
+                        });
+                    } catch (std::exception& e) {
                         /*
                          * A request that can't be parsed - an argument over
                          * redis_max_item_len, say - used to be logged and nothing

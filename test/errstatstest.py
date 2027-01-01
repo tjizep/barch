@@ -128,6 +128,48 @@ try:
     assert "oom_avoided_inserts" in stats()
     assert "request_errors" in info_errors()
 
+    # discrete RESP parser error counters - TODO 1285
+    def send_bad_resp(payload):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+        try:
+            s.sendall(payload)
+            return s.recv(256)
+        finally:
+            s.close()
+
+    before_errs = info_errors()
+    before_stats = stats()
+    before_repl = barch.repl_stats()
+    cases = [
+        (b"BADHDR\r\n", "resp_err_invalid_array_size"),
+        (b"*1\r\n$abc\r\n", "resp_err_invalid_bulk_size"),
+        (b"*1\r\n$-1\r\n", "resp_err_null_bulk_string"),
+        (b"*1\r\n$-3\r\n", "resp_err_negative_bulk_size"),
+        (b"*1\r\n$3\r\nabcXX", "resp_err_missing_crlf"),
+    ]
+    for payload, field in cases:
+        reply = send_bad_resp(payload)
+        assert b"Protocol error:" in reply, (field, reply)
+
+    # wait briefly for session close/stats visibility
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        after_errs = info_errors()
+        if after_errs["resp_parse_errors"] >= before_errs["resp_parse_errors"] + len(cases):
+            break
+        time.sleep(0.02)
+    after_errs = info_errors()
+    after_stats = stats()
+    after_repl = barch.repl_stats()
+    assert after_errs["resp_parse_errors"] == before_errs["resp_parse_errors"] + len(cases), after_errs
+    assert after_stats["resp_parse_errors"] == before_stats["resp_parse_errors"] + len(cases), after_stats
+    assert after_repl.resp_parse_errors == before_repl.resp_parse_errors + len(cases), after_repl.resp_parse_errors
+    assert after_errs["exceptions_raised"] >= before_errs["exceptions_raised"] + len(cases), after_errs
+    for _, field in cases:
+        assert after_errs[field] == before_errs[field] + 1, (field, after_errs)
+        assert after_stats[field] == before_stats[field] + 1, (field, after_stats)
+        assert getattr(after_repl, field) == getattr(before_repl, field) + 1, field
+
     print("complete error stats test")
 finally:
     try:

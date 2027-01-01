@@ -358,6 +358,45 @@ namespace statistics {
     }
 
     /**
+     * Discrete RESP request parser error counters - TODO 1285.
+     * Incremented by redis::parse_error's constructor instead of logging each
+     * malformed packet via barch::err. Reset by CONFIG RESETSTAT.
+     */
+    namespace resp {
+        enum parse_error_code : uint8_t {
+            err_invalid_array_size = 0,
+            err_invalid_bulk_size  = 1,
+            err_null_bulk_string   = 2,
+            err_negative_bulk_size = 3,
+            err_item_too_long      = 4,
+            err_missing_crlf       = 5,
+            err_bulk_size_mismatch = 6,
+            err_invalid_state      = 7,
+            err_count              = 8
+        };
+        extern std::atomic<uint64_t> parse_errors[err_count];
+        [[nodiscard]] inline uint64_t parse_errors_total() {
+            uint64_t sum = 0;
+            for (size_t i = 0; i < err_count; ++i)
+                sum += parse_errors[i].load(std::memory_order_relaxed);
+            return sum;
+        }
+        [[nodiscard]] inline const char* parse_error_name(size_t code) {
+            static constexpr const char* names[err_count] = {
+                "resp_err_invalid_array_size",
+                "resp_err_invalid_bulk_size",
+                "resp_err_null_bulk_string",
+                "resp_err_negative_bulk_size",
+                "resp_err_item_too_long",
+                "resp_err_missing_crlf",
+                "resp_err_bulk_size_mismatch",
+                "resp_err_invalid_state"
+            };
+            return code < err_count ? names[code] : "resp_err_unknown";
+        }
+    }
+
+    /**
      * zero the counters that count things that have happened, for CONFIG RESETSTAT.
      *
      * Only those. The gauges above are deliberately left alone, and the distinction is

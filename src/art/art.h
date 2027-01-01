@@ -97,6 +97,15 @@ struct art_repl_statistics {
     int64_t refused_connections{};
     int64_t accept_errors{};
     int64_t net_errors{};
+    int64_t resp_parse_errors{};
+    int64_t resp_err_invalid_array_size{};
+    int64_t resp_err_invalid_bulk_size{};
+    int64_t resp_err_null_bulk_string{};
+    int64_t resp_err_negative_bulk_size{};
+    int64_t resp_err_item_too_long{};
+    int64_t resp_err_missing_crlf{};
+    int64_t resp_err_bulk_size_mismatch{};
+    int64_t resp_err_invalid_state{};
 };
 
 namespace art {

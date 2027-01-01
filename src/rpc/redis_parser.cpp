@@ -80,7 +80,7 @@ namespace redis {
                 ++parameters_processed;
                 return true;
             }
-            throw_exception<std::domain_error>("Bulk string not terminated by CRLF");
+            throw missing_crlf_error("Bulk string not terminated by CRLF");
         } else if (rem >= 4) {
             // *2\r\n, $3\r\n, $16\r\n: CRLF sits in the first few bytes.
             ptrdiff_t maxc = rem < 14 ? rem - 1 : 13;
@@ -160,7 +160,7 @@ namespace redis {
         auto item = art::value_type{full_buffer.data() + buffer_start, 0};
         if(!buffer_get_valid_item(item)) {
             if (item.size > redis_max_item_len) {
-                throw_exception<std::domain_error>("item exceeds maximum length");
+                throw item_too_long_error("item exceeds maximum length");
             }
             return std::string_view{};
         }
@@ -170,7 +170,7 @@ namespace redis {
         auto item = art::value_type{full_buffer.data() + buffer_start, 0};
         if(!buffer_get_valid_item(item, hint)) {
             if (item.size > redis_max_item_len) {
-                throw_exception<std::domain_error>("item exceeds maximum length");
+                throw item_too_long_error("item exceeds maximum length");
             }
             return std::string_view{};
         }
@@ -382,12 +382,12 @@ namespace redis {
                         return empty;
                     }
                     if (!validate_array_size(arr_size_item)){
-                        throw_exception<std::domain_error>("invalid array size");
+                        throw invalid_array_size_error("invalid array size");
                     }
                     auto sv = std::string_view{arr_size_item.data()+1, arr_size_item.length()-3};
                     int32_t n = 0;
                     if (!parse_resp_int32(sv, n) || n < 0 || n > redis_max_array_len) {
-                        throw_exception<std::domain_error>("invalid array size");
+                        throw invalid_array_size_error("invalid array size");
                     }
                     if (n == 0) {
                         // empty multibulk request: skip so pipelined commands behind it still run
@@ -424,12 +424,12 @@ namespace redis {
                         return empty;
                     }
                     if (!validate_bstr_size(bstr_size_item)){
-                        throw_exception<std::domain_error>("invalid bulk string size");
+                        throw invalid_bulk_size_error("invalid bulk string size");
                     }
 
                     auto sv = std::string_view{bstr_size_item.data()+1, bstr_size_item.length()-3};
                     if (!parse_resp_int32(sv, bstr_size)) {
-                        throw_exception<std::domain_error>("invalid array size");
+                        throw invalid_bulk_size_error("invalid bulk string size");
                     }
 
                     if (bstr_size == -1) {
@@ -437,13 +437,13 @@ namespace redis {
                         // used to be replaced with the literal text "NULL", which
                         // quietly addressed the key of that name; refuse it
                         // instead. See TODO 449.
-                        throw_exception<std::domain_error>("null bulk string in a request");
+                        throw null_bulk_string_error("null bulk string in a request");
                     }
                     if (bstr_size < -1) {
-                        throw_exception<std::domain_error>("Bulk string size < -1");
+                        throw negative_bulk_size_error("Bulk string size < -1");
                     }
                     if (bstr_size > redis_max_item_len) {
-                        throw_exception<std::domain_error>("item exceeds maximum length");
+                        throw item_too_long_error("item exceeds maximum length");
                     }
                     state = state_bstr_size;
                 }
@@ -454,11 +454,11 @@ namespace redis {
                         return empty;
                     }
                     if (!validate_crlf(bstr_item)) {
-                        throw_exception<std::domain_error>("Bulk string not terminated by CRLF");
+                        throw missing_crlf_error("Bulk string not terminated by CRLF");
                     }
                     std::string_view bstr = std::string_view{bstr_item.data(),bstr_item.length()-2};
                     if (bstr.length() != (size_t)bstr_size) {
-                        throw_exception<std::domain_error>("Bulk string size does not match");
+                        throw bulk_size_mismatch_error("Bulk string size does not match");
                     }
                     *(char*)(bstr.data()+bstr.size()) = 0x00;
                     auto off = (uint32_t)(bstr.data() - full_buffer.data());
@@ -469,7 +469,7 @@ namespace redis {
                 }
                     break;
                 default:
-                    throw_exception<std::domain_error>("Bulk string not terminated by CRLF");
+                    throw invalid_state_error("invalid parser state");
             }
         }
         return empty;

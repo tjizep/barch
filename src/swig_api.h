@@ -55,6 +55,15 @@ struct repl_statistics {
     long long refused_connections{};
     long long accept_errors{};
     long long net_errors{};
+    long long resp_parse_errors{};
+    long long resp_err_invalid_array_size{};
+    long long resp_err_invalid_bulk_size{};
+    long long resp_err_null_bulk_string{};
+    long long resp_err_negative_bulk_size{};
+    long long resp_err_item_too_long{};
+    long long resp_err_missing_crlf{};
+    long long resp_err_bulk_size_mismatch{};
+    long long resp_err_invalid_state{};
 };
 struct ops_statistics {
     ops_statistics(){}

@@ -10,10 +10,12 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <type_traits>
 #include "variable.h"
 #include "ioutil.h"
 #include "sastam.h"
+#include "statistics.h"
 
 namespace redis {
     // views into the recv buffer for the request being run. they are only
@@ -25,6 +27,40 @@ namespace redis {
     };
     typedef std::function<size_t (char* buf,size_t bytes)> reader_t;
     static char CRLF[2] = {'\r','\n'};
+
+    /**
+     * Common base for RESP request parser errors - TODO 1285.
+     * Inherits std::domain_error so existing catch sites and wire replies keep
+     * working; counts each error by code and bumps exceptions_raised without
+     * writing to barch::err.
+     */
+    class parse_error : public std::domain_error {
+    public:
+        const statistics::resp::parse_error_code code;
+        parse_error(statistics::resp::parse_error_code c, const char* msg)
+            : std::domain_error(msg), code(c) {
+            ++statistics::exceptions_raised;
+            if (static_cast<size_t>(c) < statistics::resp::err_count) {
+                statistics::resp::parse_errors[static_cast<size_t>(c)]
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    template<statistics::resp::parse_error_code Code>
+    class numbered_parse_error : public parse_error {
+    public:
+        explicit numbered_parse_error(const char* msg) : parse_error(Code, msg) {}
+    };
+
+    using invalid_array_size_error = numbered_parse_error<statistics::resp::err_invalid_array_size>;
+    using invalid_bulk_size_error  = numbered_parse_error<statistics::resp::err_invalid_bulk_size>;
+    using null_bulk_string_error   = numbered_parse_error<statistics::resp::err_null_bulk_string>;
+    using negative_bulk_size_error = numbered_parse_error<statistics::resp::err_negative_bulk_size>;
+    using item_too_long_error      = numbered_parse_error<statistics::resp::err_item_too_long>;
+    using missing_crlf_error       = numbered_parse_error<statistics::resp::err_missing_crlf>;
+    using bulk_size_mismatch_error = numbered_parse_error<statistics::resp::err_bulk_size_mismatch>;
+    using invalid_state_error      = numbered_parse_error<statistics::resp::err_invalid_state>;
 
     class redis_parser {
     private:

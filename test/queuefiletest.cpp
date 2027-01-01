@@ -776,6 +776,33 @@ int main() {
         check(all_of(q) == texts{c, d, e, f, g}, "a reopen gives back C to E as well");
     }
 
+    std::printf("failed open on a truncated header does not leak fds - TODO 1284\n");
+    {
+        ::unlink(path.c_str());
+        int wfd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (wfd >= 0) {
+            const uint8_t ten[10]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+            if (::write(wfd, ten, sizeof(ten)) != (ssize_t) sizeof(ten))
+                std::perror("write");
+            ::close(wfd);
+        }
+        int probe_before = ::open(path.c_str(), O_RDONLY);
+        if (probe_before >= 0) ::close(probe_before);
+        std::string why;
+        bool all_refused = true;
+        for (int i = 0; i < 200; ++i) {
+            if (!refuses(path, why)) {
+                all_refused = false;
+                break;
+            }
+        }
+        int probe_after = ::open(path.c_str(), O_RDONLY);
+        if (probe_after >= 0) ::close(probe_after);
+        check(all_refused, "10-byte truncated file is refused every time");
+        check(probe_before >= 0 && probe_after == probe_before,
+              "descriptor number did not drift after 200 failed opens");
+    }
+
     ::unlink(path.c_str());
     std::printf("\n%s\n", failures == 0 ? "all queue_file checks pass"
                                         : "FAILURES: see above");

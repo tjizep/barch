@@ -62,6 +62,49 @@ int main() {
     check(refused("*4\r\n$4\r\nZADD\r\n$1\r\nz\r\n$-1\r\n$1\r\nm\r\n"),
           "a null bulk among good arguments is refused");
 
+    // Discrete numbered parser exceptions and statistics counters - TODO 1285
+    statistics::reset_statistics();
+    auto expect_err = [&](const char* wire, statistics::resp::parse_error_code want, const char* label) {
+        const uint64_t before_code = statistics::resp::parse_errors[want].load();
+        const uint64_t before_exc = statistics::exceptions_raised.load();
+        redis::redis_parser parser;
+        bool caught = false;
+        try {
+            parser.add_data(wire, std::strlen(wire));
+            parser.read_new_request();
+        } catch (const redis::parse_error& e) {
+            caught = (e.code == want);
+        }
+        check(caught, label);
+        check(statistics::resp::parse_errors[want].load() == before_code + 1,
+              (std::string(label) + " increments per-code counter").c_str());
+        check(statistics::exceptions_raised.load() == before_exc + 1,
+              (std::string(label) + " increments exceptions_raised").c_str());
+    };
+
+    expect_err("BOGUS\r\n", statistics::resp::err_invalid_array_size,
+               "invalid array header throws err_invalid_array_size");
+    expect_err("*-5\r\n", statistics::resp::err_invalid_array_size,
+               "negative array size throws err_invalid_array_size");
+    expect_err("*1\r\nNOTBULK\r\n", statistics::resp::err_invalid_bulk_size,
+               "invalid bulk header throws err_invalid_bulk_size");
+    expect_err("*1\r\n$abc\r\n", statistics::resp::err_invalid_bulk_size,
+               "non-numeric bulk size throws err_invalid_bulk_size");
+    expect_err("*1\r\n$-1\r\n", statistics::resp::err_null_bulk_string,
+               "null bulk throws err_null_bulk_string");
+    expect_err("*1\r\n$-5\r\n", statistics::resp::err_negative_bulk_size,
+               "bulk size < -1 throws err_negative_bulk_size");
+    expect_err("*1\r\n$99999999\r\n", statistics::resp::err_item_too_long,
+               "oversized bulk length throws err_item_too_long");
+    expect_err("*1\r\n$3\r\nabcXX", statistics::resp::err_missing_crlf,
+               "missing bulk CRLF throws err_missing_crlf");
+    check(statistics::resp::parse_errors_total() == 8,
+          "parse_errors_total sums all discrete parser error counters");
+
+    statistics::reset_statistics();
+    check(statistics::resp::parse_errors_total() == 0,
+          "reset_statistics zeroes all RESP parser error counters");
+
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

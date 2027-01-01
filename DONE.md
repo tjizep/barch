@@ -55557,3 +55557,69 @@ No bugs surfaced in any 8-byte or 4->8 expansion path.
 Test: `TestArtPtr8` passed in Release mode via `ctest` (0.07s) and under
 ASan+UBSan with `BARCH_USE_AFTER_FREE_CHECK=on` (0 failures, `-Wall -Wextra`
 clean); `ci/thread_safety.sh` passed.
+
+
+## 1228. Fix file descriptor leak in queue_file constructor [01-01-2027]
+
+TODO 1284. Scheduled Fuzz CI (`53128166684`) failed `fuzz_queue_file` at
+iteration 917,653 with `Too many open files`. `queue_file::queue_file()` in
+`src/queue_file.cpp` called `::open()`, then read the 32-byte header with
+`read_at(0, buffer, 32)`. When the file was shorter than 32 bytes, `read_at()`
+threw before `queue_file` finished constructing, so `~queue_file()` never ran
+and `fd` stayed open.
+
+Changed:
+- `src/queue_file.cpp`: added a constructor-local RAII `fd_guard` right after
+  `::open()` and disarmed it at the end of `queue_file::queue_file()`. Removed
+  the redundant manual `::close(fd)` calls before throws inside the
+  constructor so every exception path closes `fd` once.
+- `test/queuefiletest.cpp`: added a 200-iteration regression check that opens a
+  10-byte truncated file, confirms every attempt throws, and verifies the next
+  allocated file descriptor does not drift (`probe_after == probe_before`).
+
+Test: `queuefiletest` passed in Release and ASan+UBSan builds with zero
+warnings; standalone `fuzz_queue_file` built with `-Wall -Wextra` and replayed
+cleanly over its corpus.
+
+
+## 1229. Numbered RESP parser exceptions and per-code statistics [01-01-2027]
+
+TODO 1285. `redis_parser` called `throw_exception<std::domain_error>(...)`,
+which logged `barch::err({"exception", ...})` on every malformed input. In
+Fuzz CI (`53128166684`), 593,208 of 605,533 log lines came from
+`fuzz_resp_request`, and `asio_resp_session.h` logged `barch::err` again on
+protocol errors from clients.
+
+Changed:
+- `src/statistics.h`, `src/statistics.cpp`: added `statistics::resp` with
+  `parse_error_code` (8 discrete codes: `err_invalid_array_size`,
+  `err_invalid_bulk_size`, `err_null_bulk_string`, `err_negative_bulk_size`,
+  `err_item_too_long`, `err_missing_crlf`, `err_bulk_size_mismatch`,
+  `err_invalid_state`), `std::atomic<uint64_t> parse_errors[err_count]`,
+  `parse_errors_total()`, and `parse_error_name()`. Zeroed all 8 counters in
+  `statistics::reset_statistics()`.
+- `src/rpc/redis_parser.h`: added `redis::parse_error : public std::domain_error`
+  whose constructor increments `statistics::exceptions_raised` and
+  `statistics::resp::parse_errors[code]` without logging to `barch::err`, plus
+  `redis::numbered_parse_error<Code>` and 8 named exception aliases.
+- `src/rpc/redis_parser.cpp`: replaced all 13 `throw_exception<std::domain_error>`
+  sites with the matching discrete `redis::*_error` types. Also fixed the
+  non-numeric bulk-size throw (formerly mislabeled `"invalid array size"`) to
+  throw `invalid_bulk_size_error("invalid bulk string size")` and the `default:`
+  state throw to `invalid_state_error("invalid parser state")`.
+- `src/rpc/asio_resp_session.h`: caught `const redis::parse_error&` before
+  `std::exception&` in the read handler so malformed RESP still replies
+  `-Protocol error: <what>` and half-closes without calling `barch::err`.
+- `src/info_api.cpp`, `src/art/art.h`, `src/shard.cpp`, `src/swig_api.h`,
+  `src/swig_api.cpp`: exported `resp_parse_errors` and all 8 `resp_err_*`
+  counters in `INFO errors`, `STATS`, `art_repl_statistics`, and SWIG
+  `repl_statistics` (`barch.repl_stats()`).
+- `test/respnulltest.cpp`, `test/errstatstest.py`: added unit tests for each
+  discrete parser error code, counter increments, `exceptions_raised`,
+  `reset_statistics()`, and live TCP malformed-RESP verification across
+  `INFO ERRORS`, `STATS`, and `barch.repl_stats()`.
+
+Test: `respnulltest`, `resppipelinetest`, standalone `fuzz_resp_request`
+(zero `barch::err` output), `test/errstatstest.py` (Release and ASan+UBSan,
+zero `barch::err` lines for the 5 malformed RESP payloads), and
+`ci/thread_safety.sh` all passed.

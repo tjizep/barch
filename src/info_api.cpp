@@ -618,7 +618,12 @@ int INFO(caller& call, const arg_t& argv) {
         "accept_errors:"+tos(statistics::repl::accept_errors.load())+"\n"
         "net_errors:"+tos(statistics::repl::net_errors.load())+"\n"
         "request_errors:"+tos(statistics::repl::request_errors.load())+"\n"
+        "resp_parse_errors:"+tos(statistics::resp::parse_errors_total())+"\n"
         "exceptions_raised:"+tos(as.exceptions_raised)+"\n";
+        for (size_t i = 0; i < statistics::resp::err_count; ++i) {
+            response += std::string(statistics::resp::parse_error_name(i)) + ":"
+                      + tos(statistics::resp::parse_errors[i].load(std::memory_order_relaxed)) + "\n";
+        }
         call.push_vt(response);
         return 0;
     }
@@ -702,6 +707,11 @@ int STATS(caller& call, const arg_t& argv) {
     call.push_values({"net_errors", statistics::repl::net_errors.load()});
     call.push_values({"refused_connections", statistics::repl::refused_connections.load()});
     call.push_values({"request_errors", statistics::repl::request_errors.load()});
+    call.push_values({"resp_parse_errors", statistics::resp::parse_errors_total()});
+    for (size_t i = 0; i < statistics::resp::err_count; ++i) {
+        call.push_values({statistics::resp::parse_error_name(i),
+                          statistics::resp::parse_errors[i].load(std::memory_order_relaxed)});
+    }
     // writes a replica never got: dropped when it fell behind, and every one after
     // until it's PUBLISHed again - TODO 573
     call.push_values({"instructions_failed", statistics::repl::instructions_failed.load()});

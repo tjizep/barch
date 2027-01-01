@@ -187,6 +187,15 @@ art_repl_statistics barch::get_repl_statistics(){
     rs.refused_connections = (int64_t) statistics::repl::refused_connections;
     rs.accept_errors = (int64_t) statistics::repl::accept_errors;
     rs.net_errors = (int64_t) statistics::repl::net_errors;
+    rs.resp_parse_errors = (int64_t) statistics::resp::parse_errors_total();
+    rs.resp_err_invalid_array_size = (int64_t) statistics::resp::parse_errors[statistics::resp::err_invalid_array_size].load(std::memory_order_relaxed);
+    rs.resp_err_invalid_bulk_size = (int64_t) statistics::resp::parse_errors[statistics::resp::err_invalid_bulk_size].load(std::memory_order_relaxed);
+    rs.resp_err_null_bulk_string = (int64_t) statistics::resp::parse_errors[statistics::resp::err_null_bulk_string].load(std::memory_order_relaxed);
+    rs.resp_err_negative_bulk_size = (int64_t) statistics::resp::parse_errors[statistics::resp::err_negative_bulk_size].load(std::memory_order_relaxed);
+    rs.resp_err_item_too_long = (int64_t) statistics::resp::parse_errors[statistics::resp::err_item_too_long].load(std::memory_order_relaxed);
+    rs.resp_err_missing_crlf = (int64_t) statistics::resp::parse_errors[statistics::resp::err_missing_crlf].load(std::memory_order_relaxed);
+    rs.resp_err_bulk_size_mismatch = (int64_t) statistics::resp::parse_errors[statistics::resp::err_bulk_size_mismatch].load(std::memory_order_relaxed);
+    rs.resp_err_invalid_state = (int64_t) statistics::resp::parse_errors[statistics::resp::err_invalid_state].load(std::memory_order_relaxed);
     return rs;
 }
 #include "ioutil.h"

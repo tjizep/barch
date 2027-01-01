@@ -116,6 +116,19 @@ namespace barch {
         if (fd < 0)
             qf_fail("could not open the queue file", path);
 
+        // Close fd if any validation or header read throws before the constructor
+        // completes (~queue_file does not run on a thrown constructor) - TODO 1284.
+        struct fd_guard {
+            int& handle;
+            bool armed = true;
+            ~fd_guard() {
+                if (armed && handle >= 0) {
+                    ::close(handle);
+                    handle = -1;
+                }
+            }
+        } guard{fd};
+
         uint8_t buffer[32]{};
         read_at(0, buffer, 32);
 
@@ -126,8 +139,6 @@ namespace barch {
             header_length = 32;
             const uint32_t version = qf_get_u32(buffer) & 0x7FFFFFFFu;
             if (version != 1) {
-                ::close(fd);
-                fd = -1;
                 qf_fail_plain("cannot read queue file version " + std::to_string(version)
                            + " [" + path + "]: only version 1 and legacy are understood");
             }
@@ -151,21 +162,15 @@ namespace barch {
          */
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
-            ::close(fd);
-            fd = -1;
             qf_fail("could not stat the queue file", path);
         }
         if (file_length > (uint64_t) st.st_size) {
             const auto actual = std::to_string((uint64_t) st.st_size);
-            ::close(fd);
-            fd = -1;
             qf_fail_plain("queue file is truncated [" + path + "]: header says "
                        + std::to_string(file_length) + " bytes, the file is " + actual);
         }
         if (file_length <= header_length) {
             const auto claimed = std::to_string(file_length);
-            ::close(fd);
-            fd = -1;
             qf_fail_plain("queue file is corrupt [" + path + "]: the length in its header ("
                        + claimed + ") is not larger than the header");
         }
@@ -174,8 +179,6 @@ namespace barch {
         // (file_length - position) in ring_read() - TODO 1083.
         if ((first_offset != 0 && (first_offset < header_length || first_offset >= file_length))
             || (last_offset != 0 && (last_offset < header_length || last_offset >= file_length))) {
-            ::close(fd);
-            fd = -1;
             qf_fail_plain("queue file is corrupt [" + path + "]: element offset outside ring");
         }
 
@@ -194,6 +197,7 @@ namespace barch {
                 damaged_reason = e.what();
             last = element{last_offset, 0};
         }
+        guard.armed = false;
     }
 
     void queue_file::check_framed() const {

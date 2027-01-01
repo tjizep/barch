@@ -578,6 +578,15 @@ repl_statistics repl_stats() {
     r.refused_connections = ar.refused_connections;
     r.accept_errors = ar.accept_errors;
     r.net_errors = ar.net_errors;
+    r.resp_parse_errors = ar.resp_parse_errors;
+    r.resp_err_invalid_array_size = ar.resp_err_invalid_array_size;
+    r.resp_err_invalid_bulk_size = ar.resp_err_invalid_bulk_size;
+    r.resp_err_null_bulk_string = ar.resp_err_null_bulk_string;
+    r.resp_err_negative_bulk_size = ar.resp_err_negative_bulk_size;
+    r.resp_err_item_too_long = ar.resp_err_item_too_long;
+    r.resp_err_missing_crlf = ar.resp_err_missing_crlf;
+    r.resp_err_bulk_size_mismatch = ar.resp_err_bulk_size_mismatch;
+    r.resp_err_invalid_state = ar.resp_err_invalid_state;
     r.barch_requests = ar.barch_requests;
     return r;
 }

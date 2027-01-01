@@ -55512,3 +55512,48 @@ and `lrurecencytest.py` (3/3 Release + 1/1 ASan+UBSan, every run reporting
 ctest suites (`TestRangeBalance`, `TestEviction`, `TestScanPage`,
 `TestDefragTomb`, `TestVolatileEvict`, `TestAllocatorAudit`, `TestArtAudit`)
 passed with `BARCH_COMPRESSION=zstd` and `BARCH_USE_AFTER_FREE_CHECK=on`.
+
+
+## 1227. Add TestArtPtr8 for ART 4-byte -> 8-byte pointer expansion and 8-byte operations [01-01-2027]
+
+TODO 1283. No existing test exceeded `INT32_MAX` logical addresses, so the
+8-byte (`uintptr_t`) ART node paths and live 4-byte -> 8-byte
+`expand_pointers()` transitions were never exercised in CI.
+
+Changed:
+- `src/art/nodes.h`, `src/art/node_impl.cpp`: added `art::ptr4_max_address`
+  (atomic `uint64_t`, defaulting to `INT32_MAX`) and `art::ptr4_limit()`.
+- `src/art/node_content.h`: routed `node_array::ok()` through
+  `art::ptr4_limit()`, and added matching `>= art::ptr4_limit()` abort guards
+  to `encoded_element::set_leaf()` and `encoded_element::set_node()` for 4-byte
+  slots so any missed `expand_pointers()` fails immediately even when the
+  threshold is lowered.
+- `src/art/art.cpp`: routed `direct_alloc_node4_two_leaves()`,
+  `direct_try_add_leaf()`, and `direct_try_set_child()` through
+  `art::ptr4_limit()`.
+- `test/artptr8test.cpp`, `CMakeLists.txt`: added `artptr8test` / `TestArtPtr8`
+  (labeled `short`), testing three lowered-threshold regimes against a
+  `std::map` oracle plus mixed-shard persistence:
+  1. `mixed_4k` (`page1_base + 4096`): mixed 4-byte + 8-byte nodes, then live
+     4->8 upgrades during out-of-place updates.
+  2. `mixed_16k` (`page1_base + 16384`): all four node types (`node_4`,
+     `node_16`, `node_48`, `node_256`) created as both 4-byte and 8-byte, then
+     upgraded live (`130->5` n4, `1->0` n16, `1->0` n48, `2->0` n256) during
+     updates.
+  3. `pure_8b` (`0`): 100% 8-byte nodes across all four node types from the
+     first key.
+  4. `save/reload`: saves a mixed 4-byte + 8-byte shard and verifies reloaded
+     4-byte/8-byte node counts and oracle equivalence.
+  Each regime verifies tree audits (pointer sizes, child bounds, occupants,
+  descendants), `insert`, `insert_no_replace`, in-place and out-of-place
+  replace, prefix splits beyond `max_prefix_llength`, `search`, `update`,
+  traced and no-trace `lower_bound`, `minimum`/`maximum`, `each_leaf`,
+  `raw_iterator` (`next`, `last`, `previous`, `skip`, `fast_distance`,
+  `distance`), staged shrink (`256->48->16->4`), re-insert, and full erase down
+  to an empty tree.
+
+No bugs surfaced in any 8-byte or 4->8 expansion path.
+
+Test: `TestArtPtr8` passed in Release mode via `ctest` (0.07s) and under
+ASan+UBSan with `BARCH_USE_AFTER_FREE_CHECK=on` (0 failures, `-Wall -Wextra`
+clean); `ci/thread_safety.sh` passed.

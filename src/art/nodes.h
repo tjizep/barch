@@ -24,6 +24,13 @@ namespace art {
         return std::numeric_limits<I>::min();
     }
     extern void set_leaf_lru(art::leaf * l);
+    // Exclusive upper bound for logical addresses stored in 4-byte ART node slots.
+    // Defaults to INT32_MAX; tests may lower it to exercise 4->8 pointer expansion
+    // without allocating >2 GiB of arenas - TODO 1283.
+    extern std::atomic<uint64_t> ptr4_max_address;
+    [[nodiscard]] inline uint64_t ptr4_limit() {
+        return ptr4_max_address.load(std::memory_order_relaxed);
+    }
     enum key_types {
         tinteger = 1u,
         tdouble = 2u,

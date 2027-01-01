@@ -1792,7 +1792,7 @@ static inline uint64_t direct_alloc_node4_typed(art::tree *t, uint64_t l1_addr, 
 static inline uint64_t direct_alloc_node4_two_leaves(art::tree *t, uint64_t l1_addr, uint8_t k1,
                                                      uint64_t l2_addr, uint8_t k2,
                                                      unsigned lcp, const uint8_t *prefix_src) {
-    constexpr uint64_t max32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    const uint64_t max32 = art::ptr4_limit();
     if (l1_addr < max32 && l2_addr < max32) {
         return direct_alloc_node4_typed<int32_t>(t, l1_addr, k1, l2_addr, k2, lcp, prefix_src);
     }
@@ -1874,7 +1874,7 @@ static inline bool direct_try_add_leaf(art::tree *t, uint64_t node_addr, uint8_t
     auto *raw = t->get_nodes().modify<uint8_t>(logical_address{node_addr, t});
     auto *d = reinterpret_cast<art::node_data *>(raw);
     if (d->pointer_size == 4) {
-        if (leaf_addr >= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        if (leaf_addr >= art::ptr4_limit())
             return false;
         return direct_try_add_leaf_typed<int32_t>(t, raw, d->type, c, leaf_addr);
     }
@@ -1930,7 +1930,7 @@ static inline bool direct_try_set_child(art::tree *t, uint64_t parent_addr, unsi
     auto *raw = t->get_nodes().modify<uint8_t>(logical_address{parent_addr, t});
     auto *d = reinterpret_cast<art::node_data *>(raw);
     if (d->pointer_size == 4) {
-        if (child_addr >= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        if (child_addr >= art::ptr4_limit())
             return false;
         direct_set_child_typed<int32_t>(raw, d->type, pos, child_addr, child_is_leaf, desc_delta);
         return true;

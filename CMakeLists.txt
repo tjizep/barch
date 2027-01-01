@@ -1962,6 +1962,18 @@ else()
             if (TARGET barch)
                 add_dependencies(barch scratchcontainertest)
             endif ()
+
+            # ART 4-byte -> 8-byte pointer expansion and mixed/pure 8-byte operations - TODO 1283
+            add_executable(artptr8test test/artptr8test.cpp)
+            target_include_directories(artptr8test PRIVATE src)
+            target_link_libraries(artptr8test PRIVATE lbarch fmt::fmt)
+            add_test(NAME TestArtPtr8
+                    COMMAND ${SANITIZER_RUN} $<TARGET_FILE:artptr8test>
+                    WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+            set_tests_properties(TestArtPtr8 PROPERTIES LABELS "short")
+            if (TARGET barch)
+                add_dependencies(barch artptr8test)
+            endif ()
         endif ()
 
         # getBufferAt makes its buffer inside the store's callback - TODO 961. Links

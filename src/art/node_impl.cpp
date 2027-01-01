@@ -42,6 +42,7 @@ namespace art {
     //
 
     std::atomic<bool> container_keys_seen{false};
+    std::atomic<uint64_t> ptr4_max_address{static_cast<uint64_t>(std::numeric_limits<int32_t>::max())};
 
     node_ptr make_leaf(alloc_pair& alloc, value_type key, value_type v, key_options options) {
         return make_leaf(alloc, key, v, options.get_expiry(), options.is_volatile(), options.is_compressed());

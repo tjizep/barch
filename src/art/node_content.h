@@ -80,10 +80,18 @@ namespace art {
             if (!IsLeaf) {
                 abort();
             }
-            if (ptr.address() > std::numeric_limits<EncodingType>::max()) {
+            if (ptr.null()) {
+                value = 0;
+                return;
+            }
+            if constexpr (sizeof(EncodingType) == 4) {
+                if (ptr.address() >= art::ptr4_limit()) {
+                    abort_with("invalid address");
+                }
+            } else if (ptr.address() > std::numeric_limits<EncodingType>::max()) {
                 abort_with("invalid address");
             }
-            value = ptr.null() ? 0 : ptr.address();
+            value = ptr.address();
         }
 
         [[nodiscard]] node_ptr get_leaf(alloc_pair& alloc) const {
@@ -101,9 +109,12 @@ namespace art {
                 value = 0;
                 return;
             }
-            if (sizeof(EncodingType) == sizeof(uintptr_t)) {
+            if constexpr (sizeof(EncodingType) == sizeof(uintptr_t)) {
                 value = ptr->get_address().address();
                 return;
+            }
+            if (ptr->get_address().address() >= art::ptr4_limit()) {
+                abort_with("invalid node address");
             }
             value = (ptr->get_address().address() - base);
         }
@@ -176,6 +187,10 @@ namespace art {
         }
 
         [[nodiscard]] bool ok(const node_ptr &n) const {
+            if (n.null()) return true;
+            if constexpr (sizeof(EncodedType) == 4) {
+                return n.logical.address() < art::ptr4_limit();
+            }
             return n.logical.address() < std::numeric_limits<EncodedType>::max();
             //return art::ok<EncodedType>(n.logical.address(),get_offset());
         }

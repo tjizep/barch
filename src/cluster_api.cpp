@@ -30,6 +30,7 @@
 #include <iterator>
 #include <cstdio>
 #include <cstring>
+#include <charconv>
 #include <chrono>
 #include <thread>
 #include <set>
@@ -224,11 +225,10 @@ extern "C" {
                 return call.push_ll((int64_t) session->after[args[1]]);
             if (sub == "AFTER" && args.size() == 3) {
                 uint64_t at = 0;
-                try {
-                    at = std::stoull(args[2]);
-                } catch (...) {
+                const auto& s = args[2];
+                const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), at);
+                if (ec != std::errc{} || end != s.data() + s.size())
                     return call.push_error("ERR the index is a number");
-                }
                 auto& seen = session->after[args[1]];
                 if (at > seen) seen = at;
                 return call.push_simple("OK");

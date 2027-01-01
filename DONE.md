@@ -55623,3 +55623,138 @@ Test: `respnulltest`, `resppipelinetest`, standalone `fuzz_resp_request`
 (zero `barch::err` output), `test/errstatstest.py` (Release and ASan+UBSan,
 zero `barch::err` lines for the 5 malformed RESP payloads), and
 `ci/thread_safety.sh` all passed.
+
+
+## 1230. Cluster & Raft audit Phase 1: group_store, raft_group, entry_words, and hooks [01-01-2027]
+
+TODO 1286. Fixed storage durability races, resource leaks, shutdown stalls,
+and input validation gaps found in Phase 1 of the Cluster & Raft audit.
+
+Changed:
+- `src/cluster/group_store.h`, `src/cluster/group_store.cpp`:
+  - Split `compact()` and `compact_async()` via `compact_impl(idx, from_async)`
+    so an async local-snapshot compaction cannot clear a pending `install_next()`
+    armed for an incoming leader snapshot.
+  - Guarded `save_snapshot()` against overwriting a newer snapshot already on
+    disk when an async local snapshot finishes late.
+  - Fixed `flush()` to call `sync_or_die()` when `background && durable < tail`
+    even if `sync_loop()` already cleared `unsynced = false` before `fdatasync(d)`
+    finished, and saved `errno` immediately after `::dup(fd)` in `sync_loop()`.
+  - Fixed `open_file()` FD leaks on throw with a local `fd_guard`, replaced the
+    unchecked `std::ifstream` + `ostringstream` double-copy with direct `::fstat`
+    + `::read` on `fd`, and added `EINTR`-safe `write_all()` for `magic` writes.
+  - Added `metadata_bytes()` to `maybe_rewrite()` so large `xstate_bytes`
+    (> 4 MiB) does not trigger a rewrite on every compaction, and replaced
+    `strcmp(why, "appending entries")` in `sync_or_die()` with an explicit `bool`.
+- `src/cluster/raft_group.cpp`:
+  - Checked `opt.secret.empty()` before opening/writing `group_<n>.raft` in
+    `start()`, cleaned up `store`/`smgr`/`notice` on `launcher.init()` failure,
+    and let `stop()` release `store`/`smgr`/`hooks` even if `server` is null.
+  - Checked `refusing` in `confirm_leader()` and notified `marks->acks` in
+    `stop()` so ReadIndex waiters exit immediately instead of waiting out
+    `client_timeout_ms`.
+- `src/cluster/entry_words.cpp`: required `id > 0`, no trailing comma, and no
+  extra tokens in `parse_handoff()`; switched `read_batches()` numeric parsing
+  from `std::stoull` to `whole_number()` and validated `open` is `"0"` or `"1"`;
+  guarded `at > in.size()` in `get_str()`; avoided duplicate `get_u32()` in
+  `read_strings()`.
+- `src/cluster_api.cpp`: parsed `CLUSTER AFTER` strictly with `std::from_chars`
+  so negative numbers cannot wrap to `UINT64_MAX`.
+- `src/cluster_hooks.cpp`: updated `*committed` per committed chunk in
+  `commit_gathered()`'s cross-group/forwarded chunk loop so
+  `staged::commit_replicated()` knows earlier chunks landed if a later chunk fails.
+- `test/groupstoretest.cpp`, `test/raftgrouptest.cpp`: added regression checks
+  for `compact_async` + `install_next`, older `save_snapshot`, `flush()` mid-sync,
+  large-`xstate` rewrite stability, failed-open FD leaks, and no-secret log creation.
+
+Test: `groupstoretest`, `raftgrouptest`, standalone `fuzz_raft_entry` over its
+corpus, and `ci/thread_safety.sh` all passed under ASan+UBSan with zero warnings.
+
+
+## 1231. Cluster & Raft audit Phase 2: deadlocks, tx isolation, and replay safety [01-01-2027]
+
+TODO 1287. Fixed commit-thread deadlocks, transaction isolation holes, and
+logged-command replay bugs in `src/cluster/cluster.cpp`.
+
+Changed:
+- `src/cluster/cluster.cpp`:
+  - Fixed `tx_space_pending_locked()` calling `ks_undecorate()` on already
+    canonical space names (which stripped the last character of every named
+    space and disabled TODO 1200 log-command blocking on named spaces).
+  - Extended `commit_entry()` pending-tx intent checks to `entry_version_xbatch`
+    (decoding records from index 2 and filtering to this group's spaces and
+    shards).
+  - Filtered `apply_x()` records by `this->spaces` (including `clear` records)
+    and switched closed `xbatch` pruning from `uint64_t` wall clock (`now_ms()`)
+    to `steady_clock` (`closed_at`) to prevent clock-skew underflow.
+  - Fixed `machine::commit()` to strip `space:` prefixes before checking
+    `replaced_on_leader()`, read `g.live.load()` instead of `g.rg()` during
+    startup replay, also check pre-split `"raft.ran"` when split so pre-split
+    logged commands do not re-run on restart, and dropped the shadowed
+    `repl::applying`.
+  - Guarded `copy_replaced()` against polling this node's own `CLUSTER APPLIED`
+    if it becomes leader while waiting.
+  - Added `group_command_guard` (marking affected shards via `command_begin()` /
+    `command_end()` in ascending shard order) in `commit_tx()` for `tx_prepare`
+    and `tx_commit`, in `commit_xbatch()`, and in `CLUSTER XCOMMAND` to prevent
+    commit-thread vs `writer_applied` shard-latch deadlocks.
+  - Resolved keyspaces before locking `tx_gate` in `apply_tx(tx_commit)` and
+    switched to 3-arg `repl::apply_one(ks, r, why)` plus pre-resolved `spread_ks`
+    in `note_spread()` / `count_partial()` to preserve `ksp().lock -> tx_gate`.
+  - Remembered expired multi-group spread IDs in `expired_spreads` (1 h TTL) so
+    a lagging group's late commit cannot re-block reads for another 60 s, and
+    dropped the dead branch in `forget_spreads_of()`.
+  - Updated `group_rt::~group_rt()` to call `stop()`, and clamped `rec_end` in
+    `commit_tx()` against `3 + nrec` overflow.
+
+Test: ASan+UBSan `barchd` built cleanly, `ci/thread_safety.sh` passed, and
+`clustertxtest.py`, `clustertxsplittest.py`, `clustertxwaittest.py`,
+`clusterxbatchtest.py`, and `clustersplitwholetest.py` all passed.
+
+
+## 1232. Cluster & Raft audit Phase 3: splits, rebuilds, auth, validation, and denoising [01-01-2027]
+
+TODO 1288. Fixed split, rebuild, handoff, auth, partial-failure, and parsing
+bugs in `src/cluster/cluster.cpp` and cleaned up duplicated/unannotated code.
+
+Changed:
+- `src/cluster/cluster.cpp`:
+  - Fixed `rebuild()` sole-voter + learner livelock by checking
+    `r->voters().size() <= 1` instead of `r->members().size() <= 1`.
+  - Replaced duplicated `node:*:space:<label>` scans in `open_spaces()` and
+    `rebuild()` with `heartbeat_leader()` (picks highest `term`, then highest
+    `applied`, skipping self); `rebuild()` now queries live peers' `ROUTES`
+    (highest epoch) first before falling back to heartbeats.
+  - Fixed TOCTOU null-deref in `split()` by holding `auto r = g ? g->rg() : nullptr`.
+  - Fixed `hand_off()` not to unfence past `to.load()` on refusal or pending tx.
+  - Fixed `process_handoffs()` so learners start split-born groups in `join`
+    mode instead of with `initial_members` excluding themselves, and stale
+    handoffs referencing a removed voter time out after 10 s so `open_spaces()`
+    can join the group cleanly.
+  - Guarded `claim_spaces()` with `me == 0` check, `try_to_lock` on `admin`,
+    and `top` scan over `groups` to prevent `creator = 0` during `INIT` and
+    group-number collisions with `split()`.
+  - Added `cluster_secret` HMAC authentication (`"handoff"`) and strict
+    group/shard/label validation to `CLUSTER HANDOFF`, signed by `split()`.
+  - Rolled back `r0->remove_member()` in `admit()` if `HSET node:<id>` fails;
+    fixed `remove()` to delete exact `node:<id>` and `node:<id>:*` (not prefix
+    matches) and report `DEL` failures; added `keyspace_exists()` guards to
+    `export_start()` and `export_page()`; switched `reserve()`, `admit()`,
+    `remove()`, `heartbeat_in()`, and `split()` from `open_group(0)` to
+    `group_numbered(0)`; stripped the trailing ` <epoch>` from `NOTLEADER`
+    redirects in `join()`; re-checked home status after `tx_abort` in the
+    `"none"` branch of `recover_txs()` and `push_tx()`.
+  - Denoised: eliminated double `bind_group()` in `open_spaces()`, unified
+    strict `std::from_chars` group-ID parsing across `command()`, parsed
+    `range_xid` directly via `parse_xrange_field()` in `load_xstate()`, pruned
+    stale `learner_marks`, added backward-clock guards, and added
+    `BARCH_GUARDED_BY(x_lock)` / `BARCH_REQUIRES(x_lock)` annotations with
+    `tx_holder_locked()`.
+- `test/clustersecuritytest.py`: added checks for `CLUSTER HANDOFF` secret
+  enforcement, `CLUSTER AFTER` negative rejection, `EXPORTSTART` on nonexistent
+  spaces, and `CLUSTER RESERVE` on uninitialized nodes.
+
+Test: `ci/thread_safety.sh` passed with zero diagnostics; ASan+UBSan `barchd`
+passed `clustersecuritytest.py`, `clustersplittest.py`,
+`clustersplitfencetest.py`, `clusterrebuildtest.py`,
+`clusterremoveleadertest.py`, `clusterjointest.py`, and `clustertxtest.py`.

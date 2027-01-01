@@ -356,17 +356,24 @@ namespace barch::cluster {
              * it was sent, and its writes may all be another group's.
              */
             if (groups.size() > 1 || (groups.size() == 1 && !groups[0]->leader())) {
+                size_t chunks = 0;
                 if (committed)
-                    *committed = 0;         // nothing to put back: the batch goes on, or never started
+                    *committed = 0;
                 size_t at = 0;
                 while (at < got.size()) {
                     size_t end = at, bytes = 0;
                     while (end < got.size() && (end == at || bytes + got[end].record.size() <= batch_bytes))
                         bytes += got[end++].record.size();
-                    if (!commit_across(got, at, end, why))
+                    if (!commit_across(got, at, end, why)) {
+                        if (committed)
+                            *committed = chunks;
                         return false;
+                    }
+                    ++chunks;
                     at = end;
                 }
+                if (committed)
+                    *committed = chunks;
                 return true;
             }
         }

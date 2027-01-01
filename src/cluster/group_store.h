@@ -247,7 +247,9 @@ namespace barch::cluster {
         /** the entries up to `upto` go, and the log starts after it */
         void drop_through(nuraft::ulong upto) BARCH_REQUIRES(m);
         void write_entry(nuraft::ulong index, const nuraft::log_entry& e) BARCH_REQUIRES(m);
-        void sync_or_die(const char* why) BARCH_REQUIRES(m);
+        void sync_or_die(const char* why, bool is_entry_sync = false) BARCH_REQUIRES(m);
+        bool compact_impl(nuraft::ulong last_log_index, bool from_async);
+        [[nodiscard]] uint64_t metadata_bytes() const BARCH_REQUIRES(m);
         void maybe_rewrite() BARCH_REQUIRES(m);
         void rewrite() BARCH_REQUIRES(m);
         nuraft::ptr<nuraft::log_entry> at(nuraft::ulong index) const BARCH_REQUIRES(m);

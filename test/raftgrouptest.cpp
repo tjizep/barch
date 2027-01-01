@@ -541,6 +541,8 @@ int main() {
         stranger.opt.server_id = 9;
         stranger.opt.secret.clear();
         check(!stranger.start(), "a group without a secret doesn't start");
+        check(!fs::exists(dir / "nosecret" / "group_1.raft"),
+              "and does not create a raft log file before checking the secret");
     }
 
     std::printf("a client that stops waiting before its entry commits\n");

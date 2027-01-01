@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 using barch::cluster::group_store;
 using namespace nuraft;
@@ -265,6 +266,83 @@ int main() {
         group_store again((dir / "background.raft").string());
         check(again.next_slot() == 4 && data_of(again.entry_at(3)) == "w3" &&
               again.last_durable_index() == 3, "and opened again, the file holds the overwrite");
+    }
+
+    std::printf("compact_async preserves pending install_next and flush waits on background sync - TODO 1286\n");
+    {
+        const std::string race = (dir / "install_race.raft").string();
+        {
+            group_store s(race);
+            for (ulong i = 1; i <= 20; ++i) append(s, 1, "v" + std::to_string(i));
+            snapshot snap20(20, 1, cs_new<cluster_config>(20, 19), 0, snapshot::logical_object);
+            s.install_next(snap20, "xs20");
+            bool async_ok = false;
+            s.compact_async(5, [&](bool& rc, ptr<std::exception>&) { async_ok = rc; });
+            check(async_ok, "compact_async runs while install_next is armed");
+            check(s.compact(20), "followed by compact(20) installing the snapshot");
+            // older local snapshot finishing late must not overwrite the newer installed snapshot
+            snapshot snap10(10, 1, cs_new<cluster_config>(10, 9), 0, snapshot::logical_object);
+            const std::string old_xs = "xs10";
+            s.save_snapshot(snap10, &old_xs);
+            check(s.last_snapshot() && s.last_snapshot()->get_last_log_idx() == 20 && s.xstate() == "xs20",
+                  "an older save_snapshot does not regress the installed snapshot");
+        }
+        {
+            group_store reopened(race);
+            check(reopened.start_index() == 21 && reopened.last_snapshot()
+                  && reopened.last_snapshot()->get_last_log_idx() == 20 && reopened.xstate() == "xs20",
+                  "reopening preserves installed snapshot and xstate after compact_async");
+        }
+
+        // flush() must force durability even while sync_loop is mid-fdatasync with unsynced=false
+        const std::string mid = (dir / "flush_mid_sync.raft").string();
+        {
+            group_store s(mid);
+            s.slow_syncs(150);
+            s.sync_in_background([] {});
+            auto e1 = entry(1, "v1");
+            s.append(e1);
+            s.end_of_append_batch(1, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            check(s.flush() && s.last_durable_index() == 1,
+                  "flush() ensures durability while background sync is in flight");
+        }
+
+        // large xstate (> 4 MiB) must not trigger a rewrite on every compaction
+        const std::string bigxs = (dir / "big_xstate.raft").string();
+        {
+            group_store s(bigxs);
+            for (ulong i = 1; i <= 10; ++i) append(s, 1, "v" + std::to_string(i));
+            const std::string huge(5 * 1024 * 1024, 'x');
+            snapshot snap5(5, 1, cs_new<cluster_config>(5, 4), 0, snapshot::logical_object);
+            s.save_snapshot(snap5, &huge);
+            const uint64_t r0 = s.rewrites();
+            s.compact(5);
+            s.compact(6);
+            s.compact(7);
+            check(s.rewrites() == r0, "large xstate does not cause redundant rewrites");
+        }
+
+        // failed opens on bad-magic files must not leak file descriptors
+        const std::string bad = (dir / "bad_magic.raft").string();
+        {
+            std::ofstream out(bad, std::ios::binary);
+            out.write("notbarch!", 9);
+        }
+        const int probe_before = ::dup(0);
+        if (probe_before >= 0) ::close(probe_before);
+        int refused = 0;
+        for (int i = 0; i < 100; ++i) {
+            try {
+                group_store fail(bad);
+            } catch (const std::exception&) {
+                ++refused;
+            }
+        }
+        const int probe_after = ::dup(0);
+        if (probe_after >= 0) ::close(probe_after);
+        check(refused == 100 && probe_after == probe_before,
+              "failed group_store opens do not leak file descriptors");
     }
 
     fs::remove_all(dir);

@@ -122,6 +122,19 @@ try:
     follower.settings = []
     follower.start()
 
+    print("internal commands enforce secret and validation - TODO 1288")
+    said = refused(lambda: a.client().execute_command("CLUSTER", "HANDOFF", "1", "8", "2", "orders/1", "badproof"))
+    check("secret" in said, "unsigned/bad-secret CLUSTER HANDOFF is refused (%s)" % said)
+    said = refused(lambda: a.client().execute_command("CLUSTER", "AFTER", SPACE, "-1"))
+    check("number" in said, "negative CLUSTER AFTER is refused (%s)" % said)
+    said = refused(lambda: a.client().execute_command("CLUSTER", "EXPORTSTART", "ghost_space", "0", "1"))
+    check("no such space" in said, "EXPORTSTART refuses nonexistent space (%s)" % said)
+    check(a.client().execute_command("KSPACE", "EXIST", "ghost_space") == 0,
+          "and does not silently create it")
+    said = refused(lambda: wrong.client().execute_command("CLUSTER", "RESERVE"))
+    check(not any(l.startswith("group ") for l in wrong.info()),
+          "CLUSTER RESERVE on uninitialized node does not pollute groups[0]")
+
     print("the secret stays out of sight")
     got = a.client().execute_command("CONFIG", "GET", "cluster_secret")
     value = got.get("cluster_secret") if isinstance(got, dict) else got[1]

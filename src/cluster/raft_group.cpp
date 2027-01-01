@@ -315,6 +315,10 @@ namespace barch::cluster {
     bool raft_group::start(std::string& err) {
         if (srv())
             return true;
+        if (opt.secret.empty()) {
+            err = "raft group " + std::to_string(opt.group) + " needs cluster_secret set";
+            return false;
+        }
         std::shared_ptr<group_store> store;
         try {
             std::filesystem::create_directories(opt.dir);
@@ -401,10 +405,6 @@ namespace barch::cluster {
 
         nuraft::asio_service::options asio_opt;
         asio_opt.thread_pool_size_ = 2;
-        if (opt.secret.empty()) {
-            err = "raft group " + std::to_string(opt.group) + " needs cluster_secret set";
-            return false;
-        }
         sign_messages(asio_opt, opt.secret, opt.group, refused);
         if (opt.tls) {
             asio_opt.enable_ssl_ = true;
@@ -536,30 +536,39 @@ namespace barch::cluster {
         };
 
         const int port = opt.base_port + (int) opt.group;
+        auto cleanup_failed = [&] {
+            {
+                barch::lock_guard l(notice->m);
+                notice->server.reset();
+            }
+            smgr.reset();
+            barch::lock_guard l(ptrs);
+            this->store.reset();
+        };
         nuraft::ptr<nuraft::raft_server> server;
         try {
             server = launcher.init(machine, smgr, nuraft::cs_new<raft_logger>(opt.group), port, asio_opt, params, init);
         } catch (const std::exception& e) {
             // a certificate or key that won't load, mostly
+            cleanup_failed();
             err = "could not start raft group " + std::to_string(opt.group) + ": " + e.what();
+            return false;
+        }
+        if (!server) {
+            cleanup_failed();
+            err = "could not start raft group " + std::to_string(opt.group) + " on port " + std::to_string(port);
             return false;
         }
         {
             barch::lock_guard l(ptrs);
             this->server = server;
         }
-        if (server) {
-            {
-                barch::lock_guard l(notice->m);
-                notice->server = server;
-            }
-            // anything the store synced before the server could be told
-            server->notify_log_append_completion(true);
+        {
+            barch::lock_guard l(notice->m);
+            notice->server = server;
         }
-        if (!server) {
-            err = "could not start raft group " + std::to_string(opt.group) + " on port " + std::to_string(port);
-            return false;
-        }
+        // anything the store synced before the server could be told
+        server->notify_log_append_completion(true);
         // only a group of one can be ready on its own. A node waiting to be added,
         // or one of several coming back, is initialised once a leader reaches it,
         // and that needs a quorum of them up - which may be after this returns
@@ -588,6 +597,10 @@ namespace barch::cluster {
         {
             barch::lock_guard l(calls_m);
             refusing.store(true);
+        }
+        {
+            barch::lock_guard m(marks->m);
+            marks->acks.notify_all();
         }
         // for TestClusterSlowHeartbeat - TODO 830
         if (srv())
@@ -618,14 +631,14 @@ namespace barch::cluster {
             s = std::move(server);
             server.reset();
         }
-        if (!s)
-            return;
-        closing->store(true);
-        {
-            barch::lock_guard l(notice->m);
-            notice->server.reset();
+        if (s) {
+            closing->store(true);
+            {
+                barch::lock_guard l(notice->m);
+                notice->server.reset();
+            }
+            launcher.shutdown(5);
         }
-        launcher.shutdown(5);
         {
             barch::lock_guard l(hooks->m);
             hooks->events = {};
@@ -903,6 +916,10 @@ namespace barch::cluster {
 
     bool raft_group::confirm_leader(std::chrono::steady_clock::time_point asked,
                                     std::chrono::steady_clock::time_point until, uint64_t& index) const {
+        if (refusing.load()) {
+            ++unconfirmed;
+            return false;
+        }
         auto s = srv();
         if (!s || !s->is_leader()) {
             ++unconfirmed;
@@ -913,6 +930,10 @@ namespace barch::cluster {
         index = s->get_committed_log_idx();
         const int32_t me = s->get_id();
         for (;;) {
+            if (refusing.load()) {
+                ++unconfirmed;
+                return false;
+            }
             // refresh voters before taking marks->m so a membership change mid-wait
             // updates the quorum size - TODO 1166
             std::vector<nuraft::ptr<nuraft::srv_config>> all;
@@ -936,7 +957,7 @@ namespace barch::cluster {
                     for (const auto& [id, p] : marks->peers)
                         if (id != me && voters.count(id) && p.acked_term == term && p.acked >= asked) ++n;
                     vouched = n >= need;
-                    if (vouched || late)
+                    if (vouched || late || refusing.load())
                         break;
                     late = marks->acks.wait_until(m.std_lock(), slice) == std::cv_status::timeout;
                 }
@@ -945,7 +966,7 @@ namespace barch::cluster {
                     return true;
                 }
             }
-            if (std::chrono::steady_clock::now() >= until || !s->is_leader() || s->get_term() != term) {
+            if (refusing.load() || std::chrono::steady_clock::now() >= until || !s->is_leader() || s->get_term() != term) {
                 ++unconfirmed;
                 return false;
             }

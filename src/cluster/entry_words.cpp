@@ -35,11 +35,15 @@ namespace barch::cluster {
         const uint32_t count = get_u32(p + 9);
         size_t at = 13;
         for (uint32_t i = 0; i < count; ++i) {
-            if (n - at < 4 || n - at - 4 < get_u32(p + at)) {
+            if (n - at < 4) {
                 why = "an entry cut short";
                 return false;
             }
             const uint32_t len = get_u32(p + at);
+            if (n - at - 4 < len) {
+                why = "an entry cut short";
+                return false;
+            }
             out.emplace_back((const char*) p + at + 4, len);
             at += 4 + (size_t) len;
         }
@@ -64,18 +68,20 @@ namespace barch::cluster {
     bool parse_handoff(const std::string& line, handoff_words& out) {
         out = handoff_words{};
         std::istringstream in(line);
-        std::string word, m, b, h, voters;
-        if (!(in >> word >> out.space >> m >> b >> h >> out.label >> voters) || word != "handoff")
+        std::string word, m, b, h, voters, extra;
+        if (!(in >> word >> out.space >> m >> b >> h >> out.label >> voters) || (in >> extra) || word != "handoff")
             return false;
         // the old group keeps at least one shard, and group 0 is the cluster's own
         if (!whole_number(m, out.m) || !whole_number(b, out.b) || !whole_number(h, out.h)
             || out.m == 0 || out.m >= out.b || out.h == 0)
             return false;
+        if (voters.empty() || voters.back() == ',')
+            return false;
         std::istringstream vs(voters);
         for (std::string v; std::getline(vs, v, ',');) {
             // a voter left out is a group started with the wrong members - TODO 1153
             int32_t id = 0;
-            if (!whole_number(v, id))
+            if (!whole_number(v, id) || id <= 0)
                 return false;
             out.ids.push_back(id);
         }
@@ -90,7 +96,7 @@ namespace barch::cluster {
     }
 
     bool get_str(const std::string& in, size_t& at, std::string& v) {
-        if (in.size() - at < 4)
+        if (at > in.size() || in.size() - at < 4)
             return false;
         const uint32_t n = get_u32((const uint8_t*) in.data() + at);
         at += 4;
@@ -121,10 +127,14 @@ namespace barch::cluster {
                 if (!get_str(bytes, at, b.id) || !get_str(bytes, at, index) || !get_str(bytes, at, open)
                     || !get_str(bytes, at, b.groups) || !get_str(bytes, at, closed) || !get_str(bytes, at, count))
                     throw std::runtime_error("cut short");
-                b.index = std::stoull(index);
+                if (!whole_number(index, b.index) || (open != "0" && open != "1")
+                    || !whole_number(closed, b.closed_ms))
+                    throw std::runtime_error("bad batch field");
                 b.open = open == "1";
-                b.closed_ms = std::stoull(closed);
-                for (uint64_t k = std::stoull(count); k > 0; --k) {
+                uint64_t count_n = 0;
+                if (!whole_number(count, count_n))
+                    throw std::runtime_error("bad batch count");
+                for (uint64_t k = count_n; k > 0; --k) {
                     std::string w;
                     if (!get_str(bytes, at, w))
                         throw std::runtime_error("cut short");

@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -150,6 +151,10 @@ namespace barch::cluster {
             };
             barch::mutex spread_lock;
             std::map<std::string, tx_spread> spreads BARCH_GUARDED_BY(spread_lock);
+            // Expired multi-group spreads remembered briefly so a lagging group's
+            // late commit does not re-create a partial spread and block reads again
+            // for another 60s - TODO 1287.
+            std::map<std::string, std::chrono::steady_clock::time_point> expired_spreads BARCH_GUARDED_BY(spread_lock);
 
             bool spread_partial(const tx_spread& t) {
                 bool committed = false, open = false;
@@ -173,10 +178,11 @@ namespace barch::cluster {
                 return true;
             }
 
-            void count_partial(const std::string& space, int delta) {
+            void count_partial(const std::string& space, int delta,
+                               const barch::key_space_ptr& resolved_ks = nullptr) {
                 if (delta == 0)
                     return;
-                auto ks = barch::get_keyspace(space.empty() ? std::string("0") : space);
+                auto ks = resolved_ks ? resolved_ks : barch::get_keyspace(space.empty() ? std::string("0") : space);
                 if (!ks)
                     return;
                 {
@@ -189,13 +195,15 @@ namespace barch::cluster {
 
             /** a C goes in holding the space's tx_gate alone, so a read sees the count steady */
             void note_spread(const std::string& id, const std::string& space, const std::vector<uint32_t>& groups,
-                             uint32_t group, char state) {
+                             uint32_t group, char state, const barch::key_space_ptr& resolved_ks = nullptr) {
                 if (groups.size() < 2)
                     return;
                 int delta = 0;
                 std::string name;
                 {
                     barch::lock_guard l(spread_lock);
+                    if (expired_spreads.count(id))
+                        return;
                     auto& t = spreads[id];
                     if (t.groups.empty()) {
                         t.groups = groups;
@@ -212,7 +220,7 @@ namespace barch::cluster {
                     if (spread_done(t))
                         spreads.erase(id);
                 }
-                count_partial(name, delta);
+                count_partial(name, delta, resolved_ks);
             }
 
             /** a group's state loaded again (a restart or a copy): what it said before goes */
@@ -228,8 +236,6 @@ namespace barch::cluster {
                             i->second.partial = now;
                         }
                         if (i->second.state.empty()) {
-                            if (i->second.partial)
-                                deltas.emplace_back(i->second.space, -1);
                             i = spreads.erase(i);
                         } else {
                             ++i;
@@ -254,10 +260,17 @@ namespace barch::cluster {
                     for (auto i = spreads.begin(); i != spreads.end();) {
                         if (i->second.partial && now - i->second.since > std::chrono::seconds(60)) {
                             gone.emplace_back(i->first, i->second.space);
+                            expired_spreads[i->first] = now;
                             i = spreads.erase(i);
                         } else {
                             ++i;
                         }
+                    }
+                    for (auto i = expired_spreads.begin(); i != expired_spreads.end();) {
+                        if (now - i->second > std::chrono::hours(1))
+                            i = expired_spreads.erase(i);
+                        else
+                            ++i;
                     }
                 }
                 for (const auto& [id, space] : gone) {
@@ -852,11 +865,10 @@ namespace barch::cluster {
             // test reads it to see the node isn't stuck behind its copy - TODO 804
             std::atomic<uint64_t> copy_answers{0};
 
-            // a copy still going when the group goes is waited for; stop() does it
-            // first, as a rule, and this is for the one that didn't
+            // ensure any running threads and raft_group are stopped if destroyed
+            // without an explicit stop() call - TODO 1287
             ~group_rt() {
-                if (copy_thread.joinable())
-                    copy_thread.join();
+                stop();
             }
             bool start(int32_t server_id, bool join, std::string& err);
             /** SAVE every space, then record the snapshot; `done` when finished */
@@ -916,6 +928,7 @@ namespace barch::cluster {
                 std::string groups;
                 std::vector<std::string> words;     // the entry's strings, while it's open
                 std::chrono::steady_clock::time_point seen{};
+                std::chrono::steady_clock::time_point closed_at{};
                 uint64_t closed_ms{0};
             };
             mutable barch::mutex x_lock;
@@ -953,13 +966,13 @@ namespace barch::cluster {
                 std::chrono::steady_clock::time_point closed_at{};
                 uint64_t closed_ms{0};
             };
-            std::map<std::string, tx_info> txs;                 // by id, under x_lock
-            std::map<std::string, std::string> intents;         // space\0key -> id, under x_lock
-            // a key a pending transaction read: the ones that read it - TODO 695, under x_lock
-            std::map<std::string, std::set<std::string>> read_intents;
+            std::map<std::string, tx_info> txs BARCH_GUARDED_BY(x_lock);                 // by id
+            std::map<std::string, std::string> intents BARCH_GUARDED_BY(x_lock);         // space\0key -> id
+            // a key a pending transaction read: the ones that read it - TODO 695
+            std::map<std::string, std::set<std::string>> read_intents BARCH_GUARDED_BY(x_lock);
             /*
              * A range a pending transaction walked: what keeps a write into it out until the
-             * transaction is in - TODO 701. By the transaction's id, under x_lock.
+             * transaction is in - TODO 701. By the transaction's id.
              */
             struct range_read {
                 std::string space, lo, hi;      // an empty hi has no end
@@ -967,16 +980,15 @@ namespace barch::cluster {
                     return sp == space && key >= lo && (hi.empty() || key < hi);
                 }
             };
-            std::map<std::string, std::vector<range_read>> range_intents;
-            /** under x_lock */
-            void drop_read_intents(const std::string& id, const std::vector<std::string>& reads);
-            /** under x_lock: refresh fast-path flag for pending transaction intents */
-            void note_tx_intents_locked() {
+            std::map<std::string, std::vector<range_read>> range_intents BARCH_GUARDED_BY(x_lock);
+            void drop_read_intents(const std::string& id, const std::vector<std::string>& reads) BARCH_REQUIRES(x_lock);
+            /** refresh fast-path flag for pending transaction intents */
+            void note_tx_intents_locked() BARCH_REQUIRES(x_lock) {
                 has_tx_intents.store(!intents.empty() || !read_intents.empty() || !range_intents.empty(),
                                      std::memory_order_release);
             }
-            /** under x_lock: drop closed transaction records past xbatch_keep_ms */
-            void prune_closed_txs_locked() {
+            /** drop closed transaction records past xbatch_keep_ms */
+            void prune_closed_txs_locked() BARCH_REQUIRES(x_lock) {
                 const auto now = std::chrono::steady_clock::now();
                 const auto keep = std::chrono::milliseconds(xbatch_keep_ms);
                 for (auto j = txs.begin(); j != txs.end();) {
@@ -988,8 +1000,8 @@ namespace barch::cluster {
                         ++j;
                 }
             }
-            /** under x_lock: true when a plain write collides with a pending tx's intents - TODO 1200 */
-            bool tx_intent_blocks_locked(const std::vector<aof::record>& recs, std::string& holder) const {
+            /** true when a plain write collides with a pending tx's intents - TODO 1200 */
+            bool tx_intent_blocks_locked(const std::vector<aof::record>& recs, std::string& holder) const BARCH_REQUIRES(x_lock) {
                 for (const auto& r : recs) {
                     if (r.type == aof::record_type::clear) {
                         const auto sp = barch::ks_undecorate(r.space);
@@ -1021,9 +1033,11 @@ namespace barch::cluster {
                 }
                 return false;
             }
-            /** under x_lock: true when `space` has any pending transaction - TODO 1200 */
-            bool tx_space_pending_locked(const std::string& space, std::string& holder) const {
-                const auto sp = barch::ks_undecorate(space);
+            /** true when `space` (canonical name) has any pending transaction - TODO 1200, 1287 */
+            bool tx_space_pending_locked(const std::string& space, std::string& holder) const BARCH_REQUIRES(x_lock) {
+                // `space` is already canonical (undecorated, e.g. "orders" or "0");
+                // calling ks_undecorate() here stripped the last letter of named spaces.
+                const std::string sp = (space == "0" || space == "node") ? std::string() : space;
                 for (const auto& [tid, t] : txs) {
                     if (t.state == "PENDING" && (t.space.empty() || t.space == sp)) {
                         holder = tid;
@@ -1031,6 +1045,12 @@ namespace barch::cluster {
                     }
                 }
                 return false;
+            }
+            /** the holder tx id and its home group for TXCONFLICT replies - TODO 696 */
+            std::string tx_holder_locked(const std::string& other) const BARCH_REQUIRES(x_lock) {
+                const auto o = txs.find(other);
+                const uint32_t home = o != txs.end() && !o->second.groups.empty() ? o->second.groups[0] : number;
+                return other + " home " + std::to_string(home);
             }
             /** the answer for the writer: empty when done */
             bool apply_tx(uint8_t version, const std::vector<std::string>& words, uint64_t idx,
@@ -1119,8 +1139,11 @@ namespace barch::cluster {
                              * a save doesn't freeze it partway through one (log_run).
                              */
                             std::string name = words.size() > 2 ? words[2] : std::string();
+                            if (const auto colon = name.find_last_of(':');
+                                colon != std::string::npos && colon + 1 < name.size())
+                                name = name.substr(colon + 1);
                             for (auto& c : name) c = (char) std::toupper((unsigned char) c);
-                            auto lead = g.rg();
+                            auto* lead = g.live.load();
                             const bool copying = barch::raft_writes::replaced_on_leader(name)
                                                  && !(lead && lead->is_leader());
                             /*
@@ -1136,7 +1159,13 @@ namespace barch::cluster {
                             if (!copying)
                                 run.emplace(*ks);
                             repl::applying applying;
-                            if (ran_through(ks, g.number, ran_name(ks, g.number, g.split(), g.from.load())) >= idx) {
+                            const auto marker = ran_name(ks, g.number, g.split(), g.from.load());
+                            uint64_t done_through = ran_through(ks, g.number, marker);
+                            // Also check the pre-split "raft.ran" marker after a split so
+                            // pre-split logged commands do not re-run on restart - TODO 1287.
+                            if (g.split())
+                                done_through = std::max(done_through, ran_through(ks, g.number, ran_meta));
+                            if (done_through >= idx) {
                                 barch::log({"raft group", (uint64_t) g.number, "entry", (uint64_t) idx,
                                             "already ran in the files of", space});
                             } else {
@@ -1165,11 +1194,9 @@ namespace barch::cluster {
                                     ok = false;
                                 }
                                 // never back: a copy can bring a later one with it
-                                const auto marker = ran_name(ks, g.number, g.split(), g.from.load());
-                                if (ok && ran_through(ks, g.number, marker) < idx) {
-                                    // this member's own write, as the run's are
-                                    repl::applying applying;
-                                    ok = barch::meta::set(ks, marker, std::to_string(g.number) + " "
+                                const auto post_marker = ran_name(ks, g.number, g.split(), g.from.load());
+                                if (ok && ran_through(ks, g.number, post_marker) < idx) {
+                                    ok = barch::meta::set(ks, post_marker, std::to_string(g.number) + " "
                                                           + std::to_string(idx), why);
                                 }
                             }
@@ -1509,6 +1536,7 @@ namespace barch::cluster {
                 uint32_t h{0};
                 std::string label;
                 std::vector<int32_t> voters;
+                uint64_t queued_at{0};
             };
             barch::mutex handoffs_lock;
             std::vector<handoff> handoffs BARCH_GUARDED_BY(handoffs_lock);
@@ -1536,7 +1564,10 @@ namespace barch::cluster {
                                                  const std::string& label = {}, size_t from = 0,
                                                  size_t to = SIZE_MAX);
             bool bind_group(const std::shared_ptr<group_rt>& g, std::string& err);
-            bool start_group(const std::shared_ptr<group_rt>& g, int32_t server_id, bool join, std::string& err);
+            bool start_group(const std::shared_ptr<group_rt>& g, int32_t server_id, bool join, std::string& err,
+                             bool already_bound = false);
+            /** leader's RPC address for `space_label` from heartbeats, highest term winning - TODO 1288 */
+            std::string heartbeat_leader(const std::string& space_label, bool skip_self);
             void detach(const std::shared_ptr<group_rt>& g);
             /** an INIT or JOIN that didn't get there: back to no cluster - TODO 786 */
             void forget_cluster(const std::shared_ptr<group_rt>& g);
@@ -1712,7 +1743,8 @@ namespace barch::cluster {
              * fenced like writes), so once none is pending, none will be.
              */
             if (pending_tx_from(m)) {
-                fence_from = prev_fence;
+                barch::lock_guard fencing(append_lock);
+                fence_from = std::min(prev_fence, to.load());
                 err = "TRYAGAIN a transaction holds keys in the shards being handed off";
                 return false;
             }
@@ -1736,10 +1768,13 @@ namespace barch::cluster {
             switch (outcome) {
                 case raft_group::outcome::committed:
                     return true;
-                case raft_group::outcome::refused:
-                    fence_from = prev_fence;            // nothing was handed off
+                case raft_group::outcome::refused: {
+                    // Never unfence past `to` if apply_control already shrank the run - TODO 1288.
+                    barch::lock_guard fencing(append_lock);
+                    fence_from = std::min(prev_fence, to.load());
                     err = "ERR the hand-off was refused: " + why;
                     return false;
+                }
                 case raft_group::outcome::unknown:
                     // it may commit yet: the shards stay fenced, and SPLIT again finishes it
                     err = "UNKNOWN the hand-off may or may not have committed (" + why + ") - split again";
@@ -1756,6 +1791,21 @@ namespace barch::cluster {
         // a split group's [from, to) shard run inside xstate - TODO 1160
         constexpr const char* range_xid = "range:";
 
+        bool parse_xrange_field(const std::string& field, size_t& from, size_t& to) {
+            const auto dash = field.find('-');
+            if (dash == std::string::npos)
+                return false;
+            size_t f = 0, t = 0;
+            const auto [fe, fec] = std::from_chars(field.data(), field.data() + dash, f);
+            const auto [te, tec] = std::from_chars(field.data() + dash + 1, field.data() + field.size(), t);
+            if (fec != std::errc{} || fe != field.data() + dash
+                || tec != std::errc{} || te != field.data() + field.size() || f >= t)
+                return false;
+            from = f;
+            to = t;
+            return true;
+        }
+
         bool parse_xrange(const std::string& bytes, size_t& from, size_t& to) {
             if (bytes.empty())
                 return false;
@@ -1763,20 +1813,8 @@ namespace barch::cluster {
             std::string ignored;
             read_batches(bytes, stored, ignored);
             for (const auto& b : stored) {
-                if (b.id != range_xid) continue;
-                const auto dash = b.groups.find('-');
-                if (dash == std::string::npos) continue;
-                try {
-                    const size_t f = std::stoull(b.groups.substr(0, dash));
-                    const size_t t = std::stoull(b.groups.substr(dash + 1));
-                    if (f < t) {
-                        from = f;
-                        to = t;
-                        return true;
-                    }
-                } catch (const std::exception&) {
-                    return false;
-                }
+                if (b.id == range_xid && parse_xrange_field(b.groups, from, to))
+                    return true;
             }
             return false;
         }
@@ -2306,7 +2344,14 @@ namespace barch::cluster {
                     return false;
                 }
                 auto r = rg();
-                const int32_t leader = r ? r->leader_id() : -1;
+                raft_group* rp = r ? r.get() : live.load();
+                const int32_t leader = rp ? rp->leader_id() : -1;
+                if (rp && leader == rp->my_id()) {
+                    // Never poll ourselves on the commit thread: our own applied
+                    // index cannot reach idx while we are blocked here - TODO 1287.
+                    why = "became leader while waiting to copy " + space + " after entry " + std::to_string(idx);
+                    return false;
+                }
                 const std::string source = leader > 0 ? rt.address_of(leader) : std::string();
                 if (!source.empty()) {
                     // its own copy, at this entry or later: later entries are records
@@ -2351,16 +2396,20 @@ namespace barch::cluster {
             const std::string& id = words[0];
             if (version == entry_version_xclose) {
                 barch::lock_guard l(x_lock);
+                const auto now = std::chrono::steady_clock::now();
                 auto i = xbatches.find(id);
                 if (i != xbatches.end() && i->second.open) {
                     i->second.open = false;
                     std::vector<std::string>().swap(i->second.words);
+                    i->second.closed_at = now;
                     i->second.closed_ms = now_ms();
                 }
-                // closed ones are only asked about while another group has it open
-                const uint64_t now = now_ms();
+                // closed ones are only asked about while another group has it open;
+                // prune with steady_clock so wall-clock skew cannot drop them early - TODO 1287
+                const auto keep = std::chrono::milliseconds(xbatch_keep_ms);
                 for (auto j = xbatches.begin(); j != xbatches.end();) {
-                    if (!j->second.open && now - j->second.closed_ms > xbatch_keep_ms)
+                    if (!j->second.open && j->second.closed_at != std::chrono::steady_clock::time_point{}
+                        && now - j->second.closed_at > keep)
                         j = xbatches.erase(j);
                     else
                         ++j;
@@ -2391,7 +2440,11 @@ namespace barch::cluster {
             }
             const size_t lo = from.load(), hi = to.load();
             for (const auto& r : records) {
-                // the other groups' records are theirs to apply
+                // Only apply records belonging to this group's spaces and shards - TODO 1287.
+                const std::string sp = barch::ks_undecorate(r.space);
+                const std::string norm = sp.empty() ? std::string("0") : sp;
+                if (std::find(spaces.begin(), spaces.end(), norm) == spaces.end())
+                    continue;
                 if ((r.type == aof::record_type::set || r.type == aof::record_type::erase)
                     && (r.shard < lo || r.shard >= hi))
                     continue;
@@ -2456,7 +2509,7 @@ namespace barch::cluster {
             for (auto& b : stored) {
                 if (b.id == range_xid) {
                     size_t rf = 0, rt_to = 0;
-                    if (parse_xrange(bytes, rf, rt_to)) {
+                    if (parse_xrange_field(b.groups, rf, rt_to)) {
                         // A group's run only shrinks on split. An older local
                         // snapshot must not widen a range already shrunk by a
                         // later handoff in the log - TODO 1197.
@@ -2475,6 +2528,8 @@ namespace barch::cluster {
                 x.groups = std::move(b.groups);
                 x.closed_ms = b.closed_ms;
                 x.seen = std::chrono::steady_clock::now();
+                if (!x.open)
+                    x.closed_at = x.seen;
                 x.words = std::move(b.words);
                 got[b.id] = std::move(x);
             }
@@ -2749,12 +2804,6 @@ namespace barch::cluster {
                         changed = "TXCONFLICT a range the transaction walked has changed since it was walked";
                 }
                 barch::lock_guard l(x_lock);
-                // the one in the way, and its home, for the waiter to push it - TODO 696
-                auto holder = [&](const std::string& other) {
-                    const auto o = txs.find(other);
-                    const uint32_t home = o != txs.end() && !o->second.groups.empty() ? o->second.groups[0] : number;
-                    return other + " home " + std::to_string(home);
-                };
                 // the same id again: the log applied again after a restart, or a retry; or
                 // one its home aborted before this prepare got here, for which this is late
                 if (auto known = txs.find(id); known != txs.end()) {
@@ -2775,14 +2824,14 @@ namespace barch::cluster {
                     written.insert(key);
                     auto held = intents.find(key);
                     if (held != intents.end() && held->second != id) {
-                        answer = "TXCONFLICT a key in the transaction is held by transaction " + holder(held->second);
+                        answer = "TXCONFLICT a key in the transaction is held by transaction " + tx_holder_locked(held->second);
                         return true;            // refused, the same on every member
                     }
                     auto shared = read_intents.find(key);
                     if (shared != read_intents.end())
                         for (const auto& other : shared->second)
                             if (other != id) {
-                                answer = "TXCONFLICT a key in the transaction is read by transaction " + holder(other);
+                                answer = "TXCONFLICT a key in the transaction is read by transaction " + tx_holder_locked(other);
                                 return true;
                             }
                     for (const auto& [other, walked] : range_intents) {
@@ -2791,7 +2840,7 @@ namespace barch::cluster {
                         for (const auto& rr : walked)
                             if (rr.holds(r.space, r.key)) {
                                 answer = "TXCONFLICT a key in the transaction is in a range walked by transaction "
-                                         + holder(other);
+                                         + tx_holder_locked(other);
                                 return true;
                             }
                     }
@@ -2800,7 +2849,7 @@ namespace barch::cluster {
                     auto held = intents.find(rk.lock);
                     if (held != intents.end() && held->second != id) {
                         answer = "TXCONFLICT a key the transaction read is held by transaction "
-                                 + holder(held->second);
+                                 + tx_holder_locked(held->second);
                         return true;
                     }
                 }
@@ -2814,7 +2863,7 @@ namespace barch::cluster {
                             break;
                         if (i->second != id) {
                             answer = "TXCONFLICT a range the transaction walked holds a key of transaction "
-                                     + holder(i->second);
+                                     + tx_holder_locked(i->second);
                             return true;
                         }
                     }
@@ -2911,7 +2960,8 @@ namespace barch::cluster {
             }
             // commit: this group's records in, under each space's tx_gate, so a read command
             // sees all of them or none; and in a split space, waits for the other groups'
-            // (note_spread)
+            // (note_spread). Resolve all keyspaces before taking tx_gate to preserve the
+            // ksp().lock -> tx_gate lock order (TODO 714, 1287).
             std::vector<aof::record> decoded;
             std::set<std::string> names;
             for (const auto& w : records) {
@@ -2920,22 +2970,39 @@ namespace barch::cluster {
                     why = "a transaction's record that doesn't decode";
                     return false;
                 }
-                names.insert(barch::ks_undecorate(r.space));
+                const std::string norm = barch::ks_undecorate(r.space);
+                names.insert(norm.empty() ? std::string("0") : norm);
                 decoded.push_back(std::move(r));
             }
+            std::map<std::string, barch::key_space_ptr> kspaces;
+            for (const auto& name : names)
+                if (auto ks = barch::get_keyspace(name))
+                    kspaces.emplace(name, std::move(ks));
+            const std::string spread_norm = space.empty() ? std::string("0") : space;
+            barch::key_space_ptr spread_ks;
+            if (auto it = kspaces.find(spread_norm); it != kspaces.end())
+                spread_ks = it->second;
+            else if (groups.size() >= 2)
+                spread_ks = barch::get_keyspace(spread_norm);
             std::vector<std::unique_lock<barch::commit_gate>> gates;
-            for (const auto& name : names)              // in name order, one way round
-                if (auto ks = barch::get_keyspace(name.empty() ? std::string("0") : name))
-                    gates.emplace_back(ks->tx_gate);
+            gates.reserve(kspaces.size());
+            for (const auto& [name, ks] : kspaces)      // in name order, one way round
+                gates.emplace_back(ks->tx_gate);
             for (const auto& r : decoded) {
                 if (!ours(r))
                     continue;
+                const std::string norm = barch::ks_undecorate(r.space);
+                const auto it = kspaces.find(norm.empty() ? std::string("0") : norm);
+                if (it == kspaces.end()) {
+                    why = "no space " + (norm.empty() ? std::string("0") : norm);
+                    return false;
+                }
                 repl::applying applying;
-                if (!repl::apply_one(r, why))
+                if (!repl::apply_one(it->second, r, why))
                     return false;
             }
             // still holding the gates: a read sees this group's part and the count together
-            note_spread(id, space, groups, number, 'C');
+            note_spread(id, space, groups, number, 'C', spread_ks);
             gates.clear();
             {
                 barch::lock_guard l(x_lock);
@@ -2960,6 +3027,53 @@ namespace barch::cluster {
             return true;
         }
 
+        namespace {
+            /*
+             * Marks shards of a space (or a group's owned shards) as committing in
+             * ascending shard order so writer_applied plain writes release their
+             * shard write latches while commit-thread-applied entries (tx_prepare,
+             * tx_commit, xbatch, forwarded commands) append - TODO 1287.
+             */
+            struct group_command_guard {
+                std::vector<barch::shard_ptr> marked;
+
+                void mark_space(const std::string& name, size_t lo = 0, size_t hi = SIZE_MAX) {
+                    if (!barch::keyspace_exists(name))
+                        return;
+                    auto ks = barch::get_keyspace(name);
+                    if (!ks)
+                        return;
+                    const auto shards = ks->get_shards();
+                    const size_t end = std::min(hi, shards.size());
+                    if (lo >= end)
+                        return;
+                    marked.reserve(marked.size() + (end - lo));
+                    for (size_t s = lo; s < end; ++s) {
+                        shards[s]->command_begin();
+                        marked.push_back(shards[s]);
+                    }
+                }
+
+                void mark_group(const group_rt& g) {
+                    std::vector<std::string> sorted = g.spaces;
+                    std::sort(sorted.begin(), sorted.end());
+                    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+                    const size_t lo = g.from.load(), hi = g.to.load();
+                    for (const auto& sp : sorted)
+                        mark_space(sp, lo, hi);
+                }
+
+                ~group_command_guard() {
+                    for (const auto& t : marked)
+                        t->command_end();
+                }
+
+                group_command_guard() = default;
+                group_command_guard(const group_command_guard&) = delete;
+                group_command_guard& operator=(const group_command_guard&) = delete;
+            };
+        }
+
         binding::result group_rt::commit_tx(int op, const std::vector<std::string>& words, std::string& answer,
                                             std::string& why) {
             const uint8_t version = op == tx_prepare ? entry_version_txprepare
@@ -2975,8 +3089,9 @@ namespace barch::cluster {
                     nrec = std::stoull(words[2]);
                 } catch (const std::exception&) {
                 }
+                const size_t rec_end = 3 + std::min(nrec, words.size() - 3);
                 for (size_t k = 3; k < words.size(); ++k) {
-                    if (k < 3 + nrec) {
+                    if (k < rec_end) {
                         aof::record rec;
                         if (aof::decode((const uint8_t*) words[k].data(), (uint32_t) words[k].size(), rec)
                             == aof::decoded::ok)
@@ -2990,6 +3105,9 @@ namespace barch::cluster {
                     }
                 }
             }
+            group_command_guard guard;
+            if ((op == tx_prepare || op == tx_commit) && !rt.quiescing && ready())
+                guard.mark_group(*this);
             uint64_t idx = 0;
             const auto r = commit_entry(version, each, shards, why, &idx);
             if (r != binding::result::committed)
@@ -3012,6 +3130,9 @@ namespace barch::cluster {
             each.reserve(words.size());
             for (const auto& w : words)
                 each.push_back(&w);
+            group_command_guard guard;
+            if (!rt.quiescing && ready())
+                guard.mark_group(*this);
             return commit_entry(entry_version_xbatch, each, shards, why);
         }
 
@@ -3050,6 +3171,8 @@ namespace barch::cluster {
              */
             const bool plain_write = version == entry_version || version == entry_version_unapplied
                                      || version == entry_version_batch || version == entry_version_batch_applied;
+            const bool is_xbatch = version == entry_version_xbatch;
+            const bool checks_records = plain_write || is_xbatch;
             const bool is_command = version == entry_version_command || version == entry_version_command_timed;
             const bool is_prepare = version == entry_version_txprepare;
             std::vector<aof::record> decoded;
@@ -3058,11 +3181,25 @@ namespace barch::cluster {
                 if (decoded_ready)
                     return;
                 decoded_ready = true;
-                decoded.reserve(records.size());
-                for (const auto* w : records) {
+                const size_t start_at = is_xbatch ? 2 : 0;
+                const size_t lo = from.load(), hi = to.load();
+                if (records.size() > start_at)
+                    decoded.reserve(records.size() - start_at);
+                for (size_t i = start_at; i < records.size(); ++i) {
                     aof::record r;
-                    if (aof::decode((const uint8_t*) w->data(), (uint32_t) w->size(), r) == aof::decoded::ok)
-                        decoded.push_back(std::move(r));
+                    if (aof::decode((const uint8_t*) records[i]->data(), (uint32_t) records[i]->size(), r)
+                        != aof::decoded::ok)
+                        continue;
+                    if (is_xbatch) {
+                        const std::string sp = barch::ks_undecorate(r.space);
+                        const std::string norm = sp.empty() ? std::string("0") : sp;
+                        if (std::find(spaces.begin(), spaces.end(), norm) == spaces.end())
+                            continue;
+                        if ((r.type == aof::record_type::set || r.type == aof::record_type::erase)
+                            && (r.shard < lo || r.shard >= hi))
+                            continue;
+                    }
+                    decoded.push_back(std::move(r));
                 }
             };
             auto do_append = [&]() -> binding::result {
@@ -3158,28 +3295,30 @@ namespace barch::cluster {
             }
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
             for (;;) {
-                if ((plain_write || (is_command && !records.empty()))
+                if ((checks_records || (is_command && !records.empty()))
                     && has_tx_intents.load(std::memory_order_acquire)) {
-                    if (plain_write)
+                    if (checks_records)
                         ensure_decoded();
                     barch::unique_lock xl(x_lock);
                     std::string holder;
-                    auto blocked = [&]() -> bool {
-                        return plain_write ? tx_intent_blocks_locked(decoded, holder)
-                                           : tx_space_pending_locked(*records[0], holder);
-                    };
-                    if (blocked()) {
+                    bool is_blocked = checks_records ? tx_intent_blocks_locked(decoded, holder)
+                                                     : tx_space_pending_locked(*records[0], holder);
+                    if (is_blocked) {
                         // A writer_applied caller holds a shard write latch; waiting here
                         // would deadlock a tx_commit that needs the same shard.
                         if (writer_applied) {
                             why = "TRYAGAIN a key in the write is held by committing transaction " + holder;
                             return binding::result::refused;
                         }
-                        while (blocked()) {
+                        while (is_blocked) {
                             if (x_cv.wait_until(xl.std_lock(), until) == std::cv_status::timeout)
                                 break;
+                            is_blocked = checks_records ? tx_intent_blocks_locked(decoded, holder)
+                                                        : tx_space_pending_locked(*records[0], holder);
                         }
-                        if (blocked()) {
+                        is_blocked = checks_records ? tx_intent_blocks_locked(decoded, holder)
+                                                    : tx_space_pending_locked(*records[0], holder);
+                        if (is_blocked) {
                             why = "TRYAGAIN a key in the write is held by committing transaction " + holder;
                             return binding::result::refused;
                         }
@@ -3188,14 +3327,14 @@ namespace barch::cluster {
                 // from the fence check until the entry is committed, so no write for a
                 // shard being handed off lands in the log after the hand-off - TODO 616
                 barch::shared_lock appending(append_lock);
-                if ((plain_write || (is_command && !records.empty()))
+                if ((checks_records || (is_command && !records.empty()))
                     && has_tx_intents.load(std::memory_order_acquire)) {
-                    if (plain_write)
+                    if (checks_records)
                         ensure_decoded();
                     barch::lock_guard xl(x_lock);
                     std::string holder;
-                    const bool blocked = plain_write ? tx_intent_blocks_locked(decoded, holder)
-                                                     : tx_space_pending_locked(*records[0], holder);
+                    const bool blocked = checks_records ? tx_intent_blocks_locked(decoded, holder)
+                                                        : tx_space_pending_locked(*records[0], holder);
                     if (blocked) {
                         if (!writer_applied && std::chrono::steady_clock::now() < until)
                             continue;
@@ -3299,7 +3438,8 @@ namespace barch::cluster {
                 while (!stopping) {
                     tick_cv.wait_for(l.std_lock(), std::chrono::milliseconds(250));
                     if (stopping) break;
-                    if (now_ms() - last_heartbeat < heartbeat_ms) continue;
+                    const uint64_t now = now_ms();
+                    if (now - std::min(now, last_heartbeat) < heartbeat_ms) continue;
                     l.unlock();
                     try {
                         send_heartbeat();
@@ -3383,8 +3523,8 @@ namespace barch::cluster {
         }
 
         bool runtime_impl::start_group(const std::shared_ptr<group_rt>& g, int32_t server_id, bool join,
-                                       std::string& err) {
-            if (!bind_group(g, err))
+                                       std::string& err, bool already_bound) {
+            if (!already_bound && !bind_group(g, err))
                 return false;
             /*
              * A group that didn't start stays bound, and refuses clients until it does -
@@ -3644,6 +3784,10 @@ namespace barch::cluster {
                     out.insert(out.end(), mine[page].begin(), mine[page].end());
                 return true;
             }
+            if (!barch::keyspace_exists(args[1])) {
+                err = "ERR no such shard";
+                return false;
+            }
             auto ks = barch::get_keyspace(args[1]);
             if (!ks || shard >= ks->get_shard_count()) {
                 err = "ERR no such shard";
@@ -3676,6 +3820,10 @@ namespace barch::cluster {
                                         std::string& err) {
             if (args.size() != 4) {
                 err = "ERR CLUSTER EXPORTSTART space from to";
+                return false;
+            }
+            if (!barch::keyspace_exists(args[1])) {
+                err = "ERR no such space";
                 return false;
             }
             auto ks = barch::get_keyspace(args[1]);
@@ -3783,9 +3931,9 @@ namespace barch::cluster {
         }
 
         bool runtime_impl::reserve(std::vector<std::string>& out, std::string& err) {
-            auto g0 = open_group(0, {cluster_space, config_space});
-            if (!g0->ready()) {
-                err = g0->not_leader();
+            auto g0 = group_numbered(0);
+            if (!g0 || !g0->ready()) {
+                err = g0 ? g0->not_leader() : std::string("ERR this node is not in a cluster");
                 return false;
             }
             refresh_nodes();
@@ -3824,17 +3972,19 @@ namespace barch::cluster {
                       + args[5] + ") to " + barch::endian_name(local_endian) + " cluster (" + layout + ")";
                 return false;
             }
-            auto g0 = open_group(0, {cluster_space, config_space});
-            if (!g0->ready()) {
-                err = g0->not_leader();
+            auto g0 = group_numbered(0);
+            if (!g0 || !g0->ready()) {
+                err = g0 ? g0->not_leader() : std::string("ERR this node is not in a cluster");
                 return false;
             }
             int32_t num = 0;
-            try {
-                num = std::stoi(args[1]);
-            } catch (...) {
-                err = "ERR not a number: " + args[1];
-                return false;
+            {
+                const auto& s = args[1];
+                const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), num);
+                if (ec != std::errc{} || end != s.data() + s.size() || num <= 0) {
+                    err = "ERR not a number: " + args[1];
+                    return false;
+                }
             }
             std::string h;
             int p = 0;
@@ -3850,8 +4000,13 @@ namespace barch::cluster {
             if (!local(cluster_space, {"HSET", "node:" + args[2], "num", args[1], "rpc", args[3], "raft", args[4],
                                        "role", "voter", "joined", std::to_string(now_ms()),
                                        "layout", args[5]},
-                       nullptr, err))
+                       nullptr, err)) {
+                // Roll back the group-0 membership add so a failed HSET does not leave
+                // an orphaned Raft member that REMOVE cannot clean up - TODO 1288.
+                std::string ignored;
+                r0->remove_member(num, 5000, ignored);
                 return false;
+            }
             refresh_nodes();
             barch::log({"cluster: added node", (int64_t) num, args[2], "at", args[3]});
             return true;
@@ -3884,9 +4039,12 @@ namespace barch::cluster {
                 said.clear();
                 if (remote(leader, {"CLUSTER", "RESERVE"}, &said, err))
                     break;
-                // follow a redirect to the leader
+                // follow a redirect to the leader (NOTLEADER <host>:<port> <epoch>) - TODO 1288
                 if (err.rfind("NOTLEADER ", 0) == 0 && err.find("no leader") == std::string::npos) {
-                    leader = err.substr(10);
+                    std::string rest = err.substr(10);
+                    if (const auto sp = rest.find(' '); sp != std::string::npos)
+                        rest.resize(sp);
+                    leader = std::move(rest);
                     continue;
                 }
                 return false;
@@ -3927,9 +4085,9 @@ namespace barch::cluster {
 
         bool runtime_impl::remove(const std::string& id, std::string& err) {
             barch::lock_guard a(admin);
-            auto g0 = open_group(0, {cluster_space, config_space});
-            if (!g0->ready()) {
-                err = g0->not_leader();
+            auto g0 = group_numbered(0);
+            if (!g0 || !g0->ready()) {
+                err = g0 ? g0->not_leader() : std::string("ERR this node is not in a cluster");
                 return false;
             }
             refresh_nodes();
@@ -3952,18 +4110,33 @@ namespace barch::cluster {
                 err = "ERR " + err;
                 return false;
             }
-            for (const auto& k : keys_like("node:" + id + "*"))
-                local(cluster_space, {"DEL", k}, nullptr, err);
+            // Delete exact node:<id> and its node:<id>:* subkeys only (not prefix
+            // matches like node:<id>2) and report DEL failures - TODO 1288.
+            std::vector<std::string> del_keys = keys_like("node:" + id + ":*");
+            del_keys.insert(del_keys.begin(), "node:" + id);
+            bool del_ok = true;
+            std::string del_err;
+            for (const auto& k : del_keys) {
+                std::string e;
+                if (!local(cluster_space, {"DEL", k}, nullptr, e)) {
+                    del_ok = false;
+                    if (del_err.empty()) del_err = e;
+                }
+            }
             refresh_nodes();
+            if (!del_ok) {
+                err = "ERR removed node " + id + " from group 0, but clearing its cluster keys failed: " + del_err;
+                return false;
+            }
             barch::log({"cluster: removed node", (int64_t) num, id});
             return true;
         }
 
         // HEARTBEAT <id> <space> <applied> <term> <leads> ... - on the cluster leader
         bool runtime_impl::heartbeat_in(const std::vector<std::string>& args, std::string& err) {
-            auto g0 = open_group(0, {cluster_space, config_space});
-            if (!g0->ready()) {
-                err = g0->not_leader();
+            auto g0 = group_numbered(0);
+            if (!g0 || !g0->ready()) {
+                err = g0 ? g0->not_leader() : std::string("ERR this node is not in a cluster");
                 return false;
             }
             if (args.size() < 2 || (args.size() - 2) % 4 != 0) {
@@ -4105,6 +4278,12 @@ namespace barch::cluster {
          * that group. Phase 1 takes one data space - TODO 610.
          */
         void runtime_impl::claim_spaces() {
+            // Do not claim before this node has a number (e.g. during INIT) or
+            // concurrently with an in-flight SPLIT/INIT/JOIN - TODO 1288.
+            const auto me = my_num();
+            if (me == 0) return;
+            std::unique_lock<barch::mutex> a(admin, std::try_to_lock);
+            if (!a.owns_lock()) return;
             std::vector<std::string> wanted;
             for (const auto& k : [] {
                 std::vector<std::string> out;
@@ -4126,22 +4305,25 @@ namespace barch::cluster {
                 claimed.insert(s.name);
                 top = std::max(top, s.group);       // read_spaces lists every group of a split space
             }
+            {
+                barch::lock_guard l(groups_lock);
+                for (const auto& [n, g] : groups)
+                    top = std::max(top, n);
+            }
             for (const auto& name : wanted) {
                 if (claimed.count(name) || name == cluster_space || name == config_space || name.empty())
                     continue;
                 std::string err;
-                const auto me = my_num();
                 // split over this many groups, each owning a run of its shards - TODO 615
                 uint32_t of = 1;
                 {
                     std::vector<std::string> v;
                     std::string e;
                     if (local(config_space, {"GET", name + ".raft_groups"}, &v, e) && !v.empty() && !v[0].empty()) {
-                        try {
-                            of = (uint32_t) std::stoul(v[0]);
-                        } catch (...) {
-                            of = 1;
-                        }
+                        uint32_t parsed = 0;
+                        const auto [end, ec] = std::from_chars(v[0].data(), v[0].data() + v[0].size(), parsed);
+                        if (ec == std::errc{} && end == v[0].data() + v[0].size())
+                            of = parsed;
                     }
                     if (of < 1) of = 1;
                     if (of > 16) of = 16;
@@ -4195,6 +4377,44 @@ namespace barch::cluster {
                     barch::err({"cluster: could not record space", name, "-", err});
                 }
             }
+        }
+
+        std::string runtime_impl::heartbeat_leader(const std::string& space_label, bool skip_self) {
+            std::string best;
+            uint64_t best_term = 0;
+            uint64_t best_applied = 0;
+            bool found = false;
+            for (const auto& k : keys_like("node:*:space:" + space_label)) {
+                std::vector<std::string> flat;
+                std::string e;
+                if (!local(cluster_space, {"HGETALL", k}, &flat, e)) continue;
+                auto m = pairs(flat);
+                if (m["leader"] != "1") continue;
+                const auto id = k.substr(5, k.find(':', 5) - 5);
+                if (skip_self && id == node_id) continue;
+                uint64_t term = 0, applied = 0;
+                if (const auto& ts = m["term"]; !ts.empty())
+                    std::from_chars(ts.data(), ts.data() + ts.size(), term);
+                if (const auto& as = m["applied"]; !as.empty())
+                    std::from_chars(as.data(), as.data() + as.size(), applied);
+                std::string rpc;
+                {
+                    barch::lock_guard l(nodes_lock);
+                    for (const auto& n : nodes)
+                        if (n.id == id && !n.rpc.empty()) {
+                            rpc = n.rpc;
+                            break;
+                        }
+                }
+                if (rpc.empty()) continue;
+                if (!found || term > best_term || (term == best_term && applied > best_applied)) {
+                    found = true;
+                    best_term = term;
+                    best_applied = applied;
+                    best = std::move(rpc);
+                }
+            }
+            return best;
         }
 
         /*
@@ -4293,26 +4513,17 @@ namespace barch::cluster {
                 }
                 const bool creator = s.creator == me && !split_born;
                 if (!have_log && !creator) {
-                    // from whoever leads it now, as the heartbeats say; the creator
-                    // may not, or may be gone
-                    std::string from = address_of(s.creator);
-                    for (const auto& k : keys_like("node:*:space:" + s.label())) {
-                        std::vector<std::string> flat;
-                        std::string e;
-                        if (!local(cluster_space, {"HGETALL", k}, &flat, e)) continue;
-                        auto m = pairs(flat);
-                        if (m["leader"] != "1") continue;
-                        const auto id = k.substr(5, k.find(':', 5) - 5);
-                        barch::lock_guard l(nodes_lock);
-                        for (const auto& n : nodes)
-                            if (n.id == id && !n.rpc.empty()) from = n.rpc;
-                    }
+                    // from whoever leads it now (highest term in heartbeats); the
+                    // creator may not lead any more, or may be gone - TODO 1288
+                    std::string from = heartbeat_leader(s.label(), true);
+                    if (from.empty())
+                        from = address_of(s.creator);
                     if (!copy_from(from, {s.name}, err, g->from.load(), g->to.load())) {
                         barch::warn({"cluster: can't join group", (uint64_t) s.group, "for", s.name, "yet -", err});
                         continue;
                     }
                 }
-                if (!start_group(g, me, !have_log && !creator, err))
+                if (!start_group(g, me, !have_log && !creator, err, /*already_bound=*/true))
                     barch::err({"cluster: group", (uint64_t) s.group, "for", s.name, "didn't start -", err});
                 else if (have_log)
                     resume_handoff(g);
@@ -4481,12 +4692,18 @@ namespace barch::cluster {
              * or copying a snapshot, isn't promoted.
              */
             const uint64_t top = r->last_index();
-            for (const auto& m : r->members()) {
+            const auto current_members = r->members();
+            std::set<int32_t> current_learners;
+            for (const auto& m : current_members)
+                if (m.learner) current_learners.insert(m.id);
+            for (auto i = g->learner_marks.begin(); i != g->learner_marks.end();)
+                i = current_learners.count(i->first) ? std::next(i) : g->learner_marks.erase(i);
+            for (const auto& m : current_members) {
                 if (!m.learner) continue;
                 const uint64_t at = r->member_index(m.id);
                 auto [mark, fresh] = g->learner_marks.try_emplace(m.id, top, now);
                 const bool kept_up = !fresh && at >= mark->second.first;
-                if (!kept_up && now - mark->second.second > 3000)
+                if (!kept_up && now - std::min(now, mark->second.second) > 3000)
                     mark->second = {top, now};
                 if (at + 8 < top && !kept_up) continue;
                 g->learner_marks.erase(m.id);
@@ -4583,7 +4800,7 @@ namespace barch::cluster {
             const int32_t preferred = voters[(g->number - 1) % voters.size()];
             if (preferred == r->my_id()) return;
             if (r->member_index(preferred) + 8 < r->last_index()) return;
-            if (now - g->last_handover < 10000) return;
+            if (now - std::min(now, g->last_handover) < 10000) return;
             if (!r->answering(preferred)) return;
             g->last_handover = now;
             if (r->hand_over(preferred))
@@ -4613,7 +4830,7 @@ namespace barch::cluster {
                  * in it is handed to one of them and this copy rebuilt from it. A
                  * group of one has nobody to disagree with.
                  */
-                if (r->members().size() <= 1) {
+                if (r->voters().size() <= 1) {
                     g->needs_rebuild = false;
                     g->rebuild_noted = false;
                 } else if (r->another_voter_answering()) {
@@ -4630,48 +4847,47 @@ namespace barch::cluster {
             if (leader > 0) {
                 from = address_of(leader);
             } else if (!r) {
-                // a previous rebuild stopped the group and its copy failed - TODO 1159:
-                // find who leads the group now from heartbeats or peers' ROUTES
-                if (g->number != 0) {
-                    for (const auto& k : keys_like("node:*:space:" + g->label)) {
-                        std::vector<std::string> flat;
-                        std::string e;
-                        if (!local(cluster_space, {"HGETALL", k}, &flat, e)) continue;
-                        auto m = pairs(flat);
-                        if (m["leader"] != "1") continue;
-                        const auto id = k.substr(5, k.find(':', 5) - 5);
-                        if (id == node_id) continue;
-                        barch::lock_guard l(nodes_lock);
-                        for (const auto& n : nodes)
-                            if (n.id == id && !n.rpc.empty()) from = n.rpc;
-                    }
+                // a previous rebuild stopped the group and its copy failed - TODO 1159,
+                // 1288: ask live peers' ROUTES first (picking the highest epoch) so a
+                // crashed former leader's stale heartbeat cannot wedge rebuild, then
+                // fall back to the highest-term heartbeat leader.
+                std::vector<node_info> peers;
+                {
+                    barch::lock_guard l(nodes_lock);
+                    peers = nodes;
                 }
-                if (from.empty()) {
-                    std::vector<node_info> peers;
-                    {
-                        barch::lock_guard l(nodes_lock);
-                        peers = nodes;
-                    }
-                    const std::string want = " group " + std::to_string(g->number) + " leader ";
-                    for (const auto& n : peers) {
-                        if (n.id == node_id || n.rpc.empty()) continue;
-                        std::vector<std::string> rs;
-                        std::string e;
-                        if (!remote(n.rpc, {"CLUSTER", "ROUTES"}, &rs, e, 3000)) continue;
-                        for (const auto& line : rs) {
-                            const auto pos = line.find(want);
-                            if (pos == std::string::npos) continue;
-                            const auto start = pos + want.size();
-                            const auto end = line.find(' ', start);
-                            const auto addr = line.substr(start, end == std::string::npos ? end : end - start);
-                            if (!addr.empty() && addr != "-" && addr != my_rpc()) {
-                                from = addr;
-                                break;
+                const std::string want = " group " + std::to_string(g->number) + " leader ";
+                uint64_t best_epoch = 0;
+                bool found_route = false;
+                for (const auto& n : peers) {
+                    if (n.id == node_id || n.rpc.empty()) continue;
+                    std::vector<std::string> rs;
+                    std::string e;
+                    if (!remote(n.rpc, {"CLUSTER", "ROUTES"}, &rs, e, 3000)) continue;
+                    for (const auto& line : rs) {
+                        const auto pos = line.find(want);
+                        if (pos == std::string::npos) continue;
+                        const auto start = pos + want.size();
+                        const auto end = line.find(' ', start);
+                        const auto addr = line.substr(start, end == std::string::npos ? end : end - start);
+                        if (addr.empty() || addr == "-" || addr == my_rpc()) continue;
+                        uint64_t epoch = 0;
+                        if (end != std::string::npos) {
+                            const auto ep_pos = line.find("epoch ", end);
+                            if (ep_pos != std::string::npos) {
+                                const auto s = ep_pos + 6;
+                                std::from_chars(line.data() + s, line.data() + line.size(), epoch);
                             }
                         }
-                        if (!from.empty()) break;
+                        if (!found_route || epoch > best_epoch) {
+                            found_route = true;
+                            best_epoch = epoch;
+                            from = addr;
+                        }
                     }
                 }
+                if (from.empty() && g->number != 0)
+                    from = heartbeat_leader(g->label, true);
             }
             if (from.empty()) return;                   // not until there's a leader to copy from
             std::string err;
@@ -4977,7 +5193,10 @@ namespace barch::cluster {
                         std::string answer;
                         if (tx_to(groups[0], tx_abort, {id}, answer, err) != binding::result::committed)
                             continue;
-                        status = "ABORTED";
+                        if (!tx_status_of(groups[0], id, status, err))
+                            continue;
+                        if (status == "PENDING" || status == "none")
+                            continue;
                     }
                     op = status == "COMMITTED" ? tx_commit : tx_abort;
                     because = "its home, group " + std::to_string(groups[0]) + ", has it " + status;
@@ -5114,6 +5333,12 @@ namespace barch::cluster {
                 std::string answer;
                 if (tx_to(home, tx_abort, {holder}, answer, why) != binding::result::committed)
                     return false;
+                if (!tx_status_of(home, holder, status, why))
+                    return false;
+                if (status != "ABORTED") {
+                    why = "transaction " + holder + " is " + status + " at its home";
+                    return false;
+                }
             }
             if (at != home) {
                 std::string answer;
@@ -5153,7 +5378,7 @@ namespace barch::cluster {
                                          const std::function<void()>& shrink) {
             barch::lock_guard l(handoffs_lock);
             shrink();
-            handoffs.push_back({from_group, space, m, b, h, label, voters});
+            handoffs.push_back({from_group, space, m, b, h, label, voters, now_ms()});
         }
 
         std::string runtime_impl::raft_endpoint(int32_t num, uint32_t group) {
@@ -5376,12 +5601,33 @@ namespace barch::cluster {
                         if (auto r = old->rg()) r->clear_handoff();
                     continue;
                 }
-                ng->initial_members = ho.voters;
+                const bool is_voter = std::find(ho.voters.begin(), ho.voters.end(), me) != ho.voters.end();
                 bool known = me != 0;
-                for (const auto id : ho.voters)
-                    known = known && !raft_endpoint(id, ho.h).empty();
+                if (is_voter) {
+                    for (const auto id : ho.voters)
+                        known = known && !raft_endpoint(id, ho.h).empty();
+                }
+                if (is_voter && !known) {
+                    // If a voter from the handoff was later removed from the cluster,
+                    // waiting forever blocks open_spaces() from joining the group - TODO 1288.
+                    const uint64_t now = now_ms();
+                    if (ho.queued_at != 0 && now - std::min(now, ho.queued_at) > 10000) {
+                        barch::warn({"cluster: dropping stale hand-off to group", (uint64_t) ho.h,
+                                     "- a member is no longer in the cluster; joining from open_spaces"});
+                        if (old)
+                            if (auto r = old->rg()) r->clear_handoff();
+                        continue;
+                    }
+                    barch::warn({"cluster: group", (uint64_t) ho.h, "for", ho.label,
+                                 "didn't start yet - a member's address isn't known"});
+                    again.push_back(ho);
+                    continue;
+                }
+                // A learner in the old group is not in ho.voters: start the new group
+                // in join mode so its leader's reconcile() adds us as a learner - TODO 1288.
+                ng->initial_members = is_voter ? ho.voters : std::vector<int32_t>{};
                 std::string err;
-                if (!known || !start_group(ng, me, false, err)) {
+                if (!known || !start_group(ng, me, !is_voter, err)) {
                     barch::warn({"cluster: group", (uint64_t) ho.h, "for", ho.label, "didn't start yet -",
                                  known ? err : std::string("a member's address isn't known")});
                     again.push_back(ho);
@@ -5414,9 +5660,9 @@ namespace barch::cluster {
          */
         bool runtime_impl::split(const std::string& label, std::vector<std::string>& out, std::string& err) {
             barch::lock_guard one_at_a_time(admin);
-            auto g0 = open_group(0, {cluster_space, config_space});
-            if (!g0->ready()) {
-                err = g0->not_leader();
+            auto g0 = group_numbered(0);
+            if (!g0 || !g0->ready()) {
+                err = g0 ? g0->not_leader() : std::string("ERR this node is not in a cluster");
                 return false;
             }
             const auto all = read_spaces();
@@ -5446,7 +5692,8 @@ namespace barch::cluster {
                 if (i != groups.end()) g = i->second;
                 for (const auto& [n, x] : groups) top = std::max(top, n);
             }
-            if (!g || !g->rg()) {
+            auto r = g ? g->rg() : nullptr;
+            if (!g || !r) {
                 err = "ERR group " + label + " isn't running here";
                 return false;
             }
@@ -5500,7 +5747,7 @@ namespace barch::cluster {
             }
             // the group's leader hands off; every node is in every group, so this one
             // knows who that is
-            const int32_t leader = g->rg()->leader_id();
+            const int32_t leader = r->leader_id();
             const auto me = my_num();
             if (done) {
                 // recorded below
@@ -5513,8 +5760,13 @@ namespace barch::cluster {
                     err = "TRYAGAIN " + label + " has no leader yet";
                     return false;
                 }
-                if (!remote(where, {"CLUSTER", "HANDOFF", std::to_string(target->group), std::to_string(m),
-                                    std::to_string(h), new_label}, nullptr, err, 30000))
+                const std::string g_str = std::to_string(target->group);
+                const std::string m_str = std::to_string(m);
+                const std::string h_str = std::to_string(h);
+                const std::string proof = sign_words(barch::get_cluster_secret(), "handoff",
+                                                     {g_str, m_str, h_str, new_label});
+                if (!remote(where, {"CLUSTER", "HANDOFF", g_str, m_str, h_str, new_label, proof},
+                            nullptr, err, 30000))
                     return false;
             }
             // every group of the space, its run as it is now
@@ -5734,13 +5986,22 @@ namespace barch::cluster {
              * leader whether it has one, XFORWARD puts one in its log and XCLOSE closes
              * it. The two that write are signed with the cluster secret.
              */
+            // Strict unsigned parser for internal group/shard IDs - TODO 1288.
+            auto parse_u32 = [](const std::string& s, uint32_t& v) {
+                const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+                return ec == std::errc{} && end == s.data() + s.size();
+            };
+            auto parse_size = [](const std::string& s, size_t& v) {
+                const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+                return ec == std::errc{} && end == s.data() + s.size();
+            };
+            auto parse_group = [&](const std::string& s) -> std::shared_ptr<group_rt> {
+                uint32_t n = 0;
+                return parse_u32(s, n) ? group_numbered(n) : nullptr;
+            };
             // how far a group has applied here - TODO 690
             if (sub == "APPLIED" && args.size() == 2) {
-                std::shared_ptr<group_rt> h;
-                try {
-                    h = group_numbered((uint32_t) std::stoul(args[1]));
-                } catch (const std::exception&) {
-                }
+                auto h = parse_group(args[1]);
                 if (!h) {
                     err = "ERR no such group";
                     return false;
@@ -5755,11 +6016,7 @@ namespace barch::cluster {
              */
             if ((sub == "TXSTATE" && args.size() == 3) || (sub == "TXINFO" && args.size() == 3)
                 || (sub == "TXFORWARD" && args.size() >= 5)) {
-                std::shared_ptr<group_rt> h;
-                try {
-                    h = group_numbered((uint32_t) std::stoul(args[1]));
-                } catch (const std::exception&) {
-                }
+                auto h = parse_group(args[1]);
                 if (!h) {
                     err = "ERR no such group";
                     return false;
@@ -5778,9 +6035,10 @@ namespace barch::cluster {
                     return true;
                 }
                 int op = 0;
-                try {
-                    op = std::stoi(args[2]);
-                } catch (const std::exception&) {
+                {
+                    const auto [end, ec] = std::from_chars(args[2].data(), args[2].data() + args[2].size(), op);
+                    if (ec != std::errc{} || end != args[2].data() + args[2].size())
+                        op = 0;
                 }
                 if (op != tx_prepare && op != tx_commit && op != tx_abort) {
                     err = "ERR no such transaction step";
@@ -5799,11 +6057,7 @@ namespace barch::cluster {
                 return true;
             }
             if (sub == "XSTATE" && args.size() == 3) {
-                std::shared_ptr<group_rt> h;
-                try {
-                    h = group_numbered((uint32_t) std::stoul(args[1]));
-                } catch (const std::exception&) {
-                }
+                auto h = parse_group(args[1]);
                 if (!h) {
                     err = "ERR no such group";
                     return false;
@@ -5817,11 +6071,7 @@ namespace barch::cluster {
             }
             // a command entry for a group led here, from a member that doesn't lead it - TODO 690
             if (sub == "XCOMMAND" && args.size() >= 6) {
-                std::shared_ptr<group_rt> h;
-                try {
-                    h = group_numbered((uint32_t) std::stoul(args[1]));
-                } catch (const std::exception&) {
-                }
+                auto h = parse_group(args[1]);
                 if (!h) {
                     err = "ERR no such group";
                     return false;
@@ -5834,6 +6084,9 @@ namespace barch::cluster {
                 }
                 reply_ptr reply;
                 const std::vector<std::string> argv(words.begin() + 1, words.end());
+                group_command_guard guard;
+                if (!quiescing && h->ready())
+                    guard.mark_space(words[0]);
                 if (h->commit_command(words[0], argv, reply, err) != binding::result::committed)
                     return false;
                 const auto e = reply ? reply->error() : std::string();
@@ -5842,11 +6095,7 @@ namespace barch::cluster {
                 return true;
             }
             if ((sub == "XFORWARD" && args.size() >= 6) || (sub == "XCLOSE" && args.size() == 4)) {
-                std::shared_ptr<group_rt> h;
-                try {
-                    h = group_numbered((uint32_t) std::stoul(args[1]));
-                } catch (const std::exception&) {
-                }
+                auto h = parse_group(args[1]);
                 if (!h) {
                     err = "ERR no such group";
                     return false;
@@ -5866,23 +6115,22 @@ namespace barch::cluster {
                 out.push_back("OK");
                 return true;
             }
-            if (sub == "HANDOFF" && args.size() == 5) {
-                std::shared_ptr<group_rt> g;
-                uint32_t n = 0, h = 0;
-                size_t m = 0;
-                try {
-                    n = (uint32_t) std::stoul(args[1]);
-                    m = std::stoull(args[2]);
-                    h = (uint32_t) std::stoul(args[3]);
-                } catch (...) {
-                    err = "ERR CLUSTER HANDOFF group shard new-group label";
+            if (sub == "HANDOFF" && args.size() == 6) {
+                const auto secret = barch::get_cluster_secret();
+                if (secret.empty() || !same_signature(args[5], sign_words(secret, "handoff",
+                                                                          {args[1], args[2], args[3], args[4]}))) {
+                    err = "ERR not signed with this cluster's secret";
                     return false;
                 }
-                {
-                    barch::lock_guard l(groups_lock);
-                    auto i = groups.find(n);
-                    if (i != groups.end()) g = i->second;
+                uint32_t n = 0, h = 0;
+                size_t m = 0;
+                if (!parse_u32(args[1], n) || !parse_size(args[2], m) || !parse_u32(args[3], h)
+                    || n == 0 || h == 0 || h == n || args[4].empty()
+                    || args[4].find_first_of(" \t\r\n") != std::string::npos) {
+                    err = "ERR CLUSTER HANDOFF group shard new-group label proof";
+                    return false;
                 }
+                auto g = group_numbered(n);
                 if (!g) {
                     err = "ERR no group " + args[1] + " here";
                     return false;

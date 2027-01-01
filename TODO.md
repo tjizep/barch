@@ -4815,3 +4815,10 @@
 1284. [Done] Guarded `queue_file::queue_file()` file descriptor on throw paths and added FD-leak regression test [01-01-2027] Nr 1228 86ab31e
 
 1285. [Done] Numbered RESP parser errors under `redis::parse_error`, counted per-code stats quietly, and exported them via `INFO errors`, `STATS`, and `repl_stats` [01-01-2027] Nr 1229 86ab31e
+
+
+1286. [Done] Cluster & Raft audit Phase 1: fixed `group_store` snapshot/flush/FD/rewrite bugs, `raft_group` start/stop/confirm_leader bugs, and entry/hook parsing [01-01-2027] Nr 1230 cb8d580
+
+1287. [Done] Cluster & Raft audit Phase 2: fixed `cluster.cpp` commit-thread deadlocks, tx isolation bypasses, `apply_x` filtering/pruning, `machine::commit` replay bugs, and `expire_spreads` re-blocking [01-01-2027] Nr 1231 cb8d580
+
+1288. [Done] Cluster & Raft audit Phase 3: fixed split/rebuild/handoff bugs, added `CLUSTER HANDOFF` auth, fixed `admit`/`remove`/`export`/`join` bugs, and denoised `cluster.cpp` [01-01-2027] Nr 1232 cb8d580

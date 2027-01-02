@@ -55939,3 +55939,21 @@ Test: Rebuilt ASan+UBSan `barch` and `barchd`, verified `crontest.py`,
 Local `cmake-build-tsan` could not reconfigure offline because its
 `_deps/crow-src` checkout was absent; verified lock graph directly so
 `lifecycle_mu()` is a leaf lock in both files.
+
+
+## 1238. Fixed `TestCrossSpaceState` background-compression race [02-01-2027]
+
+TODO 1294. Arch Linux CI (`run #53264597069`) passed 388/389 tests and failed
+only `TestCrossSpaceState` on `both values compressed`. Background compression
+on the maintenance thread can compress a key between `SET` and `COMPRESS`, in
+which case `COMPRESS` returns `0` (`cl->is_compressed() == compress`, same race
+as TODO 954).
+
+Changed:
+- `test/crossspacestatetest.py`: added `ensure_compressed()` (matching
+  `retrievedicttest.py`) to verify via `DECOMPRESS` + `COMPRESS` whenever
+  `COMPRESS` returns `0`, and used it in both `compressed()` and the
+  `moved`/`copied` check.
+
+Test: Ran `test/crossspacestatetest.py` 3x against ASan+UBSan `barchd`; all 3
+passed with 0 failures.

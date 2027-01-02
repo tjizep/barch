@@ -50,13 +50,24 @@ def answer(f):
         return "error: %s" % e
 
 
+def ensure_compressed(r, key):
+    # Background compression can compress a key between SET and COMPRESS,
+    # making COMPRESS return 0 (TODO 954). Confirm via DECOMPRESS + COMPRESS.
+    if r.execute_command("COMPRESS", key) == 1:
+        return True
+    if r.execute_command("DECOMPRESS", key) != 1:
+        return False
+    r.execute_command("COMPRESS", key)
+    return True
+
+
 def compressed(r, value):
-    # the value under a fresh key, compressed, or None if COMPRESS refused it
+    # the value under a fresh key, compressed, or False if COMPRESS refused it
     key = "probe"
     r.set(key, value)
-    done = r.execute_command("COMPRESS", key)
+    done = ensure_compressed(r, key)
     r.delete(key)
-    return done == 1
+    return done
 
 
 def main():
@@ -81,8 +92,8 @@ def main():
             # compressed values into a space with no dictionary of its own
             r.set("moved", text)
             r.set("copied", text)
-            check(r.execute_command("COMPRESS", "moved") == 1
-                  and r.execute_command("COMPRESS", "copied") == 1, "both values compressed")
+            check(ensure_compressed(r, "moved") and ensure_compressed(r, "copied"),
+                  "both values compressed")
             check(r.execute_command("MOVE", "moved", 1) == 1, "MOVE into db1")
             check(r.execute_command("COPY", "copied", "copied", "DB", 1) == 1, "COPY DB into db1")
             db1 = space("db1")

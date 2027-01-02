@@ -4833,3 +4833,5 @@
 1292. [Done] Fixed Windows CI `TestTxGates` `WinError 32` hold-file sharing race in `src/cluster_api.cpp` (`FILE_SHARE_DELETE` / `filesystem::exists`) and `test/txgatestest.py` [01-01-2027] Nr 1236 3156d62
 
 1293. [Done] Fixed TSan `lock-order-inversion` between `lifecycle_mu()` and `srv_mut()` in `cron::start()` and `mq::start()`/`stop_consumer()` [02-01-2027] Nr 1237 cfc03f3
+
+1294. [Done] Fixed Arch CI `TestCrossSpaceState` `COMPRESS` vs background compression race (TODO 954) in `test/crossspacestatetest.py` [02-01-2027] Nr 1238 2c0967f

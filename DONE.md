@@ -55915,3 +55915,27 @@ Changed:
 
 Test: ASan+UBSan `barchd` built cleanly, `test/txgatestest.py` passed, and
 `ci/thread_safety.sh` passed with zero errors.
+
+
+## 1237. Fixed TSan lock-order inversion between `lifecycle_mu()` and `srv_mut()` [02-01-2027]
+
+TODO 1293. Both TSan CI jobs (`ubuntu-tsan` and `cluster-tsan`) on `cfc03f3`
+failed solely on `lock-order-inversion` warnings (106 of 106 reports, zero data
+races): `cron::start()` and `mq::start()` locked `lifecycle_mu()` before
+calling `barch::server::worker_io()` (which locks `srv_mut()`), reversing the
+`srv_mut() -> lifecycle_mu()` order used by `server::start()` and
+`server::stop()`.
+
+Changed:
+- `src/cron.cpp`: called `barch::server::worker_io()` before locking
+  `lifecycle_mu()` in `start()`, and moved `s->begin()` outside `lifecycle_mu()`.
+- `src/queue_service.cpp`: called `barch::server::worker_io()` before locking
+  `lifecycle_mu()` in `start()`, moved `c->begin()` outside `lifecycle_mu()`,
+  and released `lifecycle_mu()` in `stop_consumer()` right after clearing
+  `current()` (before locking `post_mu` or waiting).
+
+Test: Rebuilt ASan+UBSan `barch` and `barchd`, verified `crontest.py`,
+`queuetest.py`, `clusterqueuetest.py`, and `ci/thread_safety.sh` (0 errors).
+Local `cmake-build-tsan` could not reconfigure offline because its
+`_deps/crow-src` checkout was absent; verified lock graph directly so
+`lifecycle_mu()` is a leaf lock in both files.

@@ -741,16 +741,23 @@ std::string status() {
  * server, so in practice the second call is the one that arms it - see TODO 271.
  */
 void start() {
-    std::lock_guard g(lifecycle_mu());
     if (load_slot(current()))
         return; // already armed; a second call is the one server::start() makes
+    // worker_io() takes srv_mut; call it before lifecycle_mu() to match
+    // server::start()/stop() lock order (srv_mut -> lifecycle_mu) - TODO 1293.
     auto* io = barch::server::worker_io();
     if (!io) {
         barch::log({"cron waiting for a server to schedule on"});
         return;
     }
-    auto s = std::make_shared<scheduler>(*io);
-    store_slot<scheduler>(current(), s);
+    std::shared_ptr<scheduler> s;
+    {
+        std::lock_guard g(lifecycle_mu());
+        if (load_slot(current()))
+            return;
+        s = std::make_shared<scheduler>(*io);
+        store_slot<scheduler>(current(), s);
+    }
     s->begin();
 }
 

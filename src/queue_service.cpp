@@ -1624,26 +1624,36 @@ std::string status() {
 }
 
 void start() {
-    std::lock_guard lifecycle(lifecycle_mu());
     if (load_slot(current()))
         return;                 // already armed, the same as cron::start
+    // worker_io() takes srv_mut; call it before lifecycle_mu() to match
+    // server::start()/stop() lock order (srv_mut -> lifecycle_mu) - TODO 1293.
     auto* io = barch::server::worker_io();
     if (!io) {
         barch::log({"queues waiting for a server to consume on"});
         return;
     }
-    auto c = std::make_shared<consumer>(*io);
-    store_slot<consumer>(current(), c);
+    std::shared_ptr<consumer> c;
+    {
+        std::lock_guard lifecycle(lifecycle_mu());
+        if (load_slot(current()))
+            return;
+        c = std::make_shared<consumer>(*io);
+        store_slot<consumer>(current(), c);
+    }
     c->begin();
 }
 
 namespace {
 void stop_consumer(bool wait_for_handlers) {
-    std::lock_guard lifecycle(lifecycle_mu());
-    auto c = load_slot(current());
-    if (!c)
-        return;
-    store_slot<consumer>(current(), nullptr);
+    std::shared_ptr<consumer> c;
+    {
+        std::lock_guard lifecycle(lifecycle_mu());
+        c = load_slot(current());
+        if (!c)
+            return;
+        store_slot<consumer>(current(), nullptr);
+    }
     {
         // no wake decided before this posts after it - TODO 941
         std::lock_guard g(c->post_mu);

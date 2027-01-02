@@ -4831,3 +4831,5 @@
 1291. [Done] Queues, Cron & Streams audit Phase 3: fixed queue_service consumer shutdown UAF, split-space Raft publish, blocked-delivery STARTED leak, publish_views starvation, settle/timer/backoff bugs, and denoising [01-01-2027] Nr 1235 3156d62
 
 1292. [Done] Fixed Windows CI `TestTxGates` `WinError 32` hold-file sharing race in `src/cluster_api.cpp` (`FILE_SHARE_DELETE` / `filesystem::exists`) and `test/txgatestest.py` [01-01-2027] Nr 1236 3156d62
+
+1293. [Done] Fixed TSan `lock-order-inversion` between `lifecycle_mu()` and `srv_mut()` in `cron::start()` and `mq::start()`/`stop_consumer()` [02-01-2027] Nr 1237 cfc03f3

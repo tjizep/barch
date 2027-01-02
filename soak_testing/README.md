@@ -22,8 +22,12 @@ TODO 1068.
 | `workload` | `barch-antithesis-workload` | Forms the cluster, then runs the drivers. |
 
 At start, the workload's `setup.py` runs `CLUSTER INIT` on n1 and joins n2 and n3.
-It turns on Raft for the `kv`, `reads` and `locks` spaces. Then it signals
-`setup_complete`. Antithesis starts faults after that.
+It applies a seed-driven profile from `SOAK_SEED` (`raft_snapshot_entries`,
+`compression` with trained dictionaries, `active_defrag`, and `kv` storage mode:
+`ordered`, `unordered`, or `range`), turns on Raft for `kv`, `reads`, `locks`,
+`lists`, `tx`, `structs`, and `queues`, seeds the `tx` accounts, and installs
+the `SOAK_TAKE` queue handler. Then it signals `setup_complete`. Antithesis
+starts faults after that.
 
 ## The test template
 
@@ -35,11 +39,13 @@ The scripts are in `test/v1/barch/`. Antithesis runs them by their name prefix.
 | `parallel_driver_reads` | A follower read after `CLUSTER AFTER <index>` returns the write at that index, or is redirected. |
 | `parallel_driver_locks` | A renewed lock gets a higher token. Every grant goes in the ledger. |
 | `parallel_driver_lists` | Appends unique values to four shared lists with RPUSH and reads them whole with LRANGE, on the leader. Every operation goes in the history. |
-| `parallel_driver_tx` | Runs concurrent cross-group `BEGINTX` / `COMMITTX` balance transfers and range walks in `tx`. |
+| `parallel_driver_tx` | Runs concurrent 2- and 3-account cross-group `BEGINTX` / `COMMITTX` balance transfers and range walks in `tx`. |
+| `parallel_driver_structs` | Runs `MSET`/`MGET`, `HSET`/`HINCRBY`/`HDEL`, `ZADD`/`ZSCORE`/`ZRANGE`/`ZREM`, and `DEL` + short-TTL churn in `structs`. |
+| `parallel_driver_queue` | Pushes messages to the replicated `soakq` queue in `queues` and checks `QUEUE STATUS`. |
 | `singleton_driver_split` | Splits `tx` via `CLUSTER SPLIT` (up to 4 groups) while transfers and faults run. |
-| `singleton_driver_membership` | Adds n4 if it's out, removes it if it's in. It asserts nothing itself. Only the weekly run turns it on. |
+| `singleton_driver_membership` | Adds n4 if it's out, removes it if it's in. In `soak.sh`, removed `n4` Raft state is wiped between rounds so membership churn repeats every round. |
 | `anytime_leader_check` | No two nodes lead one group in one term. |
-| `eventually_converge` | After faults stop: every group of every space settles on one leader and applied index, members agree on the digest, no acknowledged write is lost, counters stay in range, no two lock grants share a token, and `tx` balances conserve their sum. |
+| `eventually_converge` | After faults stop: waits for `soakq` to drain, then checks that every group of every space settles on one leader and applied index, members agree on the digest, no acknowledged write is lost, KV and hash counters stay in range, sorted-set scores match, every queued message was delivered, no two lock grants share a token, and `tx` balances conserve their sum. |
 | `eventually_linearizable` | After faults stop: reads each list once more, then checks every list history with `lib/listcheck.py`. |
 | `finally_digest` | The same checks as `eventually_converge`, at the end. |
 
@@ -160,11 +166,13 @@ the fault for 1 to 8 seconds, heals it, and waits up to 4 seconds. The faults:
 
 | Fault | What it does | Heal |
 |---|---|---|
-| `kill` | `docker kill -s KILL` | `docker start`; the node keeps `/data` |
+| `kill` | `docker kill -s KILL` on a random voter | `docker start`; the node keeps `/data` |
+| `kill-leader` | `docker kill -s KILL` on a current Raft leader | `docker start`; the node keeps `/data` |
 | `pause` | `docker pause` | `docker unpause` |
 | `isolate` | iptables drops traffic to and from the other nodes | flush the rules |
 | `delay` | tc netem, 300 ms +-150 ms | remove the qdisc |
 | `loss` | tc netem, 20% packet loss | remove the qdisc |
+| `reorder` | tc netem, 100 ms +-50 ms with 25% packet reorder | remove the qdisc |
 
 iptables and tc run in the `barch-at-nemesis` image inside the node's network
 namespace. The nodes get no extra capabilities. Clocks are not skewed, because

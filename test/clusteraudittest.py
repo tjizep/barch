@@ -16,6 +16,8 @@ Covers:
     group of the space is rebuilding.
   - TODO 1162 / 1163: range-walk transactions and a second split on an already
     split group keep fences intact and converge with zero strays.
+  - TODO 1297: CLUSTER SPLIT followed immediately by CLUSTER REMOVE of a 4th
+    voter starts the split-born group on surviving voters without data loss.
 
 Ports are BARCH_TEST_PORT and the 19 after it.
 """
@@ -84,6 +86,8 @@ def arm(n, name, action, group=None):
 
 
 def disarm(n, name, action):
+    if "BARCH_TEST_POINT_DIR" not in n.env:
+        return
     p = point_path(n, name, "." + action)
     if os.path.exists(p):
         os.remove(p)
@@ -382,8 +386,8 @@ try:
         check(wait_for(60, lambda: len(set(n.digest(SPACE)[0] for n in nodes)) == 1),
               "orders converged again after second group rebuild")
 
-    # ---- 4. TODO 1162 / 1163: range-walk tx + second split on already split group ----
-    print("TODO 1162/1163: range-walk tx and second split on already-split group")
+    # ---- 4. TODO 1162 / 1163 / 1297: range-walk tx + split racing with REMOVE ----
+    print("TODO 1162/1163/1297: range-walk tx and second split racing with CLUSTER REMOVE")
     tx_ok = False
     for _ in range(20):
         c = nodes[0].client(SPACE)
@@ -402,12 +406,46 @@ try:
                 pass
             time.sleep(0.1)
     check(tx_ok, "range-walk transaction committed on split space")
-    res2 = split(SPACE)
+
+    # Join a 4th node, write keys across all shards, then split and immediately
+    # REMOVE node 4 so process_handoffs sees node 4 missing from cluster - TODO 1297.
+    n4 = clusternodes.Node(3, BASE, BINARY, ["raft_snapshot_entries=40"])
+    nodes.append(n4)
+    n4.start()
+    n4.client().execute_command("CLUSTER", "JOIN", "127.0.0.1", str(nodes[0].port))
+    check(wait_for(60, lambda: all(
+        len(groups_of(n, SPACE)) == 2
+        and all("members 4" in info[3] and "learners 0" in info[3] for info in groups_of(n, SPACE).values())
+        for n in nodes
+    )), "4th node joined both orders groups as a voter")
+    sr_keys = ["sr-%03d" % i for i in range(64)]
+    for k in sr_keys:
+        set_following(SPACE, k, "v-" + k, nodes[:3])
+    n4_id = str(n4.client().execute_command("REPLNODE")).split()[0]
+
+    res2 = split(SPACE, nodes[:3])
     check(res2.startswith("OK %s/2 group " % SPACE), "second split of orders succeeded (%s)" % res2)
+    removed = False
+    for _ in range(40):
+        cl_leader = leader_of(nodes[:3], "cluster")
+        if cl_leader is None:
+            time.sleep(0.1)
+            continue
+        try:
+            cl_leader.client().execute_command("CLUSTER", "REMOVE", n4_id)
+            removed = True
+            break
+        except redis.ResponseError:
+            time.sleep(0.1)
+    check(removed, "CLUSTER REMOVE of 4th node right after split succeeded")
+    n4.stop()
+    nodes.pop()
+
     check(wait_for(60, lambda: all((SPACE + "/2") in groups_of(n, SPACE)
                                    and "members 3" in groups_of(n, SPACE)[SPACE + "/2"][3]
+                                   and "learners 0" in groups_of(n, SPACE)[SPACE + "/2"][3]
                                    for n in nodes)),
-          "all three members joined orders/2")
+          "all three surviving voters started orders/2 and removed node 4")
     strays = sum(
         int(m.group(1))
         for n in nodes
@@ -418,6 +456,8 @@ try:
     check(strays == 0, "zero strays across all groups and nodes (%d)" % strays)
     check(wait_for(60, lambda: len(set(n.digest(SPACE)[0] for n in nodes)) == 1),
           "all three members converge after second split")
+    missing_sr = sum(1 for k in sr_keys if get_following(SPACE, k) != "v-" + k)
+    check(missing_sr == 0, "all 64 keys across all shards intact after split+remove (%d missing)" % missing_sr)
 finally:
     for n in nodes:
         for name in ("rebuild_copy", "rebuild_copied"):

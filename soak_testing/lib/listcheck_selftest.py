@@ -210,12 +210,13 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         write(d, [("p1", "append", "l:111:0", "a", 0, 10, "ok"),
                   ("p2", "append", "l:222:0", "b", 0, 10, "ok")])
+        got_keys = listcheck.keys([d])
         loaded, _ = listcheck.load([d])
         listcheck.edn(loaded, os.path.join(d, "h.edn"))
         keys = {line.split("[:append ")[1].split()[0]
                 for line in open(os.path.join(d, "h.edn")) if ":append" in line}
-    ok = len(keys) == 2
-    print("  %-66s %s" % ("the EDN keeps l:111:0 and l:222:0 apart (%d keys)" % len(keys),
+    ok = len(keys) == 2 and got_keys == ["l:111:0", "l:222:0"]
+    print("  %-66s %s" % ("keys() and EDN keep l:111:0 and l:222:0 apart (%d keys)" % len(keys),
                           "pass" if ok else "FAIL"))
     failures += not ok
     for name, (want, ops) in CASES.items():

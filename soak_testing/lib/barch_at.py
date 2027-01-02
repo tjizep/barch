@@ -46,7 +46,9 @@ READS = "reads"
 LOCKS = "locks"
 LISTS = "lists"
 TX = "tx"
-SPACES = (KV, READS, LOCKS, LISTS, TX)
+STRUCTS = "structs"
+QUEUES = "queues"
+SPACES = (KV, READS, LOCKS, LISTS, TX, STRUCTS, QUEUES)
 TX_ACCOUNTS = 16
 TX_INITIAL = 1000
 
@@ -269,6 +271,18 @@ class Ledger:
     def grant(self, space, lock, token, owner):
         self.record("L", space, lock, token, owner)
 
+    def hcounter_intent(self, space, key, field, value):
+        self.record("HI", space, key, field, value)
+
+    def hcounter_acked(self, space, key, field, value):
+        self.record("HA", space, key, field, value)
+
+    def zmember(self, space, key, member, score):
+        self.record("Z", space, key, member, score)
+
+    def queued(self, space, queue_name, msg):
+        self.record("Q", space, queue_name, msg)
+
 
 class History:
     """
@@ -356,6 +370,35 @@ def read_ledgers():
                 elif p[0] == "L" and len(p) == 5:
                     grants.append((p[1], p[2], int(p[3]), p[4]))
     return intents, acked, grants
+
+
+def read_extra_ledgers():
+    """ledger records from structs and queue drivers:
+    (h_intents, h_acked, z_acked, q_acked)."""
+    h_intents, h_acked, z_acked, q_acked = {}, {}, {}, {}
+    for path in sorted(glob.glob(os.path.join(LEDGER_DIR, "*.log"))):
+        with open(path) as f:
+            for line in f:
+                if not line.endswith("\n"):
+                    continue
+                p = line.split()
+                if p[0] == "HI" and len(p) == 5:
+                    h_intents.setdefault((p[1], p[2], p[3]), set()).add(int(p[4]))
+                elif p[0] == "HA" and len(p) == 5:
+                    h_acked.setdefault((p[1], p[2], p[3]), set()).add(int(p[4]))
+                elif p[0] == "Z" and len(p) == 5:
+                    z_acked[(p[1], p[2], p[3])] = float(p[4])
+                elif p[0] == "Q" and len(p) == 4:
+                    q_acked.setdefault((p[1], p[2]), set()).add(p[3])
+    return h_intents, h_acked, z_acked, q_acked
+
+
+def should_continue(n, limit, stop_path=None):
+    """True while a driver should keep running: until stop_path exists when
+    set, otherwise until n reaches limit."""
+    if stop_path:
+        return not os.path.exists(stop_path)
+    return n < limit
 
 
 def wait_until(f, attempts=600, pause=0.1):

@@ -8,12 +8,15 @@ and CLUSTER AFTER <index>. A node may refuse that read, but if it answers, the
 answer must be the write.
 """
 import os
+import time
 
 import redis
 
 import barch_at as at
 
 OPS = int(os.environ.get("DRIVER_OPS", "100"))
+LEDGER_CAP = int(os.environ.get("READS_LEDGER_CAP", "48"))
+STOP = os.environ.get("DRIVER_STOP")
 SPACE = at.READS
 
 
@@ -22,13 +25,23 @@ def main():
     ledger = at.Ledger("reads")
     tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
     answered = 0
-    for n in range(OPS):
-        key, value = "r:%s-%d" % (tag, n), "v%d" % n
-        ledger.intent(SPACE, key, value)
+    ledgered = 0
+    n = 0
+    while at.should_continue(n, OPS, STOP):
+        record = ledgered < LEDGER_CAP
+        key = ("r:%s-%d" % (tag, n)) if record else ("rlive:%s-%d" % (tag, n % 16))
+        value = "v%d" % n
+        n += 1
+        if record:
+            ledger.intent(SPACE, key, value)
         status, _ = cl.call("SET", key, value)
         if status != at.OK:
+            if STOP:
+                time.sleep(0.02)
             continue
-        ledger.acked(SPACE, key, value)
+        if record:
+            ledger.acked(SPACE, key, value)
+            ledgered += 1
         try:
             index = cl.conn(cl.target).execute_command("CLUSTER", "INDEX", SPACE)
         except (redis.RedisError, OSError):
@@ -55,6 +68,8 @@ def main():
         at.check(got == value, "a read after CLUSTER AFTER sees the write it names",
                  {"host": host, "key": key, "index": index, "want": value, "got": got})
         at.sometimes(True, "a follower read after CLUSTER AFTER was answered")
+        if STOP:
+            time.sleep(0.02)
     at.say("reads driver: %d reads answered" % answered)
 
 

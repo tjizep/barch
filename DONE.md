@@ -55957,3 +55957,120 @@ Changed:
 
 Test: Ran `test/crossspacestatetest.py` 3x against ASan+UBSan `barchd`; all 3
 passed with 0 failures.
+
+
+## 1239. Fixed Saturday 10-round Soak CI OOM kill in `eventually_linearizable` [02-01-2027]
+
+TODO 1295. Soak CI (`run #53273667243`, Saturday 10-round run, seed
+`1798879312`) had zero data/linearizability anomalies: rounds 1–5 passed with
+`0 anomalies` (135,820 ops), and in round 6 both `eventually_converge` and
+`finally_digest` passed (`5112` keys, `tx total 16000`), while
+`eventually_linearizable` was OOM-killed (`Killed`) after 186 s. Three issues
+compounded:
+- `eventually_linearizable` called `listcheck.load([at.HISTORY_DIR])` twice
+  without releasing the first `ops`, holding two full copies of all rounds'
+  histories in RAM simultaneously.
+- `parallel_driver_lists` hammered only 4 keys for ~35 s per round (~3,375
+  items/list), producing quadratic `O(L^2)` JSONL histories (~475 MB/round;
+  551 MB compressed artifact by round 6).
+- `listcheck.py` created duplicate uninterned Python strings for every read
+  element in `load()` and pre-formatted every EDN line in RAM inside `edn()`.
+
+Changed:
+- `soak_testing/lib/listcheck.py`: added `keys()` to scan only `"invoke"` lines
+  without parsing read arrays; interned repeated strings (`p`, `k`, values) in
+  `load()`; switched `edn()` to compact event tuples formatted while streaming
+  to disk.
+- `soak_testing/test/v1/barch/eventually_linearizable`: used `listcheck.keys()`
+  for the final-read pass so `listcheck.load()` runs once instead of twice.
+- `soak_testing/test/v1/barch/parallel_driver_lists`: rotated shared list keys
+  on a 2-second wall-clock bucket (`LIST_ROTATE_S`, default `2`) during
+  time-bounded (`LIST_STOP`) soak rounds so concurrent drivers keep contending
+  on the same 4 lists while each list stays short.
+- `soak_testing/lib/listcheck_selftest.py`: added `listcheck.keys()` check.
+
+Test: `listcheck_selftest.py` (all 13 planted cases + 3000 random histories) and
+`nemesis_selftest.py` passed. Synthetic 10-round benchmark (`288,000` ops, `720`
+keys): `47.3 MB` JSONL, `47.0 MB` EDN, `keys()` `0.39 s`, `load+check+edn`
+`1.83 s`, peak RSS `196.7 MB`.
+
+
+## 1240. Increased Soak test diversity across workloads, configs, and faults [02-01-2027]
+
+TODO 1296. The soak suite previously ran short fixed-count drivers that often
+exited before faults landed, failed `CLUSTER SPLIT tx` (`not authorized` from
+`USE cluster`), stopped exercising `n4` joins after round 2, and tested only
+one cluster configuration and five basic faults.
+
+Changed:
+- `soak_testing/setup.py`, `soak_testing/harness.sh`: added deterministic
+  `SOAK_SEED` profile selection across `raft_snapshot_entries` (`200`/`400`/`800`),
+  `compression` (`zstd` with `TRAIN` dicts on `kv`/`structs` vs `none`),
+  `active_defrag` (`on`/`off`), and `kv` storage mode (`ordered`, `unordered`,
+  `range_sharded`); added `structs` and `queues` Raft spaces plus `SOAK_TAKE`
+  and `queues/soakq`.
+- `soak_testing/test/v1/barch/singleton_driver_split`: changed
+  `at.Cluster("cluster")` to `at.Cluster(None)` so `CLUSTER SPLIT` runs on the
+  default space instead of failing authorization.
+- `soak_testing/lib/barch_at.py`, `soak_testing/soak.sh`,
+  `soak_testing/run-template.sh`: added `DRIVER_STOP` continuous-loop support
+  (`should_continue()`), ledger helpers (`hcounter_intent`, `hcounter_acked`,
+  `zmember`, `queued`, `read_extra_ledgers`), `structs` + `queue` driver
+  launches, and `reset_removed_spare()` in `soak.sh` to wipe removed `n4` Raft
+  state between rounds.
+- `soak_testing/test/v1/barch/parallel_driver_{kv,reads,locks,tx}`: run
+  continuously until `DRIVER_STOP` with bounded key pools; `parallel_driver_tx`
+  mixes 2- and 3-account cross-group optimistic transfers.
+- `soak_testing/test/v1/barch/parallel_driver_structs`, `parallel_driver_queue`,
+  `eventually_converge`: added hashes (`HSET`/`HINCRBY`/`HDEL`), sorted sets
+  (`ZADD`/`ZSCORE`/`ZRANGE`/`ZREM`), `MSET`/`MGET`, `DEL` + short-TTL churn,
+  replicated queue pushes with drain + delivery verification, and full ledger
+  verification in `eventually_converge`.
+- `soak_testing/nemesis.py`, `soak_testing/lib/nemesis_selftest.py`,
+  `.github/workflows/soak.yml`, `soak_testing/README.md`: added `kill-leader`
+  and `reorder` (netem packet reordering) faults and updated defaults and docs.
+
+Test: `sh -n`, `py_compile` across all 19 Python files, `listcheck_selftest.py`,
+and `nemesis_selftest.py` passed. Live 4-node UBSan E2E soak runs passed for
+both `seed=4` (`compression=zstd`, `kv_mode=range`, mid-round node kill/restart)
+and 2-round `seed=2` (`kv_mode=unordered`, concurrent split+remove, plus spare
+reset and rejoin). The `seed=2` run immediately uncovered the real cluster
+split+remove data-loss bug fixed in DONE 1241.
+
+
+## 1241. Fixed `CLUSTER SPLIT` + `CLUSTER REMOVE` handoff stall and self-copy wipe [02-01-2027]
+
+TODO 1297. Caught on the first multi-round run of TODO 1296 (`seed=2`, Round 2):
+when `CLUSTER REMOVE` deleted a 4th voter's `node:<id>` record ~100 ms after a
+split handoff committed (`tx/1 -> tx/2`, group 9), `raft_endpoint(4, 9)` became
+empty before `process_handoffs()` ran on the three surviving voters. All three
+stalled for 10 s and then dropped the handoff; `open_spaces()` fell back to
+`copy_from(address_of(s.creator))`, which resolved to `n1` itself (`my_rpc()`).
+`logical_copy()` cleared `n1`'s local shards 12..15 before calling
+`EXPORTSTART` on `n1`, copying `0 records` and permanently losing all 5
+accounts in those shards (`accounts: 11`, `total: 11125` vs `16000`).
+
+Changed:
+- `src/cluster/cluster.cpp`:
+  - Added `retired_raft` (populated in `refresh_nodes()`) and
+    `raft_endpoint_for_handoff()` (live endpoint -> retired endpoint ->
+    `"127.0.0.1:1"` placeholder), used by `group_rt::start()` for
+    `initial_members`.
+  - Updated `process_handoffs()` to check `group 0`'s live member list: if a
+    missing handoff voter is already removed from `group 0`, surviving voters
+    start the new split group immediately with the handoff's voter list so they
+    form quorum locally with all shard data intact and `reconcile()` removes
+    the gone member cleanly. If a missing voter is still in `group 0` after
+    10 s, drop to `open_spaces()` only when another peer already leads the
+    split group; otherwise start locally with fallback endpoints.
+  - Guarded `copy_from()` against `rpc_address == my_rpc()` and stopped
+    `open_spaces()` from falling back to `address_of(s.creator)` for
+    `split_born` groups or self.
+- `test/clusteraudittest.py`: added a 4th-node `CLUSTER SPLIT` + immediate
+  `CLUSTER REMOVE` regression check verifying `orders/2` starts on all 3
+  surviving voters, removes node 4, has 0 strays, converges, and preserves all
+  64 keys across all shards.
+
+Test: Rebuilt `cmake-build-ubsan/barchd`, verified `ci/thread_safety.sh` (0
+errors), `test/clusteraudittest.py` (all passed), and the 2-round + spare-reset
+`seed=2` live soak test (`tx total 16000`, 0 anomalies).

@@ -13,6 +13,8 @@ the Nth fault is healed (TODO 1071). On the way out it heals every node.
              The workload still reaches it.
   delay      tc netem: 300 ms, +-150 ms, on all of the node's traffic.
   loss       tc netem: 20% of the node's packets are dropped.
+  reorder    tc netem: 100 ms +-50 ms with 25% packet reordering - TODO 1296.
+  kill-leader kills the current Raft leader of a space rather than a random node - TODO 1296.
   split      iptables splits the nodes into two halves (2 vs 2 on four nodes)
              and drops traffic between the halves - TODO 1077.
   asymmetric iptables drops traffic only between two chosen nodes; all other
@@ -37,8 +39,8 @@ import sys
 import threading
 import time
 
-SINGLE_FAULTS = ["kill", "pause", "isolate", "delay", "loss"]
-FAULTS = SINGLE_FAULTS + ["split", "asymmetric", "overlap"]
+SINGLE_FAULTS = ["kill", "pause", "isolate", "delay", "loss", "reorder"]
+FAULTS = SINGLE_FAULTS + ["kill-leader", "split", "asymmetric", "overlap"]
 stop = threading.Event()
 start = time.monotonic()
 log_file = None
@@ -90,6 +92,28 @@ def flush_iptables(targets, args):
         in_netns(node, "iptables -F INPUT && iptables -F OUTPUT", args.image)
 
 
+def pick_leader(nodes, rng):
+    """Find a current Raft leader via the workload container; None on fallback."""
+    r = docker(
+        "exec", "workload", "python3", "-c",
+        "import barch_at as at\n"
+        "leaders = []\n"
+        "for h in at.VOTERS + [at.SPARE]:\n"
+        "    try:\n"
+        "        for l in at.group_lines(h):\n"
+        "            if '(this node)' in l:\n"
+        "                leaders.append(h)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print(' '.join(leaders))\n",
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    found = [h for h in r.stdout.strip().split() if h in nodes]
+    return rng.choice(found) if found else None
+
+
 def apply(fault, node, nodes, args):
     if fault == "kill":
         docker("kill", "-s", "KILL", node)
@@ -101,6 +125,8 @@ def apply(fault, node, nodes, args):
         in_netns(node, "tc qdisc add dev %s root netem delay 300ms 150ms" % DEV, args.image)
     elif fault == "loss":
         in_netns(node, "tc qdisc add dev %s root netem loss 20%%" % DEV, args.image)
+    elif fault == "reorder":
+        in_netns(node, "tc qdisc add dev %s root netem delay 100ms 50ms reorder 25%% 50%%" % DEV, args.image)
 
 
 def heal(fault, node, args):
@@ -110,7 +136,7 @@ def heal(fault, node, args):
         docker("unpause", node)
     elif fault == "isolate":
         flush_iptables([node], args)
-    elif fault in ("delay", "loss"):
+    elif fault in ("delay", "loss", "reorder"):
         in_netns(node, "tc qdisc del dev %s root" % DEV, args.image)
 
 
@@ -186,6 +212,13 @@ def main():
                 stop.wait(h)
                 flush_iptables([a, b], args)
                 say("#%d" % n, "healed", fault, label)
+            elif fault == "kill-leader":
+                node = pick_leader(nodes, rng) or rng.choice(nodes)
+                say("#%d" % n, fault, node, "for %.1fs" % h)
+                apply("kill", node, nodes, args)
+                stop.wait(h)
+                heal("kill", node, args)
+                say("#%d" % n, "healed", fault, node)
             elif fault == "overlap" and len(nodes) >= 2:
                 a, b = rng.sample(nodes, 2)
                 f1, f2 = rng.choice(SINGLE_FAULTS), rng.choice(SINGLE_FAULTS)

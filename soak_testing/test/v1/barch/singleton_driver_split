@@ -51,7 +51,8 @@ def main():
     if width < 2:
         at.say("split: widest group %s has only %d shard" % (label, width))
         return
-    cl = at.Cluster("cluster")
+    # None (default space): `USE cluster` strips client write rights (TODO 1296).
+    cl = at.Cluster(None)
     for attempt in range(5):
         status, reply = cl.call("CLUSTER", "SPLIT", label)
         at.say("split: CLUSTER SPLIT %s -> %s %s" % (label, status, reply))

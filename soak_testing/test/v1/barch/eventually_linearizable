@@ -17,8 +17,9 @@ import listcheck
 def main():
     cl = at.Cluster(at.LISTS)
     hist = at.History("final")
-    ops, _ = listcheck.load([at.HISTORY_DIR])
-    for key in sorted({o.k for o in ops}):
+    # scan only invoke keys before the final reads so we never hold two full
+    # copies of the history in RAM at once (TODO 1295).
+    for key in listcheck.keys([at.HISTORY_DIR]):
         hist.invoke("read", key)
         status, reply = cl.call("LRANGE", key, "0", "-1", write=False)
         hist.complete(status, reply, "read", key, list(reply) if status == at.OK else None)

@@ -4835,3 +4835,9 @@
 1293. [Done] Fixed TSan `lock-order-inversion` between `lifecycle_mu()` and `srv_mut()` in `cron::start()` and `mq::start()`/`stop_consumer()` [02-01-2027] Nr 1237 cfc03f3
 
 1294. [Done] Fixed Arch CI `TestCrossSpaceState` `COMPRESS` vs background compression race (TODO 954) in `test/crossspacestatetest.py` [02-01-2027] Nr 1238 2c0967f
+
+1295. [Done] Fixed Saturday 10-round Soak CI OOM kill (`Killed` in `eventually_linearizable`, seed `1798879312`) via `listcheck.keys()`, string interning, streaming `edn()`, and 2s key-bucket rotation in `parallel_driver_lists` [02-01-2027] Nr 1239 1431577
+
+1296. [Done] Increased Soak test diversity across drivers, cluster profiles, faults, split fix, and spare resets [02-01-2027] Nr 1240 1431577
+
+1297. [Done] Fixed `CLUSTER SPLIT` + `CLUSTER REMOVE` handoff stall/self-copy data wipe in `src/cluster/cluster.cpp` and added regression test [02-01-2027] Nr 1241 1431577

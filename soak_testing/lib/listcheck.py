@@ -53,12 +53,32 @@ class Op:
         return "%s %s %s %s %s [%s, %s]" % (self.p, self.type, self.f, self.k, v, self.ti, tc)
 
 
-def load(paths):
-    """events from .jsonl files (or dirs of them) -> list of Op, invoke order"""
+def _jsonl_files(paths):
     files = []
     for p in paths:
         files += sorted(glob.glob(os.path.join(p, "*.jsonl"))) if os.path.isdir(p) else [p]
+    return files
+
+
+def keys(paths):
+    """distinct keys seen in invoke lines, without parsing read arrays"""
+    found = set()
+    for path in _jsonl_files(paths):
+        with open(path) as f:
+            for line in f:
+                if not line.endswith("\n") or '"invoke"' not in line:
+                    continue
+                e = json.loads(line)
+                if e.get("type") == "invoke":
+                    found.add(e["k"])
+    return sorted(found)
+
+
+def load(paths):
+    """events from .jsonl files (or dirs of them) -> list of Op, invoke order"""
+    files = _jsonl_files(paths)
     ops, bad = [], []
+    intern = {}
     for path in files:
         open_ = {}
         with open(path) as f:
@@ -66,14 +86,19 @@ def load(paths):
                 if not line.endswith("\n"):
                     continue                    # cut short by a kill
                 e = json.loads(line)
+                p = intern.setdefault(e["p"], e["p"])
                 if e["type"] == "invoke":
-                    if e["p"] in open_:
-                        bad.append("process %s invoked twice without a completion" % e["p"])
-                    op = Op(e["p"], e["f"], e["k"], e["v"], e["t"])
-                    open_[e["p"]] = op
+                    if p in open_:
+                        bad.append("process %s invoked twice without a completion" % p)
+                    k = intern.setdefault(e["k"], e["k"])
+                    v = e["v"]
+                    if isinstance(v, str):
+                        v = intern.setdefault(v, v)
+                    op = Op(p, e["f"], k, v, e["t"])
+                    open_[p] = op
                     ops.append(op)
                 else:
-                    op = open_.pop(e["p"], None)
+                    op = open_.pop(p, None)
                     if op is None:
                         bad.append("completion with no invoke: %s" % line.strip())
                         continue
@@ -82,7 +107,7 @@ def load(paths):
                     if e["type"] in ("ok", "fail"):
                         op.tc = e["t"]
                     if op.f == "read" and e["type"] == "ok":
-                        op.read = e["v"]
+                        op.read = [intern.setdefault(x, x) if isinstance(x, str) else x for x in e["v"]]
         for op in open_.values():
             op.type = "info"                    # the driver died with it in flight
     ops.sort(key=lambda o: o.ti)
@@ -198,7 +223,7 @@ def reasons(ops):
 
 def edn(ops, path):
     """the history as elle-cli's list-append input, one map per line"""
-    ids, keys, procs = {}, {}, {}
+    ids, key_ids, procs = {}, {}, {}
 
     def num(v):
         return ids.setdefault(v, len(ids) + 1)
@@ -206,22 +231,25 @@ def edn(ops, path):
     def kw(k):
         # the whole key: each round has its own prefix, and l:A:0 and l:B:0
         # are two lists - TODO 1069
-        return keys.setdefault(k, len(keys))
+        return key_ids.setdefault(k, len(key_ids))
 
+    # store compact tuples instead of pre-formatted read strings, formatting
+    # each line while streaming to disk so large histories stay small in RAM.
     events = []
     for o in ops:
         p = procs.setdefault(o.p, len(procs))
+        kid = kw(o.k)
         if o.f == "append":
-            mop = "[:append %d %d]" % (kw(o.k), num(o.v))
-            events.append((o.ti, p, "invoke", mop))
+            vid = num(o.v)
+            events.append((o.ti, p, "invoke", True, kid, vid))
             if o.type in ("ok", "fail"):
-                events.append((o.tc, p, o.type, mop))
+                events.append((o.tc, p, o.type, True, kid, vid))
         else:
-            events.append((o.ti, p, "invoke", "[:r %d nil]" % kw(o.k)))
+            events.append((o.ti, p, "invoke", False, kid, None))
             if o.type == "ok":
-                events.append((o.tc, p, "ok", "[:r %d [%s]]" % (kw(o.k), " ".join(str(num(v)) for v in o.read))))
+                events.append((o.tc, p, "ok", False, kid, o.read))
             elif o.type == "fail":
-                events.append((o.tc, p, "fail", "[:r %d nil]" % kw(o.k)))
+                events.append((o.tc, p, "fail", False, kid, None))
     events.sort(key=lambda e: e[0])
     t0 = events[0][0] if events else 0
     # elle wants every invoke completed; an info one completes at the end
@@ -229,10 +257,19 @@ def edn(ops, path):
     for o in ops:
         if o.type == "info":
             last += 1
-            mop = ("[:append %d %d]" % (kw(o.k), num(o.v))) if o.f == "append" else "[:r %d nil]" % kw(o.k)
-            events.append((last, procs[o.p], "info", mop))
+            kid = kw(o.k)
+            if o.f == "append":
+                events.append((last, procs[o.p], "info", True, kid, num(o.v)))
+            else:
+                events.append((last, procs[o.p], "info", False, kid, None))
     with open(path, "w") as f:
-        for i, (t, p, kind, mop) in enumerate(events):
+        for i, (t, p, kind, is_append, kid, payload) in enumerate(events):
+            if is_append:
+                mop = "[:append %d %d]" % (kid, payload)
+            elif payload is not None:
+                mop = "[:r %d [%s]]" % (kid, " ".join(str(num(v)) for v in payload))
+            else:
+                mop = "[:r %d nil]" % kid
             f.write("{:index %d :time %d :process %d :type :%s :f :txn :value [%s]}\n"
                     % (i, t - t0, p, kind, mop))
 

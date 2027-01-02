@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""
+Rich container, batch, overwrite, delete, and TTL workload in `structs` - TODO 1296.
+
+Exercises HSET/HGET/HINCRBY/HDEL, ZADD/ZSCORE/ZRANGE/ZREM, atomic MSET/MGET,
+and short-TTL / DEL churn under Raft faults, compression, and defrag.
+"""
+import os
+import time
+
+import barch_at as at
+
+OPS = int(os.environ.get("DRIVER_OPS", "200"))
+MSET_CAP = int(os.environ.get("STRUCTS_MSET_CAP", "16"))
+ZSET_CAP = int(os.environ.get("STRUCTS_ZSET_CAP", "32"))
+STOP = os.environ.get("DRIVER_STOP")
+SPACE = at.STRUCTS
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    ledger = at.Ledger("structs")
+    tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    hkey = "h:" + tag
+    zkey = "z:" + tag
+    h_last = 0
+    h_unsure = 0
+    z_added = 0
+    mset_done = 0
+    n = 0
+    while at.should_continue(n, OPS, STOP):
+        n += 1
+        pick = at.rand_int(10)
+        if pick < 3:
+            # Monotonic hash counter + ephemeral hash field churn
+            ledger.hcounter_intent(SPACE, hkey, "ctr", h_last + h_unsure + 1)
+            status, reply = cl.call("HINCRBY", hkey, "ctr", "1")
+            if status == at.OK:
+                v = int(reply)
+                at.check(h_last < v <= h_last + h_unsure + 1,
+                         "HINCRBY moves the hash counter monotonically",
+                         {"key": hkey, "last": h_last, "unsure": h_unsure, "got": v})
+                ledger.hcounter_acked(SPACE, hkey, "ctr", v)
+                h_last, h_unsure = v, 0
+            elif status == at.UNKNOWN:
+                h_unsure += 1
+            tmpf = "tmp:%d" % (n % 8)
+            cl.call("HSET", hkey, tmpf, "val-%d-" % n + "x" * 40)
+            if n % 2 == 0:
+                cl.call("HDEL", hkey, tmpf)
+        elif pick < 6:
+            # Sorted set: permanent ledgered members + ephemeral churn + ZRANGE
+            if z_added < ZSET_CAP:
+                member = "m:%d" % z_added
+                score = float(z_added * 10 + 1)
+                status, _ = cl.call("ZADD", zkey, str(score), member)
+                if status == at.OK:
+                    ledger.zmember(SPACE, zkey, member, score)
+                    z_added += 1
+                    st2, got = cl.call("ZSCORE", zkey, member, write=False)
+                    if st2 == at.OK:
+                        at.check(got is not None and abs(float(got) - score) < 1e-6,
+                                 "an acknowledged ZADD reads back with its score",
+                                 {"key": zkey, "member": member, "want": score, "got": got})
+            else:
+                em = "tmp:%d" % (n % 12)
+                cl.call("ZADD", zkey, str(n % 100), em)
+                cl.call("ZRANGE", zkey, "0", "10", write=False)
+                if n % 2 == 0:
+                    cl.call("ZREM", zkey, em)
+        elif pick < 8:
+            # Atomic MSET + MGET
+            if mset_done < MSET_CAP:
+                ka = "ma:%s-%d" % (tag, mset_done)
+                kb = "mb:%s-%d" % (tag, mset_done)
+                val = "pair-%d-" % mset_done + ("soak-" * 12)
+                ledger.intent(SPACE, ka, val)
+                ledger.intent(SPACE, kb, val)
+                status, _ = cl.call("MSET", ka, val, kb, val)
+                if status == at.OK:
+                    ledger.acked(SPACE, ka, val)
+                    ledger.acked(SPACE, kb, val)
+                    mset_done += 1
+                    st2, got = cl.call("MGET", ka, kb, write=False)
+                    if st2 == at.OK:
+                        at.check(got == [val, val], "an acknowledged MSET reads back whole",
+                                 {"keys": [ka, kb], "want": val, "got": got})
+            else:
+                idx = at.rand_int(mset_done)
+                ka = "ma:%s-%d" % (tag, idx)
+                kb = "mb:%s-%d" % (tag, idx)
+                st2, got = cl.call("MGET", ka, kb, write=False)
+                if st2 == at.OK and got is not None:
+                    at.check(got[0] == got[1] and got[0] is not None,
+                             "MGET sees both keys of an acknowledged MSET",
+                             {"keys": [ka, kb], "got": got})
+        else:
+            # Ephemeral DEL + short-TTL churn (exercises tombstones, expiry, defrag)
+            ek = "eph:%s:%d" % (tag, n % 16)
+            cl.call("SET", ek, "eph-%d-" % n + "y" * 80)
+            cl.call("DEL", ek)
+            tk = "ttl:%s:%d" % (tag, n % 8)
+            cl.call("SET", tk, "ttl-%d-" % n + "z" * 60, "PX", "200")
+        if STOP:
+            time.sleep(0.01)
+
+    # Let short-TTL keys expire uniformly before eventually_converge compares digests.
+    time.sleep(0.35)
+    at.say("structs driver: hctr=%d zset=%d mset=%d" % (h_last, z_added, mset_done))
+
+
+if __name__ == "__main__":
+    main()

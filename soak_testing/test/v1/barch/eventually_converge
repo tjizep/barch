@@ -61,7 +61,34 @@ def settled(space):
     return True
 
 
+def queue_drained(space, qname):
+    """True when the leader of `space` reports waiting=0 for `qname`."""
+    for h in members(space):
+        try:
+            line = at.group_line(h, space)
+            if "(this node)" not in line:
+                continue
+            raw = at.client(h).execute_command("QUEUE", "STATUS")
+            for row in str(raw).splitlines():
+                if (" name=%s " % qname) in row + " ":
+                    fields = dict(kv.split("=", 1) for kv in row.split(" ") if "=" in kv)
+                    return fields.get("waiting") == "0"
+        except Exception:
+            pass
+    return False
+
+
 def main():
+    intents, acked, grants = at.read_ledgers()
+    h_intents, h_acked, z_acked, q_acked = at.read_extra_ledgers()
+
+    # Wait for replicated queues to drain before checking digests so all DONE
+    # entries have settled across members - TODO 1296.
+    for space, qname in sorted(q_acked.keys()):
+        drained = at.wait_until(lambda s=space, q=qname: queue_drained(s, q), attempts=600)
+        at.check(drained, "replicated queue drains after faults heal",
+                 {"space": space, "queue": qname})
+
     for space in at.SPACES:
         ok = at.wait_until(lambda: settled(space), attempts=1200)
         at.check(ok, "a space's members settle on one leader and one applied index",
@@ -85,9 +112,8 @@ def main():
         at.check(len(set(got.values())) == 1, "every member holds the same copy of a space",
                  {"space": space, "digests": {h: list(d) for h, d in got.items()}})
 
-    intents, acked, grants = at.read_ledgers()
     lost, wrong = [], []
-    for space in (at.KV, at.READS):
+    for space in (at.KV, at.READS, at.STRUCTS):
         cl = at.Cluster(space)
         for (s, key), values in sorted(acked.items()):
             if s != space:
@@ -107,6 +133,47 @@ def main():
     at.check(not lost, "no acknowledged write is lost", {"count": len(lost), "first": lost[:10]})
     at.check(not wrong, "every acknowledged key holds a value it was given",
              {"count": len(wrong), "first": wrong[:10]})
+
+    # Hash counters and sorted-set members from parallel_driver_structs - TODO 1296.
+    h_wrong = []
+    if h_acked:
+        scl = at.Cluster(at.STRUCTS)
+        for (s, key, field), values in sorted(h_acked.items()):
+            status, got = scl.call("HGET", key, field, write=False)
+            if status != at.OK:
+                continue
+            low = max(values)
+            high = max(h_intents.get((s, key, field), values))
+            if got is None or not (low <= int(got) <= max(low, high)):
+                h_wrong.append((key, field, low, high, got))
+    at.check(not h_wrong, "every acknowledged hash counter is in range",
+             {"count": len(h_wrong), "first": h_wrong[:10]})
+
+    z_wrong = []
+    if z_acked:
+        scl = at.Cluster(at.STRUCTS)
+        for (s, key, member), score in sorted(z_acked.items()):
+            status, got = scl.call("ZSCORE", key, member, write=False)
+            if status != at.OK:
+                continue
+            if got is None or abs(float(got) - score) > 1e-6:
+                z_wrong.append((key, member, score, got))
+    at.check(not z_wrong, "every acknowledged sorted-set member is present with its score",
+             {"count": len(z_wrong), "first": z_wrong[:10]})
+
+    # Replicated queue delivery check from parallel_driver_queue - TODO 1296.
+    q_missing = []
+    q_total = 0
+    if q_acked:
+        qcl = at.Cluster(at.QUEUES)
+        for (s, qname), msgs in sorted(q_acked.items()):
+            q_total += len(msgs)
+            for msg in sorted(msgs):
+                status, got = qcl.call("GET", "qd:" + msg, write=False)
+                if status == at.OK and got is None:
+                    q_missing.append(msg)
+    at.check(not q_missing, "every acknowledged replicated queue message was delivered",
+             {"count": len(q_missing), "first": q_missing[:10]})
 
     seen = {}
     dup = []
@@ -131,8 +198,8 @@ def main():
              {"accounts": len(balances), "total": sum(balances), "want": want_total})
     at.check(all(b >= 0 for b in balances), "no account balance went negative", {"balances": balances})
 
-    at.say("converge: %d acknowledged keys checked, %d grants, tx total %d"
-           % (len(acked), len(grants), sum(balances)))
+    at.say("converge: %d acknowledged keys checked, %d grants, %d hctrs, %d zset, %d queued, tx total %d"
+           % (len(acked), len(grants), len(h_acked), len(z_acked), q_total, sum(balances)))
 
 
 if __name__ == "__main__":

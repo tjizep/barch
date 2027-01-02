@@ -1528,6 +1528,8 @@ namespace barch::cluster {
                                const std::function<void()>& shrink);
             /** where a member's server for a group listens, from the cluster space */
             std::string raft_endpoint(int32_t num, uint32_t group);
+            /** raft_endpoint with fallback to last-known/placeholder for removed handoff voters */
+            std::string raft_endpoint_for_handoff(int32_t num, uint32_t group);
         private:
             struct handoff {
                 uint32_t from_group{0};
@@ -1655,6 +1657,7 @@ namespace barch::cluster {
 
             barch::mutex nodes_lock;
             std::map<int32_t, std::string> addresses BARCH_GUARDED_BY(nodes_lock);  // num -> rpc
+            std::map<int32_t, std::string> retired_raft BARCH_GUARDED_BY(nodes_lock); // num -> last known raft
             std::vector<node_info> nodes BARCH_GUARDED_BY(nodes_lock);
             int32_t reserved BARCH_GUARDED_BY(nodes_lock){0};
 
@@ -2198,7 +2201,7 @@ namespace barch::cluster {
             o.server_id = server_id;
             o.join = join;
             for (const auto id : initial_members) {
-                const auto ep = rt.raft_endpoint(id, number);
+                const auto ep = rt.raft_endpoint_for_handoff(id, number);
                 if (!ep.empty()) o.initial_members.emplace_back(id, ep);
             }
             o.snapshot_distance = (int) barch::get_raft_snapshot_entries();
@@ -3562,6 +3565,10 @@ namespace barch::cluster {
 
         bool runtime_impl::copy_from(const std::string& rpc_address, const std::vector<std::string>& spaces,
                                      std::string& err, size_t shard_from, size_t shard_to) {
+            if (rpc_address == my_rpc()) {
+                err = "refusing to copy from this node itself (" + rpc_address + ")";
+                return false;
+            }
             std::string h;
             int p = 0;
             if (!split_address(rpc_address, h, p)) {
@@ -4232,8 +4239,11 @@ namespace barch::cluster {
             barch::lock_guard l(nodes_lock);
             nodes = fresh;
             addresses.clear();
-            for (const auto& n : nodes)
+            for (const auto& n : nodes) {
                 addresses[n.num] = n.rpc;
+                if (!n.raft.empty())
+                    retired_raft[n.num] = n.raft;
+            }
         }
 
         void runtime_impl::send_heartbeat() {
@@ -4514,10 +4524,17 @@ namespace barch::cluster {
                 const bool creator = s.creator == me && !split_born;
                 if (!have_log && !creator) {
                     // from whoever leads it now (highest term in heartbeats); the
-                    // creator may not lead any more, or may be gone - TODO 1288
+                    // creator may not lead any more, or may be gone - TODO 1288.
+                    // A split-born group's creator is the original space's creator,
+                    // which may be this node itself - TODO 1297.
                     std::string from = heartbeat_leader(s.label(), true);
-                    if (from.empty())
+                    if (from.empty() && !split_born)
                         from = address_of(s.creator);
+                    if (from.empty() || from == my_rpc()) {
+                        barch::warn({"cluster: can't join group", (uint64_t) s.group, "for", s.name,
+                                     "yet - no peer is leading it"});
+                        continue;
+                    }
                     if (!copy_from(from, {s.name}, err, g->from.load(), g->to.load())) {
                         barch::warn({"cluster: can't join group", (uint64_t) s.group, "for", s.name, "yet -", err});
                         continue;
@@ -5392,6 +5409,19 @@ namespace barch::cluster {
             return {};
         }
 
+        std::string runtime_impl::raft_endpoint_for_handoff(int32_t num, uint32_t group) {
+            if (auto ep = raft_endpoint(num, group); !ep.empty())
+                return ep;
+            barch::lock_guard l(nodes_lock);
+            if (auto i = retired_raft.find(num); i != retired_raft.end()) {
+                std::string h;
+                int p = 0;
+                if (split_address(i->second, h, p))
+                    return raft_group::endpoint_for(h, p, group);
+            }
+            return "127.0.0.1:1";
+        }
+
         /*
          * A node coming back knows its spaces from the cluster group, and that has
          * only what its files held until it catches up with its leader. That used to
@@ -5603,25 +5633,46 @@ namespace barch::cluster {
                 }
                 const bool is_voter = std::find(ho.voters.begin(), ho.voters.end(), me) != ho.voters.end();
                 bool known = me != 0;
-                if (is_voter) {
-                    for (const auto id : ho.voters)
-                        known = known && !raft_endpoint(id, ho.h).empty();
+                bool wait_for_member = false;
+                if (is_voter && known) {
+                    std::set<int32_t> g0_members;
+                    bool have_g0 = false;
+                    if (auto g0 = group_numbered(0)) {
+                        if (auto r0 = g0->rg()) {
+                            for (const auto& m : r0->members()) g0_members.insert(m.id);
+                            have_g0 = true;
+                        }
+                    }
+                    for (const auto id : ho.voters) {
+                        if (!raft_endpoint(id, ho.h).empty()) continue;
+                        // Removed from group 0: start now with the handoff's voter list
+                        // (using retired_raft or placeholder) so surviving voters reach
+                        // quorum locally and reconcile() removes the gone member - TODO 1297.
+                        if (have_g0 && !g0_members.count(id)) continue;
+                        wait_for_member = true;
+                    }
                 }
-                if (is_voter && !known) {
-                    // If a voter from the handoff was later removed from the cluster,
-                    // waiting forever blocks open_spaces() from joining the group - TODO 1288.
+                if (is_voter && wait_for_member) {
                     const uint64_t now = now_ms();
                     if (ho.queued_at != 0 && now - std::min(now, ho.queued_at) > 10000) {
-                        barch::warn({"cluster: dropping stale hand-off to group", (uint64_t) ho.h,
-                                     "- a member is no longer in the cluster; joining from open_spaces"});
-                        if (old)
-                            if (auto r = old->rg()) r->clear_handoff();
+                        // Drop to open_spaces only when another peer already leads this
+                        // split group; otherwise start locally so shards are never orphaned - TODO 1297.
+                        const std::string peer = heartbeat_leader(ho.label, true);
+                        if (!peer.empty() && peer != my_rpc()) {
+                            barch::warn({"cluster: dropping stale hand-off to group", (uint64_t) ho.h,
+                                         "- peer already leads it; joining from open_spaces"});
+                            if (old)
+                                if (auto r = old->rg()) r->clear_handoff();
+                            continue;
+                        }
+                        barch::warn({"cluster: starting group", (uint64_t) ho.h, "for", ho.label,
+                                     "with fallback endpoint for missing member"});
+                    } else {
+                        barch::warn({"cluster: group", (uint64_t) ho.h, "for", ho.label,
+                                     "didn't start yet - a member's address isn't known"});
+                        again.push_back(ho);
                         continue;
                     }
-                    barch::warn({"cluster: group", (uint64_t) ho.h, "for", ho.label,
-                                 "didn't start yet - a member's address isn't known"});
-                    again.push_back(ho);
-                    continue;
                 }
                 // A learner in the old group is not in ho.voters: start the new group
                 // in join mode so its leader's reconcile() adds us as a learner - TODO 1288.

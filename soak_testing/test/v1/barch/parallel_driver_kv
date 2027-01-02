@@ -9,10 +9,13 @@ on this driver's own counter must go up by one per acknowledged INCR, and by
 at most one more for each INCR whose outcome was unknown.
 """
 import os
+import time
 
 import barch_at as at
 
 OPS = int(os.environ.get("DRIVER_OPS", "300"))
+UNIQUE_CAP = int(os.environ.get("KV_UNIQUE_CAP", "64"))
+STOP = os.environ.get("DRIVER_STOP")
 SPACE = at.KV
 
 
@@ -25,10 +28,12 @@ def main():
     last = 0              # the counter's last acknowledged value
     unsure = 0            # INCRs since then whose outcome is unknown
     n = 0
-    for _ in range(OPS):
+    step = 0
+    while at.should_continue(step, OPS, STOP):
+        step += 1
         r = at.rand_int(10)
-        if r < 6 or not written:
-            key, value = "k:%s-%d" % (tag, n), "v%d" % n
+        if (r < 5 and len(written) < UNIQUE_CAP) or not written:
+            key, value = "k:%s-%d" % (tag, n), "v%d-" % n + ("payload-" * (1 + (n % 8)))
             n += 1
             ledger.intent(SPACE, key, value)
             status, reply = cl.call("SET", key, value)
@@ -54,6 +59,8 @@ def main():
                 last, unsure = v, 0
             elif status == at.UNKNOWN:
                 unsure += 1
+        if STOP:
+            time.sleep(0.005)
     at.say("kv driver: %d acknowledged writes, counter at %d" % (len(written), last))
 
 

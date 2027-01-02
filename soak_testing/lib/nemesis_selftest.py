@@ -54,7 +54,11 @@ def main():
                            ["--faults", "split,asymmetric,overlap"], "n1,n2,n3,n4", 6)
     ok3 = ("iptables -A INPUT" in logged and "iptables -F INPUT" in logged)
     print("  %-66s %s" % ("partition faults apply and flush iptables", "pass" if ok3 else "FAIL"))
-    if not (ok1 and ok2 and ok3):
+    ok4, logged2 = run_case("kill-leader and reorder faults run and heal",
+                            ["--faults", "kill-leader,reorder"], "n1,n2,n3,n4", 6)
+    ok5 = ("reorder 25% 50%" in logged2 and "kill -s KILL" in logged2)
+    print("  %-66s %s" % ("kill-leader kills and reorder configures netem", "pass" if ok5 else "FAIL"))
+    if not (ok1 and ok2 and ok3 and ok4 and ok5):
         print("nemesis selftest: FAILED")
         return 1
     print("nemesis selftest: passed")

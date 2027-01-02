@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""
+Replicated queue workload under faults - TODO 1296.
+
+Pushes unique messages to `soakq` on the replicated `queues` space while
+nemesis injects kills, pauses, and partitions. `SOAK_TAKE` records each
+delivered message at `qd:<msg>` via the Raft log. `eventually_converge`
+waits for `soakq` to drain and verifies every acknowledged push was
+delivered at least once and all members agree on the digest.
+"""
+import os
+import time
+
+import barch_at as at
+
+OPS = int(os.environ.get("QUEUE_DRIVER_OPS", "40"))
+CAP = int(os.environ.get("QUEUE_CAP", "60"))
+STOP = os.environ.get("DRIVER_STOP")
+SPACE = at.QUEUES
+QNAME = "soakq"
+
+
+def main():
+    cl = at.Cluster(SPACE)
+    ledger = at.Ledger("queue")
+    tag = "%d-%d" % (os.getpid(), at.rand_int(1 << 30))
+    pushed = 0
+    n = 0
+    while at.should_continue(n, OPS, STOP):
+        n += 1
+        if pushed < CAP:
+            msg = "%s-%d" % (tag, n)
+            status, reply = cl.call("QUEUE", "PUSH", QNAME, msg)
+            if status == at.OK:
+                ledger.queued(SPACE, QNAME, msg)
+                pushed += 1
+            elif status == at.UNKNOWN:
+                at.sometimes(True, "a replicated QUEUE PUSH outcome was unknown")
+        else:
+            # Keep exercising QUEUE STATUS reads across the remaining faults.
+            cl.call("QUEUE", "STATUS", write=False)
+        if STOP:
+            time.sleep(0.05)
+    at.say("queue driver: %d acknowledged pushes" % pushed)
+
+
+if __name__ == "__main__":
+    main()

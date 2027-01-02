@@ -18,7 +18,7 @@ if [ "$PART" != checks ]; then
     # new lists each run, so a soak's lists stay short - TODO 1065
     LIST_PREFIX=$(date +%s%N); export LIST_PREFIX
     pids=""
-    for d in kv reads locks lists tx; do
+    for d in kv reads locks lists tx structs queue; do
         for i in 1 2 3; do
             "$T/parallel_driver_$d" > "/tmp/$d.$i.out" 2>&1 &
             pids="$pids $!"

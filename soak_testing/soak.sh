@@ -33,7 +33,7 @@ SDK=${SDK:-1}
 
 ROUNDS=${ROUNDS:-3}
 SEED=${SEED:-$(date +%s)}
-FAULTS=${FAULTS:-kill,pause,isolate,delay,loss,split,asymmetric,overlap}
+FAULTS=${FAULTS:-kill,kill-leader,pause,isolate,delay,loss,reorder,split,asymmetric,overlap}
 OUT=${OUT:-$STAGE/soak}
 mkdir -p "$OUT"
 echo "soak: seed $SEED, $ROUNDS rounds, faults $FAULTS, logs in $OUT"
@@ -73,6 +73,21 @@ finish() {
     cluster_down
 }
 
+reset_removed_spare() {
+    # Once n4 has been removed from the cluster, its /data still holds its old
+    # group 0 file, so later CLUSTER JOINs fail with "already in a cluster".
+    # Reset n4's data (keeping sdk.jsonl) between rounds when it is not a member
+    # so membership churn exercises fresh joins and snapshot catchup each round.
+    if docker exec workload python3 -c 'import barch_at as at, sys; sys.exit(0 if not at.is_member(at.SPARE) else 1)' 2>/dev/null; then
+        if docker exec n4 sh -c 'ls /data/group_0* /data/raft* >/dev/null 2>&1'; then
+            echo "soak: resetting removed spare n4 for next round's join"
+            docker exec n4 sh -c 'find /data -maxdepth 1 ! -name . ! -name sdk.jsonl -exec rm -rf {} +' || true
+            docker restart n4 >/dev/null
+            docker exec workload python3 -c 'import barch_at as at, sys; sys.exit(0 if at.wait_until(lambda: at.client(at.SPARE).ping()) else 1)' || true
+        fi
+    fi
+}
+
 cluster_down start
 trap finish EXIT
 cluster_up
@@ -81,7 +96,7 @@ r=1
 while [ "$r" -le "$ROUNDS" ]; do
     echo "soak: round $r of $ROUNDS, nemesis seed $((SEED + r))"
     docker exec workload rm -f "$STOPFILE"
-    docker exec -e LIST_STOP="$STOPFILE" workload /opt/barch/run-template.sh drivers &
+    docker exec -e DRIVER_STOP="$STOPFILE" -e LIST_STOP="$STOPFILE" workload /opt/barch/run-template.sh drivers &
     DRV=$!
     # the nemesis heals every node before it exits
     python3 "$HERE/nemesis.py" --seed $((SEED + r)) --faults "$FAULTS" \
@@ -96,6 +111,9 @@ while [ "$r" -le "$ROUNDS" ]; do
         exit 1
     fi
     docker exec workload /opt/barch/run-template.sh checks
+    if [ "$r" -lt "$ROUNDS" ] && [ "${MEMBERSHIP:-1}" != 0 ]; then
+        reset_removed_spare
+    fi
     r=$((r + 1))
 done
 

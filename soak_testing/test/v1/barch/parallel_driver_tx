@@ -16,6 +16,7 @@ import redis
 import barch_at as at
 
 OPS = int(os.environ.get("TX_DRIVER_OPS", "150"))
+STOP = os.environ.get("DRIVER_STOP")
 SPACE = at.TX
 
 
@@ -24,11 +25,18 @@ def main():
     committed = 0
     aborted = 0
     conflicts = 0
-    for _ in range(OPS):
+    n = 0
+    while at.should_continue(n, OPS, STOP):
+        n += 1
+        three = at.rand_int(3) == 0 and at.TX_ACCOUNTS >= 3
         a = at.rand_int(at.TX_ACCOUNTS)
         b = (a + 1 + at.rand_int(at.TX_ACCOUNTS - 1)) % at.TX_ACCOUNTS
-        ka, kb = "acct:%02d" % a, "acct:%02d" % b
-        amt = 1 + at.rand_int(25)
+        c_idx = (b + 1 + at.rand_int(at.TX_ACCOUNTS - 2)) % at.TX_ACCOUNTS
+        if c_idx == a:
+            c_idx = (c_idx + 1) % at.TX_ACCOUNTS
+        ka, kb, kc = "acct:%02d" % a, "acct:%02d" % b, "acct:%02d" % c_idx
+        amt1 = 1 + at.rand_int(20)
+        amt2 = 1 + at.rand_int(15) if three else 0
         host = hosts[at.rand_int(len(hosts))]
         c = None
         try:
@@ -39,20 +47,23 @@ def main():
             c.execute_command("BEGINTX")
             va = c.execute_command("GET", ka)
             vb = c.execute_command("GET", kb)
-            if va is None or vb is None:
+            vc = c.execute_command("GET", kc) if three else "0"
+            if va is None or vb is None or (three and vc is None):
                 c.execute_command("ABORTTX")
                 aborted += 1
                 continue
-            ia, ib = int(va), int(vb)
+            ia, ib, ic = int(va), int(vb), int(vc)
             if at.rand_int(8) == 0:
                 # occasional range walk inside the transaction - exercises tx_range_bit
                 c.execute_command("KEYS", "acct:*")
-            if at.rand_int(10) == 0 or ia < amt:
+            if at.rand_int(10) == 0 or ia < amt1 + amt2:
                 c.execute_command("ABORTTX")
                 aborted += 1
                 continue
-            c.execute_command("SET", ka, str(ia - amt))
-            c.execute_command("SET", kb, str(ib + amt))
+            c.execute_command("SET", ka, str(ia - amt1 - amt2))
+            c.execute_command("SET", kb, str(ib + amt1))
+            if three:
+                c.execute_command("SET", kc, str(ic + amt2))
             c.execute_command("COMMITTX")
             committed += 1
             at.sometimes(True, "a cross-group transaction committed under load")
@@ -75,6 +86,8 @@ def main():
                     c.close()
                 except Exception:
                     pass
+        if STOP:
+            time.sleep(0.01)
     at.say("tx driver: %d committed, %d aborted, %d conflicts" % (committed, aborted, conflicts))
 
 

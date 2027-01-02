@@ -58,6 +58,7 @@ cluster_up() {
     done
     docker run -d --name workload --hostname workload --network "$NET" \
         -e VOTERS=n1,n2,n3 -e SPARE=n4 -e MEMBERSHIP="${MEMBERSHIP:-1}" \
+        -e SOAK_SEED="${SEED:-0}" \
         barch-antithesis-workload:latest >/dev/null
     # the workload prints "setup complete" once the cluster has formed
     i=0

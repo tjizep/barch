@@ -18,6 +18,7 @@ this run's lists; run-template.sh gives each run a new one, so lists stay
 short.
 """
 import os
+import time
 
 import barch_at as at
 import listcheck
@@ -26,6 +27,10 @@ OPS = int(os.environ.get("LIST_OPS", os.environ.get("DRIVER_OPS", "200")))
 PREFIX = os.environ.get("LIST_PREFIX", "0")
 SPACE = at.LISTS
 KEYS = int(os.environ.get("LIST_KEYS", "4"))
+# Rotate shared keys on a wall-clock bucket during time-bounded soak rounds so
+# parallel drivers still contend on the same KEYS lists while keeping each list
+# short enough to avoid quadratic history bloat (TODO 1295).
+ROTATE_S = int(os.environ.get("LIST_ROTATE_S", "2"))
 STOP = os.environ.get("LIST_STOP")
 
 
@@ -41,7 +46,11 @@ def main():
     appends = reads = 0
     n = 0
     while more(n):
-        key = "l:%s:%d" % (PREFIX, at.rand_int(KEYS))
+        if STOP and ROTATE_S > 0:
+            bucket = int(time.time() // ROTATE_S)
+            key = "l:%s:%d:%d" % (PREFIX, bucket, at.rand_int(KEYS))
+        else:
+            key = "l:%s:%d" % (PREFIX, at.rand_int(KEYS))
         if at.rand_int(2) == 0:
             value = "%s-%d" % (tag, n)
             hist.invoke("append", key, value)

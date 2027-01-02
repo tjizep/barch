@@ -7,10 +7,12 @@ eventually_ and finally_ checks assert no two grants of one lock share a token.
 Here, a renewal by the holder must get a higher token than its last grant.
 """
 import os
+import time
 
 import barch_at as at
 
 OPS = int(os.environ.get("DRIVER_OPS", "100"))
+STOP = os.environ.get("DRIVER_STOP")
 SPACE = at.LOCKS
 NAMES = ("a", "b", "c")
 TTL_MS = "2000"
@@ -22,17 +24,23 @@ def main():
     owner = "o%d-%d" % (os.getpid(), at.rand_int(1 << 30))
     held = {}               # lock -> the token of our last grant
     grants = 0
-    for _ in range(OPS):
+    n = 0
+    while at.should_continue(n, OPS, STOP):
+        n += 1
         name = NAMES[at.rand_int(len(NAMES))]
         if name in held and at.rand_int(3) == 0:
             status, reply = cl.call("UNLOCK", name, owner)
             if status in (at.OK, at.UNKNOWN):
                 held.pop(name, None)
+            if STOP:
+                time.sleep(0.02)
             continue
         status, reply = cl.call("LOCK", name, owner, TTL_MS)
         if status != at.OK:
             if status == at.UNKNOWN:
                 held.pop(name, None)
+            if STOP:
+                time.sleep(0.02)
             continue
         token = int(reply)
         if token > 0:
@@ -46,6 +54,8 @@ def main():
         else:
             held.pop(name, None)
             at.sometimes(True, "a lock was refused to a second owner")
+        if STOP:
+            time.sleep(0.02)
     at.say("locks driver: %d grants" % grants)
 
 
